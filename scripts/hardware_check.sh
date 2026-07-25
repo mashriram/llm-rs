@@ -255,7 +255,19 @@ supply one manually."
 fi
 
 MODEL_GGUF="$(find "$MODEL_DIR" -maxdepth 1 -iname '*.gguf' ! -iname '*mmproj*' | head -1)"
-TOKENIZER_JSON="$(find "$MODEL_DIR" -maxdepth 1 -iname '*tokenizer*.json' | head -1)"
+# Prefer an exact "tokenizer.json" (the real vocab/merges file `LlmTokenizer`
+# needs) over the fuzzy '*tokenizer*.json' glob, which also matches
+# "tokenizer_config.json" (chat-template/special-tokens metadata, NOT a
+# tokenizer file `from_file` can parse) - a real bug found when both files
+# exist side by side in the same model dir (the common case for any HF
+# snapshot): `find`'s directory-listing order isn't guaranteed, so the glob
+# could silently pick the wrong file and fail the smoke test with a
+# confusing JSON-parse error instead of a clear "wrong file" message.
+if [[ -f "$MODEL_DIR/tokenizer.json" ]]; then
+  TOKENIZER_JSON="$MODEL_DIR/tokenizer.json"
+else
+  TOKENIZER_JSON="$(find "$MODEL_DIR" -maxdepth 1 -iname '*tokenizer*.json' ! -iname '*tokenizer_config*' | head -1)"
+fi
 
 if [[ -n "$MODEL_GGUF" && -n "$TOKENIZER_JSON" ]]; then
   log "Running text generation smoke test with $MODEL_GGUF ..."
