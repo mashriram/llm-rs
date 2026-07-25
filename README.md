@@ -12,6 +12,9 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
+**Current release candidate: `v1.1.0-rc1`** (see `CHANGELOG.md`'s top entry
+for the full verified-since-`v1.0.0` summary and known gaps).
+
 ## Status at a glance
 
 - **CPU** (x86 AVX2/AVX-512, ARM NEON): verified.

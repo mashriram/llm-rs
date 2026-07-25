@@ -1,5 +1,102 @@
 # Changelog
 
+## v1.1.0-rc1 — Release candidate, 2026-07-25
+
+First release candidate since `v1.0.0`. This tag marks the branch state
+after real CUDA hardware verification (RTX 2000 Ada), a real-checkpoint
+MLX-loader pass, and a broad model-agnostic config/tensor-naming
+hardening sweep — summarizing the "part 2"-"part 14" entries below for
+anyone deciding whether to pull this branch.
+
+**What's newly verified since v1.0.0** (each backed by real hardware/real
+checkpoints, not just unit tests — see the dated entries below for full
+detail and numbers):
+- **CUDA** (RTX 2000 Ada, 8GB VRAM): `cargo build`/`test` clean with
+  `--features cuda` for the first time ever. Real, coherent generation
+  confirmed for GGUF (Gemma-4-E2B-it, Qwen3-4B-Instruct-2507), plain HF
+  safetensors (Qwen2-1.5B-Instruct, tied embeddings), AWQ
+  (Qwen2.5-1.5B-Instruct-AWQ), and GPTQ (Qwen2-1.5B-Instruct-GPTQ-Int4).
+  Five real regressions found and fixed via real generation testing
+  (not just green tests): a RoPE convention bug, a lock-scope
+  concurrency hazard, a quantized-weight-cache-clearing bug, unsafe
+  fuzzy tensor-name matching, and an F16-overflow reintroduction — plus
+  two more affecting every dense-weight (non-GGUF) CUDA model (a second
+  F16-overflow site, and a per-call weight-transpose recomputation).
+  RMSNorm switched to candle's native fused kernel after profiling
+  showed it was the largest per-decode-step CUDA cost: **+52% Gemma-4
+  decode throughput** (36.72 → ~56 t/s), still ~1.6x behind llama.cpp on
+  the same hardware (down from ~2.45x) — attention/PagedAttention is now
+  the largest remaining gap, not attempted further this pass.
+- **Metal/CPU** (Apple Silicon): RoPE `inv_freq` and KV-quantization's
+  Hadamard rotation matrix caching (**+~30% decode throughput**,
+  measured on both backends, confirming genuine cross-backend wins, not
+  Metal-specific patches).
+- **Model-agnostic config/tensor-naming fixes** applying to any HF
+  safetensors checkpoint, not just one model: a silent `hidden_act`
+  fallback that could run the wrong MLP math with no warning; nested
+  `text_config` fallback for multimodal-wrapped configs; `hidden_
+  activation`/`dtype` field-name aliases; QK-norm and per-layer-embedding
+  tensor names silently unrecognized under the real HF naming convention
+  (was dropping QK-norm entirely for any safetensors model using it -
+  Gemma2/3/4, Qwen3, others); explicit `--mmproj-path` being ignored for
+  vision/audio activation when auto-discovery's heuristic fails (confirmed
+  against real unsloth-published mmproj files).
+- **New MLX-format loader** (`llm-core/src/loader/mlx.rs`): dequantizes
+  MLX's affine-quantized weights, verified against real bytes from
+  `mlx-community/gemma-4-e2b-it-4bit` (not documentation alone).
+- **AWQ/GPTQ correctness fixes**: a real AWQ nibble-unpack-order bug
+  (verified against AutoAWQ's actual source, not re-derived from the
+  same wrong assumption twice), the missing CUDA-only hardware-dispatch
+  guard, and the two dense-weight-path bugs above.
+- Six more real audio Conformer bugs found via layer-by-layer numeric
+  verification against a real reference model (SSCP stage now bit-exact
+  to float32 precision).
+- `hardware_check.sh` itself hardened (tokenizer-file discovery could
+  silently pick the wrong JSON file).
+
+**Known, honestly-scoped gaps — not silently claimed as done:**
+- **Qwen3.5** (Gated DeltaNet hybrid SSM+attention): not implemented.
+  Researched thoroughly (real reference, real GGUF metadata) and
+  precisely scoped for a future session — see PROGRESS.md's "Qwen3.5"
+  section for the full architecture spec, tensor mapping, and recurrence
+  formula, ready to implement directly rather than re-research.
+- **Qwen2-VL vision**: still missing 2D RoPE for its encoder entirely -
+  patches get zero positional information. Real specification documented
+  (exact reference formulas + the block-major position-id ordering
+  gotcha) but not blind-implemented, since getting the (patch order) ×
+  (position-id order) × (spatial-merge order) interaction wrong is a
+  subtle, easy-to-silently-mis-verify bug class.
+- **Audio** (Gemma-4 Conformer): SSCP stage is numerically bit-exact
+  against the real reference; full end-to-end transcription is still not
+  coherent - a precisely bounded remaining discrepancy, not a guess.
+- **Gemma-4 via the MLX/safetensors loader specifically**: loads
+  completely (including vision/audio encoders) and runs to completion,
+  but output is not yet coherent - traced to an unresolved per-layer
+  norm-tensor-naming discrepancy between this codebase's fields and the
+  real reference's four-norm sandwich structure (GGUF's own five-tensor
+  naming doesn't map to it cleanly either). Gemma-4 via **GGUF** is
+  unaffected and verified coherent on both Metal and CUDA.
+- **Prefix cache**: computes correct radix-tree matches but shares zero
+  physical KV blocks - a known, already-flagged, real feature-completion
+  task (not a small bug fix), left alone to avoid rushing KV-cache
+  ref-counting correctness.
+- **`llm-kernel`'s CubeCL GPU kernels**: still not wired into the real
+  inference path. Investigated writing a real attention kernel and
+  rejected it with real measurements (12.1x interop overhead at the
+  current per-layer graph granularity) rather than either writing it
+  blind or leaving the question unexamined.
+
+**Verification performed for this tag**: full workspace build (`--features
+metal`) and `cargo test --workspace --exclude llm-py --features metal
+--release` (all crates, 0 failures) on this Mac; `scripts/hardware_check.sh`
+full 7/7 pass (build, hardware detection, text generation, vision smoke
+test, audio smoke test, cluster registration, cluster failure detection).
+CUDA build/test/generation verification happened on separate real CUDA
+hardware in prior sessions (see "part 10"-"part 14" below) - not
+re-verified on this Mac, which has no CUDA device.
+
+---
+
 ## v2026.7.22 (part 13) — CubeCL kernel investigated and rejected: real measured interop tax, not guessed
 
 Per direction to write the `llm-kernel` CubeCL attention kernel "properly,"
