@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.1.0-rc2 — Release candidate, 2026-07-25
+
+Supersedes `v1.1.0-rc1` (same content below, plus these two fixes found
+while re-running the full verification pass for the tag):
+- `hardware_check.sh`'s tokenizer-file discovery could non-deterministically
+  pick `tokenizer_config.json` instead of the real `tokenizer.json` when
+  both exist in the same model directory (the common case) - fixed to
+  prefer an exact match.
+- `hardware_check.sh` hardcoded one specific test model repo
+  (`Qwen/Qwen2.5-0.5B-Instruct-GGUF`) and one specific prompt/expected-
+  answer pair (`"The capital of France is"` / `"paris"`) with no way to
+  override either - a real gap in a script whose whole purpose is
+  checking model-agnosticism. Added `--pull-model`/`--check-prompt`/
+  `--check-answer` flags (same defaults, now overridable) and verified
+  end-to-end against all three complete local models on this machine,
+  not just the default: SmolLM3-3B (via `--check-prompt "2 + 2 ="
+  --check-answer "4"`, proving the override actually works), Gemma-4-
+  E2B-it (default prompt, plus vision+audio smoke tests), and
+  Qwen2-VL-2B (default prompt, plus vision smoke test) - all pass, 199
+  tests green throughout.
+
 ## v1.1.0-rc1 — Release candidate, 2026-07-25
 
 First release candidate since `v1.0.0`. This tag marks the branch state
