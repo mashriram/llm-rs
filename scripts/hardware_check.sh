@@ -20,6 +20,26 @@
 #                           test model. Default: ./models/hwcheck
 #   --skip-download         Don't call `llm pull`; --model-dir must already
 #                           contain model.gguf + tokenizer.json (see below).
+#   --pull-model REPO       HF repo `llm pull` downloads when --skip-download
+#                           isn't given. Default: "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+#                           — one small representative model chosen for size/
+#                           speed, NOT a claim that only this architecture is
+#                           supported. Override this (or use --skip-download
+#                           with a local model of a different family) to
+#                           check a different architecture end-to-end -
+#                           this script does not hardcode which model family
+#                           "counts" as working.
+#   --check-prompt PROMPT   Prompt sent to the text-generation smoke test.
+#                           Default: "The capital of France is"
+#   --check-answer SUBSTR   Case-insensitive substring the response must
+#                           contain to count as PASS. Default: "paris". Set
+#                           both of these together when using --pull-model/
+#                           --model-dir with a model that wouldn't sensibly
+#                           answer the default English geography prompt (a
+#                           code-specialized or non-English-tuned model,
+#                           for instance) - the default pair is a
+#                           representative check, not a hardcoded
+#                           requirement every model must satisfy verbatim.
 #   --vision-model PATH     GGUF file with a vision-capable model, to run the
 #                           vision smoke test. Needs --vision-mmproj too.
 #   --vision-mmproj PATH    Matching mmproj GGUF for --vision-model.
@@ -39,8 +59,21 @@
 # vision/audio model given, --skip-cluster) do not count as failures — the
 # final report says explicitly what ran vs what was skipped.
 #
+# Hardware/model-agnosticism note: the backend feature flag below is chosen
+# by DETECTING this host (macOS/arm64 -> metal, nvcc present -> cuda, else
+# CPU) - it is not hardcoded to one platform, and every model-identifying
+# value (test model repo, prompt, expected answer, model/mmproj/image/audio
+# paths) is a flag with a documented override, not a value baked into the
+# script's logic. Nothing here assumes a specific architecture "is the"
+# supported one - see PROGRESS.md/CHANGELOG.md for the actual per-
+# architecture verification matrix.
+#
 # Example — text-only smoke test on this machine, downloading a tiny model:
 #   ./scripts/hardware_check.sh
+#
+# Example — same, but checking a different architecture/prompt entirely:
+#   ./scripts/hardware_check.sh --pull-model "meta-llama/Llama-3.2-1B-Instruct-GGUF" \
+#     --check-prompt "2 + 2 =" --check-answer "4"
 #
 # Example — full multimodal + cluster check with local models already on disk:
 #   ./scripts/hardware_check.sh --skip-download \
@@ -58,6 +91,9 @@ set -uo pipefail
 
 MODEL_DIR="./models/hwcheck"
 SKIP_DOWNLOAD=0
+PULL_MODEL="Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+CHECK_PROMPT="The capital of France is"
+CHECK_ANSWER="paris"
 VISION_MODEL=""
 VISION_MMPROJ=""
 VISION_IMAGE=""
@@ -70,13 +106,16 @@ PROFILE="debug"
 CARGO_PROFILE_FLAG=""
 
 print_help() {
-  sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,84p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --skip-download) SKIP_DOWNLOAD=1; shift ;;
+    --pull-model) PULL_MODEL="$2"; shift 2 ;;
+    --check-prompt) CHECK_PROMPT="$2"; shift 2 ;;
+    --check-answer) CHECK_ANSWER="$2"; shift 2 ;;
     --vision-model) VISION_MODEL="$2"; shift 2 ;;
     --vision-mmproj) VISION_MMPROJ="$2"; shift 2 ;;
     --vision-image) VISION_IMAGE="$2"; shift 2 ;;
@@ -241,11 +280,11 @@ MODEL_GGUF=""
 TOKENIZER_JSON=""
 
 if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
-  log "Downloading a small test model into $MODEL_DIR (llm pull)..."
+  log "Downloading a small test model into $MODEL_DIR (llm pull $PULL_MODEL)..."
   PULL_LOG="$REPORT_DIR/pull.txt"
-  if "$PULL_BIN" "Qwen/Qwen2.5-0.5B-Instruct-GGUF" \
+  if "$PULL_BIN" "$PULL_MODEL" \
       --output-dir "$MODEL_DIR" > "$PULL_LOG" 2>&1; then
-    step_pass "llm pull (text test model)"
+    step_pass "llm pull (text test model: $PULL_MODEL)"
   else
     step_fail "llm pull (text test model) — see $PULL_LOG"
     log "Could not download a test model automatically. Re-run with \
@@ -270,15 +309,15 @@ else
 fi
 
 if [[ -n "$MODEL_GGUF" && -n "$TOKENIZER_JSON" ]]; then
-  log "Running text generation smoke test with $MODEL_GGUF ..."
+  log "Running text generation smoke test with $MODEL_GGUF (prompt: \"$CHECK_PROMPT\")..."
   GEN_LOG="$REPORT_DIR/generate.txt"
   if "$RUN_MODEL_BIN" --model-path "$MODEL_GGUF" --tokenizer-path "$TOKENIZER_JSON" \
-      --prompt "The capital of France is" --max-new-tokens 16 \
+      --prompt "$CHECK_PROMPT" --max-new-tokens 16 \
       > "$GEN_LOG" 2>&1; then
-    if grep -qi 'paris' "$GEN_LOG"; then
+    if grep -qi "$CHECK_ANSWER" "$GEN_LOG"; then
       step_pass "text generation ($BACKEND_LABEL) — correct output"
     else
-      step_fail "text generation ($BACKEND_LABEL) — ran but output looked wrong, check $GEN_LOG"
+      step_fail "text generation ($BACKEND_LABEL) — ran but output looked wrong (expected substring \"$CHECK_ANSWER\"), check $GEN_LOG"
     fi
   else
     step_fail "text generation ($BACKEND_LABEL) — crashed, see $GEN_LOG"
