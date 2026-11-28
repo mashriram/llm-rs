@@ -29,6 +29,16 @@ pub struct LayerTensors {
     pub per_layer_projection: Option<String>,
     pub post_per_layer_input_norm: Option<String>,
     pub layer_output_scale: Option<String>,
+    // Gated DeltaNet / linear-attention recurrent layer weights (e.g. Qwen 3.5)
+    pub attn_qkv: Option<String>,
+    pub attn_gate: Option<String>,
+    pub ssm_conv1d: Option<String>,
+    pub ssm_a: Option<String>,
+    pub ssm_dt_bias: Option<String>,
+    pub ssm_alpha: Option<String>,
+    pub ssm_beta: Option<String>,
+    pub ssm_norm: Option<String>,
+    pub ssm_out: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +187,15 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         per_layer_projection: None,
                         post_per_layer_input_norm: None,
                         layer_output_scale: None,
+                        attn_qkv: None,
+                        attn_gate: None,
+                        ssm_conv1d: None,
+                        ssm_a: None,
+                        ssm_dt_bias: None,
+                        ssm_alpha: None,
+                        ssm_beta: None,
+                        ssm_norm: None,
+                        ssm_out: None,
                     });
                     
                     match suffix {
@@ -203,9 +222,33 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         "attn_k_norm.weight" | "self_attn.k_norm.weight" => layer.k_norm = Some(name.clone()),
                         "self_attn.o_proj.weight" => layer.o_proj = Some(name.clone()),
                         "self_attn.o_proj.bias" => layer.o_bias = Some(name.clone()),
-                        "post_attention_layernorm.weight" => layer.post_attention_layernorm = Some(name.clone()),
+                        "post_attention_layernorm.weight" => {
+                            // Order-independent 4-norm detection: if `pre_feedforward_layernorm`
+                            // was already placed in `post_attention_layernorm`, then this tensor
+                            // is the post-attention norm (Gemma 2/3/4); otherwise bind it as
+                            // `post_attention_layernorm` (standard 2-norm Llama/Qwen/Mistral).
+                            if layer.post_attention_layernorm.as_deref()
+                                .map(|s| s.ends_with("pre_feedforward_layernorm.weight"))
+                                .unwrap_or(false)
+                            {
+                                layer.post_attention_norm = Some(name.clone());
+                            } else {
+                                layer.post_attention_layernorm = Some(name.clone());
+                            }
+                        }
                         "post_attention_norm.weight" => layer.post_attention_norm = Some(name.clone()),
-                        "post_ffw_norm.weight" => layer.post_ffw_norm = Some(name.clone()),
+                        "pre_feedforward_layernorm.weight" => {
+                            // If `post_attention_layernorm` was already seen, move it
+                            // to `post_attention_norm` (4-norm architecture) and bind
+                            // this tensor as the pre-MLP norm.
+                            if let Some(prev) = layer.post_attention_layernorm.take() {
+                                if layer.post_attention_norm.is_none() {
+                                    layer.post_attention_norm = Some(prev);
+                                }
+                            }
+                            layer.post_attention_layernorm = Some(name.clone());
+                        }
+                        "post_ffw_norm.weight" | "post_feedforward_layernorm.weight" => layer.post_ffw_norm = Some(name.clone()),
                         "mlp.gate_proj.weight" => layer.gate_proj = Some(name.clone()),
                         "mlp.gate_proj.bias" => layer.gate_bias = Some(name.clone()),
                         "mlp.up_proj.weight" => layer.up_proj = Some(name.clone()),
@@ -216,6 +259,15 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         "per_layer_projection.weight" => layer.per_layer_projection = Some(name.clone()),
                         "post_per_layer_input_norm.weight" => layer.post_per_layer_input_norm = Some(name.clone()),
                         "layer_output_scale.weight" => layer.layer_output_scale = Some(name.clone()),
+                        "attn_qkv.weight" | "linear_attn.in_proj_qkv.weight" => layer.attn_qkv = Some(name.clone()),
+                        "attn_gate.weight" | "linear_attn.in_proj_z.weight" => layer.attn_gate = Some(name.clone()),
+                        "ssm_conv1d.weight" | "linear_attn.conv1d.weight" => layer.ssm_conv1d = Some(name.clone()),
+                        "ssm_a" | "linear_attn.A_log" => layer.ssm_a = Some(name.clone()),
+                        "ssm_dt.bias" | "linear_attn.dt_bias" => layer.ssm_dt_bias = Some(name.clone()),
+                        "ssm_alpha.weight" | "linear_attn.in_proj_a.weight" => layer.ssm_alpha = Some(name.clone()),
+                        "ssm_beta.weight" | "linear_attn.in_proj_b.weight" => layer.ssm_beta = Some(name.clone()),
+                        "ssm_norm.weight" | "linear_attn.norm.weight" => layer.ssm_norm = Some(name.clone()),
+                        "ssm_out.weight" | "linear_attn.out_proj.weight" => layer.ssm_out = Some(name.clone()),
                         _ => {
                             // Only `.weight`-suffixed names count as "a real
                             // parameter this architecture needs" - biases,
@@ -241,6 +293,13 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
 
     let mut layers: Vec<LayerTensors> = layer_map.into_values().collect();
     layers.sort_by_key(|l| l.index);
+    for layer in &mut layers {
+        // GGUF checkpoints without `ffn_norm.weight` (e.g. Qwen 3.5) store the
+        // pre-MLP norm as `post_attention_norm.weight`; promote it structurally.
+        if layer.post_attention_layernorm.is_none() && layer.post_attention_norm.is_some() {
+            layer.post_attention_layernorm = layer.post_attention_norm.take();
+        }
+    }
 
     // A suffix recurring across at least half the layers is systematic, not
     // a one-off/optional extra - real, independent (weight-derived, not

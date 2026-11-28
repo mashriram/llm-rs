@@ -87,138 +87,174 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             eps: meta.rms_norm_eps,
         });
 
-        // QKV projections
-        let is_shared = meta.is_kv_shared(l_idx);
+        // Attention or Gated DeltaNet recurrent mixer (purely weight-driven)
+        let o_out = format!("layer_{}_o_proj", l_idx);
+        let is_gated_deltanet = layer.attn_qkv.is_some()
+            && layer.attn_gate.is_some()
+            && layer.ssm_conv1d.is_some()
+            && layer.ssm_a.is_some()
+            && layer.ssm_alpha.is_some()
+            && layer.ssm_beta.is_some()
+            && layer.ssm_norm.is_some()
+            && layer.ssm_out.is_some();
 
-        let q_out = format!("layer_{}_q_proj", l_idx);
-        let k_out = format!("layer_{}_k_proj", l_idx);
-        let v_out = format!("layer_{}_v_proj", l_idx);
-
-        let q_proj_w = layer.q_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.q_proj.weight", l_idx));
-        graph.add_op(Operator::MatMul {
-            input: pre_norm_out.clone(),
-            weight: q_proj_w,
-            bias: layer.q_bias.clone(),
-            output: q_out.clone(),
-        });
-
-        if !is_shared {
-            let k_proj_w = layer.k_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.k_proj.weight", l_idx));
-            let v_proj_w = layer.v_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.v_proj.weight", l_idx));
-
-            graph.add_op(Operator::MatMul {
+        if is_gated_deltanet {
+            graph.add_op(Operator::GatedDeltaNet {
                 input: pre_norm_out.clone(),
-                weight: k_proj_w,
-                bias: layer.k_bias.clone(),
-                output: k_out.clone(),
+                qkv_weight: layer.attn_qkv.clone().unwrap(),
+                gate_weight: layer.attn_gate.clone().unwrap(),
+                conv1d_weight: layer.ssm_conv1d.clone().unwrap(),
+                ssm_a: layer.ssm_a.clone().unwrap(),
+                dt_bias: layer.ssm_dt_bias.clone(),
+                alpha_weight: layer.ssm_alpha.clone().unwrap(),
+                beta_weight: layer.ssm_beta.clone().unwrap(),
+                norm_weight: layer.ssm_norm.clone().unwrap(),
+                out_weight: layer.ssm_out.clone().unwrap(),
+                layer_idx: l_idx,
+                eps: meta.rms_norm_eps,
+                output: o_out.clone(),
             });
-            graph.add_op(Operator::MatMul {
-                input: pre_norm_out.clone(),
-                weight: v_proj_w,
-                bias: layer.v_bias.clone(),
-                output: v_out.clone(),
-            });
-        }
-
-        // Apply QK Norms if present (e.g. Qwen3-VL)
-        let q_post_norm = if let Some(q_norm_w) = &layer.q_norm {
-            let out = format!("layer_{}_q_normed", l_idx);
-            graph.add_op(Operator::RMSNorm {
-                input: q_out,
-                weight: q_norm_w.clone(),
-                output: out.clone(),
-                eps: 1e-6,
-            });
-            out
         } else {
-            q_out
-        };
+            // QKV projections
+            let is_shared = meta.is_kv_shared(l_idx);
 
-        let k_post_norm = if !is_shared {
-            if let Some(k_norm_w) = &layer.k_norm {
-                let out = format!("layer_{}_k_normed", l_idx);
+            let q_raw = format!("layer_{}_q_proj_raw", l_idx);
+            let q_out = format!("layer_{}_q_proj", l_idx);
+            let q_gate = format!("layer_{}_q_gate", l_idx);
+            let k_out = format!("layer_{}_k_proj", l_idx);
+            let v_out = format!("layer_{}_v_proj", l_idx);
+
+            let q_proj_w = layer.q_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.q_proj.weight", l_idx));
+            graph.add_op(Operator::MatMul {
+                input: pre_norm_out.clone(),
+                weight: q_proj_w,
+                bias: layer.q_bias.clone(),
+                output: q_raw.clone(),
+            });
+            graph.add_op(Operator::ExtractQGate {
+                input: q_raw,
+                output_q: q_out.clone(),
+                output_gate: q_gate,
+                layer_idx: l_idx,
+            });
+
+            if !is_shared {
+                let k_proj_w = layer.k_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.k_proj.weight", l_idx));
+                let v_proj_w = layer.v_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.v_proj.weight", l_idx));
+
+                graph.add_op(Operator::MatMul {
+                    input: pre_norm_out.clone(),
+                    weight: k_proj_w,
+                    bias: layer.k_bias.clone(),
+                    output: k_out.clone(),
+                });
+                graph.add_op(Operator::MatMul {
+                    input: pre_norm_out.clone(),
+                    weight: v_proj_w,
+                    bias: layer.v_bias.clone(),
+                    output: v_out.clone(),
+                });
+            }
+
+            // Apply QK Norms if present (e.g. Qwen3-VL / Qwen3.5 / Gemma)
+            let q_post_norm = if let Some(q_norm_w) = &layer.q_norm {
+                let out = format!("layer_{}_q_normed", l_idx);
                 graph.add_op(Operator::RMSNorm {
-                    input: k_out,
-                    weight: k_norm_w.clone(),
+                    input: q_out,
+                    weight: q_norm_w.clone(),
                     output: out.clone(),
-                    eps: 1e-6,
+                    eps: meta.rms_norm_eps,
                 });
                 out
             } else {
-                k_out
-            }
-        } else {
-            "".to_string()
-        };
+                q_out
+            };
 
-        // Rotary Position Embedding
-        let q_rope = format!("layer_{}_q_rope", l_idx);
-        let k_rope = format!("layer_{}_k_rope", l_idx);
-        
-        let skip_rope = if l_idx < meta.no_rope_layers.len() {
-            meta.no_rope_layers[l_idx]
-        } else {
-            false
-        };
+            let k_post_norm = if !is_shared {
+                if let Some(k_norm_w) = &layer.k_norm {
+                    let out = format!("layer_{}_k_normed", l_idx);
+                    graph.add_op(Operator::RMSNorm {
+                        input: k_out,
+                        weight: k_norm_w.clone(),
+                        output: out.clone(),
+                        eps: meta.rms_norm_eps,
+                    });
+                    out
+                } else {
+                    k_out
+                }
+            } else {
+                "".to_string()
+            };
 
-        if is_shared {
-            if skip_rope {
-                graph.add_op(Operator::RopeQ {
-                    q: q_post_norm,
-                    output_q: q_rope.clone(),
-                    layer_idx: l_idx,
-                    rope_theta: 0.0,
-                });
+            // Rotary Position Embedding
+            let q_rope = format!("layer_{}_q_rope", l_idx);
+            let k_rope = format!("layer_{}_k_rope", l_idx);
+            
+            let skip_rope = if l_idx < meta.no_rope_layers.len() {
+                meta.no_rope_layers[l_idx]
             } else {
-                graph.add_op(Operator::RopeQ {
-                    q: q_post_norm,
-                    output_q: q_rope.clone(),
-                    layer_idx: l_idx,
-                    rope_theta: meta.get_rope_theta(l_idx),
-                });
-            }
-        } else {
-            if skip_rope {
-                graph.add_op(Operator::RopeSkip {
-                    q: q_post_norm,
-                    k: k_post_norm,
-                    output_q: q_rope.clone(),
-                    output_k: k_rope.clone(),
-                });
+                false
+            };
+
+            if is_shared {
+                if skip_rope {
+                    graph.add_op(Operator::RopeQ {
+                        q: q_post_norm,
+                        output_q: q_rope.clone(),
+                        layer_idx: l_idx,
+                        rope_theta: 0.0,
+                    });
+                } else {
+                    graph.add_op(Operator::RopeQ {
+                        q: q_post_norm,
+                        output_q: q_rope.clone(),
+                        layer_idx: l_idx,
+                        rope_theta: meta.get_rope_theta(l_idx),
+                    });
+                }
             } else {
-                graph.add_op(Operator::Rope {
-                    q: q_post_norm,
-                    k: k_post_norm,
-                    output_q: q_rope.clone(),
-                    output_k: k_rope.clone(),
-                    layer_idx: l_idx,
-                    rope_theta: meta.get_rope_theta(l_idx),
-                });
+                if skip_rope {
+                    graph.add_op(Operator::RopeSkip {
+                        q: q_post_norm,
+                        k: k_post_norm,
+                        output_q: q_rope.clone(),
+                        output_k: k_rope.clone(),
+                    });
+                } else {
+                    graph.add_op(Operator::Rope {
+                        q: q_post_norm,
+                        k: k_post_norm,
+                        output_q: q_rope.clone(),
+                        output_k: k_rope.clone(),
+                        layer_idx: l_idx,
+                        rope_theta: meta.get_rope_theta(l_idx),
+                    });
+                }
             }
+
+            // Paged Attention
+            let attn_out = format!("layer_{}_attn_out", l_idx);
+            graph.add_op(Operator::PagedAttention {
+                q: q_rope,
+                k: k_rope,
+                v: v_out,
+                output: attn_out.clone(),
+                layer_idx: l_idx,
+                n_heads: meta.n_heads,
+                n_kv_heads: meta.n_kv_heads,
+                head_dim: meta.head_dim,
+            });
+
+            // Attention Output projection
+            let o_proj_w = layer.o_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.o_proj.weight", l_idx));
+            graph.add_op(Operator::MatMul {
+                input: attn_out,
+                weight: o_proj_w,
+                bias: layer.o_bias.clone(),
+                output: o_out.clone(),
+            });
         }
-
-        // Paged Attention
-        let attn_out = format!("layer_{}_attn_out", l_idx);
-        graph.add_op(Operator::PagedAttention {
-            q: q_rope,
-            k: k_rope,
-            v: v_out,
-            output: attn_out.clone(),
-            layer_idx: l_idx,
-            n_heads: meta.n_heads,
-            n_kv_heads: meta.n_kv_heads,
-            head_dim: meta.head_dim,
-        });
-
-        // Attention Output projection
-        let o_out = format!("layer_{}_o_proj", l_idx);
-        let o_proj_w = layer.o_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.o_proj.weight", l_idx));
-        graph.add_op(Operator::MatMul {
-            input: attn_out,
-            weight: o_proj_w,
-            bias: layer.o_bias.clone(),
-            output: o_out.clone(),
-        });
 
         let o_out_normed = if let Some(post_attn_norm_w) = &layer.post_attention_norm {
             let out = format!("layer_{}_o_proj_normed", l_idx);

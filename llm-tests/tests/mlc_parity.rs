@@ -438,6 +438,15 @@ fn test_graph_builder_gemma4_ple() {
             per_layer_projection: Some("model.layers.0.per_layer_projection.weight".to_string()),
             post_per_layer_input_norm: Some("model.layers.0.post_per_layer_input_norm.weight".to_string()),
             layer_output_scale: Some("model.layers.0.layer_output_scale.weight".to_string()),
+            attn_qkv: None,
+            attn_gate: None,
+            ssm_conv1d: None,
+            ssm_a: None,
+            ssm_dt_bias: None,
+            ssm_alpha: None,
+            ssm_beta: None,
+            ssm_norm: None,
+            ssm_out: None,
         }
     ];
 
@@ -1003,6 +1012,8 @@ async fn test_openai_v1_completions() {
         temperature: Some(0.5),
         top_p: Some(0.9),
         max_tokens: Some(5),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app

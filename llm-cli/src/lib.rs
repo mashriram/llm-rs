@@ -30,10 +30,79 @@ pub const DEFAULT_MAX_TOKENS_LIMIT: usize = 4096;
 /// enforces this before the body is buffered/parsed.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 
+/// Custom deserializer for OpenAI `messages[].content`: accepts a plain string,
+/// `null` (e.g. assistant tool-call turns), or an OpenAI multimodal array of
+/// content parts (`{"type":"text","text":"..."}`, `{"type":"image_url",...}`,
+/// `{"type":"input_audio",...}`).
+fn deserialize_message_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                match part.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => {
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push_str(t);
+                        }
+                    }
+                    Some("image_url") | Some("image") => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("<image>");
+                    }
+                    Some("input_audio") | Some("audio") => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("<audio>");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatMessage {
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_message_content")]
     pub content: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: ToolCallFunction,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ChatResponseMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -45,12 +114,16 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ChatChoice {
     pub index: usize,
-    pub message: ChatMessage,
+    pub message: ChatResponseMessage,
     pub finish_reason: String,
 }
 
@@ -184,8 +257,11 @@ pub async fn chat_completions(
     }
 
     let seq_id = rand::random::<u64>();
+    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
+        && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let max_new_tokens = req.max_tokens.unwrap_or(128);
 
-    let prompt = render_prompt(&req.messages, &state.meta);
+    let prompt = render_prompt_with_tools(&req.messages, req.tools.as_deref(), &state.meta);
     let prompt_tokens = match state.tokenizer.encode(&prompt, true) {
         Ok(mut t) => {
             maybe_prepend_bos(&mut t, &state.meta);
@@ -231,21 +307,21 @@ pub async fn chat_completions(
     let tokenizer = state.tokenizer.clone();
 
     if req.stream {
-        // `token_rx` is a broadcast receiver whose sender lives for the whole
-        // server process, so a combinator chain built directly on top of it
-        // (e.g. `take_while`) can only stop *after* observing one more item —
-        // which may never arrive once this seq_id's generation is done,
-        // hanging the HTTP response forever. Instead, forward through a
-        // dedicated mpsc channel from a background task that explicitly
-        // breaks (dropping the sender, which ends the stream) the moment it
-        // sees `is_eos`, with no dependency on further broadcast traffic.
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
         tokio::spawn(async move {
+            let mut is_first = true;
+            let mut emitted = 0usize;
             loop {
                 match token_rx.recv().await {
                     Ok(event) if event.seq_id == seq_id => {
                         let text = tokenizer.decode(&[event.token_id], true).unwrap_or_else(|_| " ".to_string());
                         let is_eos = event.is_eos;
+                        emitted += 1;
+                        let finish_reason = if is_eos {
+                            if emitted >= max_new_tokens { Some("length".to_string()) } else { Some("stop".to_string()) }
+                        } else {
+                            None
+                        };
                         let chunk = ChatCompletionChunk {
                             id: format!("chatcmpl-{}", seq_id),
                             object: "chat.completion.chunk".to_string(),
@@ -254,12 +330,13 @@ pub async fn chat_completions(
                             choices: vec![ChatChunkChoice {
                                 index: 0,
                                 delta: DeltaMessage {
-                                    role: None,
+                                    role: if is_first { Some("assistant".to_string()) } else { None },
                                     content: Some(text),
                                 },
-                                finish_reason: if is_eos { Some("stop".to_string()) } else { None },
+                                finish_reason,
                             }],
                         };
+                        is_first = false;
                         match serde_json::to_string(&chunk) {
                             Ok(json) => {
                                 if tx.send(Event::default().data(json)).await.is_err() {
@@ -271,14 +348,11 @@ pub async fn chat_completions(
                             }
                         }
                         if is_eos {
-                            // OpenAI-convention end-of-stream sentinel so clients
-                            // (curl/openai-python) see an explicit close instead
-                            // of hanging after the last content chunk.
                             let _ = tx.send(Event::default().data("[DONE]")).await;
                             break;
                         }
                     }
-                    Ok(_) => continue, // a different request's token, keep waiting
+                    Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("stream for seq_id {} lagged behind by {} events; truncating with an error event", seq_id, n);
                         let _ = tx.send(Event::default().event("error").data(
@@ -286,7 +360,7 @@ pub async fn chat_completions(
                         )).await;
                         break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break, // clean shutdown
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -305,9 +379,6 @@ pub async fn chat_completions(
                 }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    // Distinguish a lagged/truncated response from a clean
-                    // close: silently returning a truncated 200 here would
-                    // report success for output that is missing tokens.
                     warn!("non-streaming response for seq_id {} lagged behind by {} events; output truncated", seq_id, n);
                     return service_unavailable_json(
                         "response stream fell behind and was truncated, please retry",
@@ -318,6 +389,36 @@ pub async fn chat_completions(
         }
 
         let full_text = tokenizer.decode(&full_tokens, true).unwrap_or_else(|_| "".to_string());
+        let (clean_text, parsed_calls) = if has_tools {
+            parse_tool_calls(&full_text, seq_id)
+        } else {
+            (full_text, Vec::new())
+        };
+
+        let (message, finish_reason) = if !parsed_calls.is_empty() {
+            (
+                ChatResponseMessage {
+                    role: "assistant".to_string(),
+                    content: if clean_text.trim().is_empty() { None } else { Some(clean_text) },
+                    tool_calls: Some(parsed_calls),
+                },
+                "tool_calls".to_string(),
+            )
+        } else {
+            let reason = if full_tokens.len() >= max_new_tokens {
+                "length".to_string()
+            } else {
+                "stop".to_string()
+            };
+            (
+                ChatResponseMessage {
+                    role: "assistant".to_string(),
+                    content: Some(clean_text),
+                    tool_calls: None,
+                },
+                reason,
+            )
+        };
 
         let response = ChatCompletionResponse {
             id: format!("chatcmpl-{}", seq_id),
@@ -326,11 +427,8 @@ pub async fn chat_completions(
             model: state.model_name.clone(),
             choices: vec![ChatChoice {
                 index: 0,
-                message: ChatMessage {
-                    role: "assistant".to_string(),
-                    content: full_text,
-                },
-                finish_reason: "stop".to_string(),
+                message,
+                finish_reason,
             }],
         };
 
@@ -345,42 +443,204 @@ pub async fn chat_completions(
 // this file (hardcoded ChatML) and bin/chat.rs (real per-arch rendering).
 // ---------------------------------------------------------------------------
 
+/// Parse SGLang / OpenAI-style tool calls from model output.
+/// Supports:
+/// 1. `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` (Qwen / Hermes)
+/// 2. `<|call:func_name{...}|>` or `call:func_name{...}` (Gemma 4)
+/// 3. Fenced ```json {"name": "...", "arguments": {...}} ``` or bare JSON object
+pub fn parse_tool_calls(text: &str, seq_id: u64) -> (String, Vec<ToolCall>) {
+    let mut calls = Vec::new();
+    let mut remaining = text.to_string();
+
+    // 1. <tool_call>...</tool_call> (Hermes / Qwen2.5 / Qwen3 / Qwen3.5)
+    while let Some(start) = remaining.find("<tool_call>") {
+        let after_start = start + "<tool_call>".len();
+        let Some(rel_end) = remaining[after_start..].find("</tool_call>") else { break };
+        let inner = remaining[after_start..after_start + rel_end].trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(inner) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                let args = match val.get("arguments") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                calls.push(ToolCall {
+                    id: format!("call_{}_{}", seq_id, calls.len()),
+                    call_type: "function".to_string(),
+                    function: ToolCallFunction {
+                        name: name.to_string(),
+                        arguments: args,
+                    },
+                });
+            }
+        }
+        let end = after_start + rel_end + "</tool_call>".len();
+        remaining.replace_range(start..end, "");
+    }
+
+    // 2. Gemma-4 native `<|call:func_name{...}|>`
+    if calls.is_empty() {
+        while let Some(start) = remaining.find("<|call:") {
+            let after_start = start + "<|call:".len();
+            let Some(rel_end) = remaining[after_start..].find("|>") else { break };
+            let inner = remaining[after_start..after_start + rel_end].trim();
+            if let Some(brace) = inner.find('{') {
+                let name = inner[..brace].trim();
+                let args = inner[brace..].trim();
+                if !name.is_empty() {
+                    calls.push(ToolCall {
+                        id: format!("call_{}_{}", seq_id, calls.len()),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction {
+                            name: name.to_string(),
+                            arguments: args.to_string(),
+                        },
+                    });
+                }
+            }
+            let end = after_start + rel_end + "|>".len();
+            remaining.replace_range(start..end, "");
+        }
+    }
+
+    // 3. Fallback: bare or ```json fenced `{"name": "...", "arguments": ...}`
+    if calls.is_empty() {
+        let trimmed = remaining.trim();
+        let candidate = trimmed
+            .strip_prefix("```json")
+            .or_else(|| trimmed.strip_prefix("```"))
+            .and_then(|s| s.strip_suffix("```"))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if candidate.starts_with('{') && candidate.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+                if let (Some(name), Some(args_val)) = (val.get("name").and_then(|v| v.as_str()), val.get("arguments")) {
+                    let args = match args_val {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    calls.push(ToolCall {
+                        id: format!("call_{}_0", seq_id),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction {
+                            name: name.to_string(),
+                            arguments: args,
+                        },
+                    });
+                    remaining.clear();
+                }
+            }
+        }
+    }
+
+    (remaining.trim().to_string(), calls)
+}
+
 /// Detect the chat format from `ModelMeta` and try to render via Jinja, with
 /// a robust per-architecture fallback if there's no template or it fails to
 /// render.
 pub fn render_prompt(messages: &[ChatMessage], meta: &ModelMeta) -> String {
+    render_prompt_with_tools(messages, None, meta)
+}
+
+/// Render a chat conversation with optional OpenAI `tools` definitions passed
+/// straight into the model's Jinja chat template (matching HF/SGLang/vLLM).
+pub fn render_prompt_with_tools(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    meta: &ModelMeta,
+) -> String {
     if let Some(template_str) = &meta.chat_template {
-        match try_jinja_render(template_str, messages) {
+        match try_jinja_render(template_str, messages, tools) {
             Ok(rendered) => return rendered,
             Err(e) => {
                 warn!("Jinja chat-template render failed ({}), falling back to manual format", e);
             }
         }
     }
+    if let Some(tools_slice) = tools.filter(|t| !t.is_empty()) {
+        let tools_json = serde_json::to_string(tools_slice).unwrap_or_default();
+        let mut augmented = Vec::with_capacity(messages.len() + 1);
+        augmented.push(ChatMessage {
+            role: "system".to_string(),
+            content: format!(
+                "You have access to the following tools:\n{}\nTo call a tool, respond with <tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>.",
+                tools_json
+            ),
+        });
+        augmented.extend_from_slice(messages);
+        return manual_format(&augmented, meta);
+    }
     manual_format(messages, meta)
 }
 
-fn try_jinja_render(template_str: &str, messages: &[ChatMessage]) -> anyhow::Result<String> {
+fn json_to_minijinja(v: &serde_json::Value) -> minijinja::Value {
+    match v {
+        serde_json::Value::Null => minijinja::Value::from(()),
+        serde_json::Value::Bool(b) => minijinja::Value::from(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                minijinja::Value::from(i)
+            } else if let Some(u) = n.as_u64() {
+                minijinja::Value::from(u)
+            } else {
+                minijinja::Value::from(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => minijinja::Value::from(s.as_str()),
+        serde_json::Value::Array(arr) => {
+            minijinja::Value::from(arr.iter().map(json_to_minijinja).collect::<Vec<_>>())
+        }
+        serde_json::Value::Object(map) => {
+            let entries: std::collections::BTreeMap<String, minijinja::Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), json_to_minijinja(v)))
+                .collect();
+            minijinja::Value::from_iter(entries)
+        }
+    }
+}
+
+fn try_jinja_render(
+    template_str: &str,
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+) -> anyhow::Result<String> {
     let mut env = minijinja::Environment::new();
     // Add Python-compat builtins (tojson, etc.)
     minijinja_contrib::add_to_environment(&mut env);
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-    // Register strftime_now: returns today's date string (HF templates use this)
+    // Exact Gregorian calendar date formatter for HF templates' `strftime_now(...)`.
     env.add_function("strftime_now", |fmt: &str| -> String {
-        let now = std::time::SystemTime::now()
+        let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = now.as_secs();
-        let days = secs / 86400;
-        let year = 1970 + (days / 365) as u32;
-        let day_of_year = days % 365;
-        let month = (day_of_year / 30 + 1).min(12) as u32;
-        let day = (day_of_year % 30 + 1) as u32;
-        if fmt.contains("%Y") || fmt.contains("%d") {
-            format!("{:02} {:?} {}", day, month, year)
-        } else {
-            format!("{}-{:02}-{:02}", year, month, day)
-        }
+            .unwrap_or_default()
+            .as_secs();
+        // Howard Hinnant's civil_from_days algorithm (exact leap years).
+        let z = (secs / 86400) as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+        let year = (if month <= 2 { y + 1 } else { y }) as i32;
+        const MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ];
+        const SHORT_MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let m_idx = (month.saturating_sub(1) as usize).min(11);
+        fmt.replace("%Y", &format!("{:04}", year))
+            .replace("%m", &format!("{:02}", month))
+            .replace("%d", &format!("{:02}", day))
+            .replace("%B", MONTHS[m_idx])
+            .replace("%b", SHORT_MONTHS[m_idx])
     });
 
     // Strip HuggingFace-specific non-standard Jinja2 tags that minijinja doesn't support
@@ -398,10 +658,20 @@ fn try_jinja_render(template_str: &str, messages: &[ChatMessage]) -> anyhow::Res
     env.add_template("chat", &cleaned)?;
     let tmpl = env.get_template("chat")?;
 
-    let ctx = minijinja::context! {
-        messages => msgs,
-        add_generation_prompt => true,
-        enable_thinking => false,
+    let ctx = if let Some(t) = tools.filter(|t| !t.is_empty()) {
+        let tools_val: Vec<minijinja::Value> = t.iter().map(json_to_minijinja).collect();
+        minijinja::context! {
+            messages => msgs,
+            tools => tools_val,
+            add_generation_prompt => true,
+            enable_thinking => false,
+        }
+    } else {
+        minijinja::context! {
+            messages => msgs,
+            add_generation_prompt => true,
+            enable_thinking => false,
+        }
     };
 
     let rendered = tmpl.render(ctx)?;

@@ -424,6 +424,15 @@ pub struct CandleBackend {
     // total_seq_len)` while meaning different masks if one passes a sliding
     // window and the other doesn't, or passes a different window length.
     causal_mask_cache: Mutex<HashMap<(usize, usize, Option<usize>, DType), Tensor>>,
+    /// Partial RoPE dimension (`rope.dimension_count` in GGUF, or
+    /// `partial_rotary_factor * head_dim` in HF). `None` = full `head_dim`.
+    rope_dim: Option<usize>,
+    /// Per-(seq_id, layer_idx) depthwise Conv1d rolling history `[kernel-1, d_qkv]`
+    /// for Gated DeltaNet / SSM layers.
+    ssm_conv_state: Mutex<HashMap<(SeqId, usize), Tensor>>,
+    /// Per-(seq_id, layer_idx) recurrent matrix state `[n_heads_v, d_k, d_v]` (F32)
+    /// for Gated DeltaNet layers.
+    ssm_recurrent_state: Mutex<HashMap<(SeqId, usize), Tensor>>,
 }
 
 
@@ -480,6 +489,9 @@ impl CandleBackend {
             inv_freq_cache: Mutex::new(HashMap::new()),
             hadamard_cache: Mutex::new(HashMap::new()),
             causal_mask_cache: Mutex::new(HashMap::new()),
+            rope_dim: None,
+            ssm_conv_state: Mutex::new(HashMap::new()),
+            ssm_recurrent_state: Mutex::new(HashMap::new()),
         }
     }
 
@@ -601,11 +613,12 @@ impl CandleBackend {
 fn profile_operator_category(op: &Operator) -> &'static str {
     match op {
         Operator::MatMul { .. } => "matmul",
-        Operator::PagedAttention { .. } => "attention",
+        Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. } => "attention",
         Operator::RMSNorm { .. } => "norm",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
         Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. }
-        | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. } => "elementwise",
+        | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. }
+        | Operator::ExtractQGate { .. } => "elementwise",
         Operator::Embed { .. } | Operator::PleInput { .. } | Operator::PleLayer { .. } => "embed_ple",
         Operator::VisualEmbed { .. } | Operator::SpliceTensors { .. }
         | Operator::AudioEmbed { .. } | Operator::SpliceAudioTensors { .. }
@@ -650,6 +663,8 @@ impl LlmBackend for CandleBackend {
         // forward_pass call wrongly believe it can append onto someone else's
         // history instead of rebuilding from scratch.
         self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
+        self.ssm_conv_state.lock().retain(|(sid, _), _| *sid != seq_id);
+        self.ssm_recurrent_state.lock().retain(|(sid, _), _| *sid != seq_id);
         // Same reuse hazard for the tracked sequence length itself - a real,
         // confirmed bug (not previously fixed): without this, a reused
         // seq_id's RoPE position offset and KV bookkeeping would start from
@@ -951,9 +966,11 @@ impl LlmBackend for CandleBackend {
                     || name_lower.contains("scale")
                     || name_lower.contains("freq")
                     || name_lower.contains("rotors")
-                    || name_lower.contains("rot");
+                    || name_lower.contains("rot")
+                    || name_lower.contains("ssm_conv1d")
+                    || name_lower.ends_with("ssm_a");
                 let mut fit_in_vram = false;
-                if is_non_matmul && !name_lower.contains("freq") && !name_lower.contains("rot") && !is_per_layer_embd && self.device.is_cuda() {
+                if is_non_matmul && !name_lower.contains("freq") && !name_lower.contains("rot") && !is_per_layer_embd && !self.device.is_cpu() {
                     if let Some(info) = model.tensor_infos.get(name) {
                         // dequantize() produces F32 tensors (4 bytes per element)
                         let size_bytes = (info.shape.dims().iter().product::<usize>() as u64) * 4;
@@ -1081,6 +1098,8 @@ impl LlmBackend for CandleBackend {
                 .map(|v| v as usize);
 
             let key_length_swa = meta_u32_agnostic(&model.metadata, "attention.key_length_swa")
+                .map(|v| v as usize);
+            self.rope_dim = meta_u32_agnostic(&model.metadata, "rope.dimension_count")
                 .map(|v| v as usize);
 
             let rope_theta_swa = meta_f32_agnostic(&model.metadata, "rope.freq_base_swa");
@@ -1304,6 +1323,13 @@ impl LlmBackend for CandleBackend {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
+                        // Skip auxiliary Multi-Token Prediction (MTP) draft-head shards
+                        // (e.g. Qwen 3.5's `model_mtp.safetensors`) which are not part of
+                        // the main decoder graph.
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if fname.contains("_mtp.") || fname.starts_with("mtp.") {
+                            continue;
+                        }
                         sf_files.push(p);
                     }
                 }
@@ -1357,11 +1383,51 @@ impl LlmBackend for CandleBackend {
             // patterns to F16/F32 would silently produce meaningless values
             // instead of a dequantization - exactly the kind of silent
             // wrong-output failure this project's rules forbid).
+            let ct_quant: Option<crate::loader::compressed_tensors::CompressedTensorsFormat> =
+                if packed_quant.is_none() && mlx_quant.is_none() {
+                    match &config_value {
+                        Some(v) => crate::loader::compressed_tensors::detect_compressed_tensors(v)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+            // Read partial RoPE dimension from HF config.json if declared.
+            if let Some(ref cv) = config_value {
+                let tc = cv.get("text_config").unwrap_or(cv);
+                let prf = tc.get("partial_rotary_factor")
+                    .or_else(|| tc.get("rope_parameters").and_then(|rp| rp.get("partial_rotary_factor")))
+                    .or_else(|| tc.get("rope_parameters").and_then(|rp| rp.get("full_attention")).and_then(|fa| fa.get("partial_rotary_factor")))
+                    .and_then(|v| v.as_f64());
+                if let Some(factor) = prf {
+                    if factor > 0.0 && factor < 1.0 {
+                        self.rope_dim = Some(((meta.head_dim as f64) * factor).round() as usize);
+                    }
+                }
+            }
+
             let mut raw_tensors: HashMap<String, Tensor> = HashMap::new();
             for sf_file in sf_files {
-                let loaded = candle_core::safetensors::load(&sf_file, &Device::Cpu)?;
+                let loaded = if ct_quant.is_some() {
+                    crate::loader::compressed_tensors::load_safetensors_supporting_fp8(&sf_file)?
+                } else {
+                    candle_core::safetensors::load(&sf_file, &Device::Cpu)?
+                };
                 for (name, tensor) in loaded {
                     raw_tensors.insert(name, tensor);
+                }
+            }
+
+            if raw_tensors.keys().any(|k| k.starts_with("model.language_model.")) {
+                let renamed: Vec<(String, String)> = raw_tensors.keys()
+                    .filter(|k| k.starts_with("model.language_model."))
+                    .map(|k| (k.clone(), format!("model.{}", k.strip_prefix("model.language_model.").unwrap())))
+                    .collect();
+                for (old_name, new_name) in renamed {
+                    if let Some(t) = raw_tensors.remove(&old_name) {
+                        raw_tensors.insert(new_name, t);
+                    }
                 }
             }
 
@@ -1515,6 +1581,80 @@ impl LlmBackend for CandleBackend {
                      own dequantized bytes, not documentation alone - see loader/mlx.rs.",
                     bases.len(), mlx_cfg.group_size, mlx_cfg.bits, self.compute_dtype
                 );
+            } else if let Some(ct_fmt) = ct_quant {
+                use crate::loader::compressed_tensors::{
+                    CompressedTensorsFormat, dequantize_fp8_linear, dequantize_pack_quantized_linear,
+                };
+                match ct_fmt {
+                    CompressedTensorsFormat::Fp8 => {
+                        let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for name in raw_tensors.keys() {
+                            if let Some(base) = name.strip_suffix(".weight_scale") {
+                                if raw_tensors.contains_key(&format!("{base}.weight")) {
+                                    bases.insert(base.to_string());
+                                }
+                            }
+                        }
+                        for base in &bases {
+                            let w = raw_tensors.get(&format!("{base}.weight"))
+                                .ok_or_else(|| anyhow!("compressed-tensors fp8: missing {base}.weight"))?;
+                            let s = raw_tensors.get(&format!("{base}.weight_scale"))
+                                .ok_or_else(|| anyhow!("compressed-tensors fp8: missing {base}.weight_scale"))?;
+                            let deq = dequantize_fp8_linear(w, s, &Device::Cpu)?;
+                            cpu_tensors.insert(format!("{base}.weight"), deq.to_dtype(self.compute_dtype)?);
+                        }
+                        for (name, tensor) in raw_tensors {
+                            let handled = name.strip_suffix(".weight").map(|b| bases.contains(b)).unwrap_or(false)
+                                || name.strip_suffix(".weight_scale").map(|b| bases.contains(b)).unwrap_or(false)
+                                || name.starts_with("model.visual.")
+                                || name.starts_with("mtp.");
+                            if !handled {
+                                cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
+                            }
+                        }
+                        tracing::info!(
+                            "Dequantized {} compressed-tensors FP8 linear layer(s) to {:?} at load time.",
+                            bases.len(), self.compute_dtype
+                        );
+                    }
+                    CompressedTensorsFormat::PackQuantized { bits, group_size, symmetric } => {
+                        let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for name in raw_tensors.keys() {
+                            if let Some(base) = name.strip_suffix(".weight_packed") {
+                                if raw_tensors.contains_key(&format!("{base}.weight_scale")) {
+                                    bases.insert(base.to_string());
+                                }
+                            }
+                        }
+                        for base in &bases {
+                            let wp = raw_tensors.get(&format!("{base}.weight_packed"))
+                                .ok_or_else(|| anyhow!("compressed-tensors w4a16: missing {base}.weight_packed"))?;
+                            let ws = raw_tensors.get(&format!("{base}.weight_scale"))
+                                .ok_or_else(|| anyhow!("compressed-tensors w4a16: missing {base}.weight_scale"))?;
+                            let wzp = raw_tensors.get(&format!("{base}.weight_zero_point"));
+                            let wsh = raw_tensors.get(&format!("{base}.weight_shape"));
+                            let deq = dequantize_pack_quantized_linear(
+                                wp, ws, wzp, wsh, bits, group_size, symmetric, &Device::Cpu,
+                            )?;
+                            cpu_tensors.insert(format!("{base}.weight"), deq.to_dtype(self.compute_dtype)?);
+                        }
+                        for (name, tensor) in raw_tensors {
+                            let handled = name.strip_suffix(".weight_packed").map(|b| bases.contains(b)).unwrap_or(false)
+                                || name.strip_suffix(".weight_scale").map(|b| bases.contains(b)).unwrap_or(false)
+                                || name.strip_suffix(".weight_zero_point").map(|b| bases.contains(b)).unwrap_or(false)
+                                || name.strip_suffix(".weight_shape").map(|b| bases.contains(b)).unwrap_or(false)
+                                || name.starts_with("model.visual.")
+                                || name.starts_with("mtp.");
+                            if !handled {
+                                cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
+                            }
+                        }
+                        tracing::info!(
+                            "Dequantized {} compressed-tensors W{}A16 (group_size={}) linear layer(s) to {:?} at load time.",
+                            bases.len(), bits, group_size, self.compute_dtype
+                        );
+                    }
+                }
             } else {
                 for (name, tensor) in raw_tensors {
                     cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
@@ -1771,7 +1911,7 @@ impl LlmBackend for CandleBackend {
 
                 for tensor in local_cache.values() {
                     let bytes = tensor.shape().elem_count() as u64 * 2; // F16 = 2 bytes
-                    if tensor.device().is_cuda() {
+                    if !tensor.device().is_cpu() {
                         gpu_count += 1;
                         gpu_bytes += bytes;
                     } else {
@@ -1804,7 +1944,9 @@ impl LlmBackend for CandleBackend {
                             || name_lower.contains("scale")
                             || name_lower.contains("freq")
                             || name_lower.contains("rotors")
-                            || name_lower.contains("rot");
+                            || name_lower.contains("rot")
+                            || name_lower.contains("ssm_conv1d")
+                            || name_lower.ends_with("ssm_a");
 
                         if is_non_matmul {
                             let target_dev = qt.device().clone();
@@ -2009,20 +2151,25 @@ impl LlmBackend for CandleBackend {
             let mut last_path = self.last_image_path.lock();
             let needs_load = match (&active_path, &*last_path, &*cache) {
                 (Some(curr), Some(prev), Some(_)) if curr == prev => false,
+                (None, None, Some(_)) => false,
                 _ => true,
             };
             let pixel_val = if needs_load {
+                // Path changed (or cleared to None): invalidate any cached
+                // `visual_embeddings` so `Operator::VisualEmbed` re-encodes the
+                // new image instead of silently reusing the previous image's
+                // embeddings, and so text/audio turns don't see stale image state.
+                *self.visual_embeddings.lock() = None;
                 let vision_dtype = self.compute_dtype;
                 let loaded = if let Some(ref path_str) = active_path {
                     match crate::backends::vision::load_image_with_norm(Path::new(path_str), img_size, img_mean, img_std, &dev) {
                         Ok(t) => t.to_dtype(vision_dtype)?,
                         Err(e) => {
-                            tracing::warn!("Failed to load image from {path_str}: {e}, using zeros");
-                            Tensor::zeros((1, 3, img_size, img_size), vision_dtype, &dev)?
+                            return Err(anyhow!("Failed to load image from {path_str}: {e}"));
                         }
                     }
                 } else {
-                    Tensor::zeros((1, 3, img_size, img_size), vision_dtype, &dev)?
+                    Tensor::zeros((1, 1), vision_dtype, &dev)?
                 };
                 *cache = Some(loaded.clone());
                 *last_path = active_path.clone();
@@ -2043,24 +2190,26 @@ impl LlmBackend for CandleBackend {
             let mut cached_valid_frames = self.last_audio_valid_frames.lock();
             let needs_load = match (&active_path, &*last_path, &*cache) {
                 (Some(curr), Some(prev), Some(_)) if curr == prev => false,
+                (None, None, Some(_)) => false,
                 _ => true,
             };
             let audio_val = if needs_load {
+                // Path changed (or cleared to None): invalidate cached audio
+                // embeddings so `Operator::AudioEmbed` re-encodes the new clip.
+                *self.audio_embeddings.lock() = None;
                 let audio_dtype = self.compute_dtype;
                 let architecture = self.audio_encoder.as_ref()
                     .map(|e| e.architecture)
                     .unwrap_or(crate::backends::audio::AudioArchitecture::GemmaConformer);
-                let num_mel_bins = architecture.num_mel_bins();
                 let (loaded, valid_frames) = if let Some(ref path_str) = active_path {
                     match crate::backends::audio::load_audio(Path::new(path_str), &dev, architecture) {
                         Ok((t, valid_frames)) => (t.to_dtype(audio_dtype)?, valid_frames),
                         Err(e) => {
-                            tracing::warn!("Failed to load audio from {path_str}: {e}, using zeros");
-                            (Tensor::zeros((1, num_mel_bins, 3000), audio_dtype, &dev)?, 0)
+                            return Err(anyhow!("Failed to load audio from {path_str}: {e}"));
                         }
                     }
                 } else {
-                    (Tensor::zeros((1, num_mel_bins, 3000), audio_dtype, &dev)?, 0)
+                    (Tensor::zeros((1, 1), audio_dtype, &dev)?, 0)
                 };
                 *cache = Some(loaded.clone());
                 *last_path = active_path.clone();
@@ -2084,7 +2233,9 @@ impl LlmBackend for CandleBackend {
                 Operator::Rope { q, k, .. } => vec![q.clone(), k.clone()],
                 Operator::RopeQ { q, .. } => vec![q.clone()],
                 Operator::RopeSkip { q, k, .. } => vec![q.clone(), k.clone()],
-                Operator::PagedAttention { q, k, v, .. } => vec![q.clone(), k.clone(), v.clone()],
+                Operator::PagedAttention { q, k, v, layer_idx, .. } => vec![
+                    q.clone(), k.clone(), v.clone(), format!("layer_{}_q_gate", layer_idx),
+                ],
                 Operator::Activation { input, .. } => vec![input.clone()],
                 Operator::Mul { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
                 Operator::Add { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
@@ -2098,6 +2249,8 @@ impl LlmBackend for CandleBackend {
                 Operator::TensorScale { input, .. } => vec![input.clone()],
                 Operator::PleInput { input_ids, text_embeddings, .. } => vec![input_ids.clone(), text_embeddings.clone()],
                 Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
+                Operator::ExtractQGate { input, .. } => vec![input.clone()],
+                Operator::GatedDeltaNet { input, .. } => vec![input.clone()],
             };
             for input in inputs {
                 last_use.insert(input, idx);
@@ -2153,7 +2306,21 @@ impl LlmBackend for CandleBackend {
                     ctx.insert(output.clone(), out);
                 }
                 Operator::MatMul { input, weight, bias, output } => {
-                    let in_t = ctx.get(input)?;
+                    let mut in_t = ctx.get(input)?;
+                    // Prefill optimization: `lm_head` only needs the LAST token's hidden
+                    // state per sequence (not all `total_tokens` during prefill). Slicing
+                    // before the `[S, hidden] @ [hidden, vocab]` projection cuts prefill
+                    // lm_head compute and VRAM by up to 750x (e.g. 750-token audio prefill).
+                    if (output == "logits" || output == "logits_raw")
+                        && in_t.rank() == 3
+                        && in_t.dim(1)? > num_seqs
+                    {
+                        let last_indices: Vec<u32> = (0..num_seqs)
+                            .map(|i| batch.cu_seqlens[i + 1].saturating_sub(1))
+                            .collect();
+                        let idx_t = Tensor::from_vec(last_indices, num_seqs, in_t.device())?;
+                        in_t = in_t.index_select(&idx_t, 1)?.contiguous()?;
+                    }
                     let qmatmul_opt = if self.explicit_dequantize {
                         None
                     } else {
@@ -2278,12 +2445,13 @@ impl LlmBackend for CandleBackend {
                     let q_4d = q_t.reshape((b_sz, seq_len, layer_n_heads, layer_head_dim))?;
                     let k_4d = k_t.reshape((b_sz, seq_len, layer_n_kv_heads, layer_k_head_dim))?;
 
-                    let key = (head_dim, rope_theta.to_bits());
+                    let eff_rope_dim = self.rope_dim.filter(|&d| d > 0 && d < head_dim).unwrap_or(head_dim);
+                    let key = (eff_rope_dim, rope_theta.to_bits());
                     let (cos, sin) = match cos_sin_step_cache.entry(key) {
                         std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                         std::collections::hash_map::Entry::Vacant(e) => {
-                            let inv_freq = self.get_inv_freq(head_dim, *rope_theta, q_4d.device())?;
-                            let half_dim = head_dim / 2;
+                            let inv_freq = self.get_inv_freq(eff_rope_dim, *rope_theta, q_4d.device())?;
+                            let half_dim = eff_rope_dim / 2;
                             let (c, s) = crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?;
                             let c = c.reshape((b_sz, seq_len, 1, half_dim))?;
                             let s = s.reshape((b_sz, seq_len, 1, half_dim))?;
@@ -2308,12 +2476,13 @@ impl LlmBackend for CandleBackend {
 
                     let q_4d = q_t.reshape((b_sz, seq_len, layer_n_heads, layer_head_dim))?;
 
-                    let key = (head_dim, rope_theta.to_bits());
+                    let eff_rope_dim = self.rope_dim.filter(|&d| d > 0 && d < head_dim).unwrap_or(head_dim);
+                    let key = (eff_rope_dim, rope_theta.to_bits());
                     let (cos, sin) = match cos_sin_step_cache.entry(key) {
                         std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
                         std::collections::hash_map::Entry::Vacant(e) => {
-                            let inv_freq = self.get_inv_freq(head_dim, *rope_theta, q_4d.device())?;
-                            let half_dim = head_dim / 2;
+                            let inv_freq = self.get_inv_freq(eff_rope_dim, *rope_theta, q_4d.device())?;
+                            let half_dim = eff_rope_dim / 2;
                             let (c, s) = crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?;
                             let c = c.reshape((b_sz, seq_len, 1, half_dim))?;
                             let s = s.reshape((b_sz, seq_len, 1, half_dim))?;
@@ -2745,7 +2914,16 @@ impl LlmBackend for CandleBackend {
                     };
 
                     let total_tokens_out = att_out_flat.dim(0)?;
-                    let att_out = att_out_flat.reshape((1, total_tokens_out, layer_n_heads * layer_head_dim))?;
+                    let mut att_out = att_out_flat.reshape((1, total_tokens_out, layer_n_heads * layer_head_dim))?;
+                    if let Ok(q_gate) = ctx.get(&format!("layer_{}_q_gate", layer_idx)) {
+                        let gate_sig = candle_nn::ops::sigmoid(&q_gate)?;
+                        let gate_sig = if gate_sig.dtype() != att_out.dtype() {
+                            gate_sig.to_dtype(att_out.dtype())?
+                        } else {
+                            gate_sig
+                        };
+                        att_out = att_out.broadcast_mul(&gate_sig)?;
+                    }
                     ctx.insert(output.clone(), att_out);
                 }
                 Operator::Activation { input, output, act } => {
@@ -3146,6 +3324,222 @@ impl LlmBackend for CandleBackend {
                     let out = (in_t + proj_normed_3d_aligned)?;
                     ctx.insert(output.clone(), out);
                 }
+                Operator::ExtractQGate { input, output_q, output_gate, layer_idx } => {
+                    let in_t = ctx.get(input)?;
+                    let (b_sz, seq_len, dim) = in_t.dims3()?;
+                    let head_dim = meta.get_head_dim(*layer_idx);
+                    let expected_q = meta.n_heads * head_dim;
+                    if dim == expected_q * 2 {
+                        // Fused [Q, output_gate] per head (e.g. Qwen 3.5 full-attention layers):
+                        // layout is (b_sz, seq_len, n_heads, 2, head_dim).
+                        let reshaped = in_t.reshape((b_sz, seq_len, meta.n_heads, 2, head_dim))?;
+                        let q = reshaped.narrow(3, 0, 1)?.contiguous()?.reshape((b_sz, seq_len, expected_q))?;
+                        let gate = reshaped.narrow(3, 1, 1)?.contiguous()?.reshape((b_sz, seq_len, expected_q))?;
+                        ctx.insert(output_q.clone(), q);
+                        ctx.insert(output_gate.clone(), gate);
+                    } else {
+                        ctx.insert(output_q.clone(), in_t);
+                    }
+                }
+                Operator::GatedDeltaNet {
+                    input,
+                    qkv_weight,
+                    gate_weight,
+                    conv1d_weight,
+                    ssm_a,
+                    dt_bias,
+                    alpha_weight,
+                    beta_weight,
+                    norm_weight,
+                    out_weight,
+                    layer_idx,
+                    eps,
+                    output,
+                } => {
+                    let in_t = ctx.get(input)?;
+                    let (b_sz, total_tokens, _) = in_t.dims3()?;
+                    let dev = in_t.device().clone();
+                    let orig_dtype = in_t.dtype();
+
+                    // Helper to run either QMatMul (GGUF) or dense MatMul (SafeTensors).
+                    let run_proj = |x: &Tensor, w_name: &str, local_cache: &mut HashMap<String, Tensor>| -> Result<Tensor> {
+                        let qm_opt = if self.explicit_dequantize {
+                            None
+                        } else {
+                            self.qmatmul_cache.lock().get(w_name).cloned()
+                        };
+                        if let Some(qm) = qm_opt {
+                            let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
+                            let (b, m, k) = x_f32.dims3()?;
+                            let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                            let n = y.dim(1)?;
+                            Ok(y.reshape((b, m, n))?)
+                        } else {
+                            let w = self.get_weight(w_name, local_cache)?.to_device(x.device())?;
+                            let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
+                            let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
+                            let (b, m, k) = x_al.dims3()?;
+                            let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
+                            let n = y.dim(1)?;
+                            Ok(y.reshape((b, m, n))?)
+                        }
+                    };
+
+                    let qkv_all = run_proj(&in_t, qkv_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?; // [T, d_qkv]
+                    let z_all = run_proj(&in_t, gate_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?;  // [T, d_inner]
+                    let alpha_all = run_proj(&in_t, alpha_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?; // [T, n_heads_v]
+                    let beta_all = run_proj(&in_t, beta_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?;   // [T, n_heads_v]
+
+                    let d_qkv = qkv_all.dim(1)?;
+                    let d_inner = z_all.dim(1)?;
+                    let n_heads_v = alpha_all.dim(1)?;
+                    let d_head = d_inner / n_heads_v.max(1);
+                    let n_heads_k = if d_qkv >= d_inner && d_head > 0 {
+                        ((d_qkv - d_inner) / (2 * d_head)).max(1)
+                    } else {
+                        n_heads_v
+                    };
+                    let qk_dim = n_heads_k * d_head;
+                    let k_rep = (n_heads_v / n_heads_k.max(1)).max(1);
+
+                    // Conv1d weight: GGUF stores [d_qkv, kernel] (Candle reverses dims from [4, 6144] -> [6144, 4])
+                    // or [d_qkv, 1, kernel] in HF SafeTensors; normalize to [kernel, d_qkv] F32 on `dev`.
+                    let conv_w_raw = self.get_weight(conv1d_weight, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
+                    let conv_w = match conv_w_raw.rank() {
+                        3 => conv_w_raw.squeeze(1)?.t()?.contiguous()?, // [d_qkv, 1, k] -> [k, d_qkv]
+                        2 => {
+                            let (r0, _r1) = conv_w_raw.dims2()?;
+                            if r0 == d_qkv { conv_w_raw.t()?.contiguous()? } else { conv_w_raw.contiguous()? }
+                        }
+                        r => return Err(anyhow!("GatedDeltaNet: unsupported conv1d rank {r}")),
+                    };
+                    let kernel_size = conv_w.dim(0)?;
+
+                    let ssm_a_raw = self.get_weight(ssm_a, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
+                    // GGUF `ssm_a` is already `-exp(A_log)` (negative); HF `A_log` needs `-exp(A_log)`.
+                    let a_neg = if ssm_a.ends_with("A_log") {
+                        ssm_a_raw.exp()?.neg()?
+                    } else {
+                        ssm_a_raw
+                    };
+                    let dt_b = if let Some(dt_name) = dt_bias {
+                        Some(self.get_weight(dt_name, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?)
+                    } else {
+                        None
+                    };
+                    let ssm_norm_w = self.get_weight(norm_weight, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
+                    let q_scale = 1.0f64 / (d_head as f64).sqrt();
+
+                    let mut seq_outputs = Vec::with_capacity(batch.seq_ids.len());
+                    for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
+                        let tok_start = batch.cu_seqlens[i] as usize;
+                        let this_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
+                        let qkv_seq = qkv_all.narrow(0, tok_start, this_len)?;
+                        let z_seq = z_all.narrow(0, tok_start, this_len)?;
+                        let alpha_seq = alpha_all.narrow(0, tok_start, this_len)?;
+                        let beta_seq = beta_all.narrow(0, tok_start, this_len)?;
+
+                        // 1. Causal depthwise Conv1d + SiLU using rolling [kernel_size - 1, d_qkv] state
+                        let pad_len = kernel_size.saturating_sub(1);
+                        let prev_conv = self.ssm_conv_state.lock().get(&(seq_id, *layer_idx)).cloned();
+                        let conv_input = if pad_len > 0 {
+                            let prev = match prev_conv {
+                                Some(t) => t,
+                                None => Tensor::zeros((pad_len, d_qkv), DType::F32, &dev)?,
+                            };
+                            let cat = Tensor::cat(&[&prev, &qkv_seq], 0)?;
+                            let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?;
+                            self.ssm_conv_state.lock().insert((seq_id, *layer_idx), new_state);
+                            cat
+                        } else {
+                            qkv_seq.clone()
+                        };
+                        let mut conv_acc = Tensor::zeros((this_len, d_qkv), DType::F32, &dev)?;
+                        for k_idx in 0..kernel_size {
+                            let slice = conv_input.narrow(0, k_idx, this_len)?;
+                            let w_row = conv_w.narrow(0, k_idx, 1)?;
+                            conv_acc = (conv_acc + slice.broadcast_mul(&w_row)?)?;
+                        }
+                        let qkv_act = (&conv_acc * &candle_nn::ops::sigmoid(&conv_acc)?)?;
+
+                        // 2. Split Q, K, V and L2-normalize Q and K per head
+                        let q_raw = qkv_act.narrow(1, 0, qk_dim)?.reshape((this_len, n_heads_k, d_head))?;
+                        let k_raw = qkv_act.narrow(1, qk_dim, qk_dim)?.reshape((this_len, n_heads_k, d_head))?;
+                        let v_raw = qkv_act.narrow(1, 2 * qk_dim, d_inner)?.reshape((this_len, n_heads_v, d_head))?;
+
+                        let l2_norm = |t: &Tensor| -> Result<Tensor> {
+                            let denom = (t.sqr()?.sum_keepdim(2)? + 1e-6f64)?.sqrt()?;
+                            Ok(t.broadcast_div(&denom)?)
+                        };
+                        let mut q_normed = (l2_norm(&q_raw)? * q_scale)?;
+                        let mut k_normed = l2_norm(&k_raw)?;
+                        if k_rep > 1 {
+                            q_normed = q_normed
+                                .unsqueeze(2)?
+                                .expand((this_len, n_heads_k, k_rep, d_head))?
+                                .reshape((this_len, n_heads_v, d_head))?
+                                .contiguous()?;
+                            k_normed = k_normed
+                                .unsqueeze(2)?
+                                .expand((this_len, n_heads_k, k_rep, d_head))?
+                                .reshape((this_len, n_heads_v, d_head))?
+                                .contiguous()?;
+                        }
+
+                        // 3. Decay & beta gates: g = a_neg * softplus(alpha + dt_bias), decay = exp(g)
+                        let alpha_plus = if let Some(ref b) = dt_b {
+                            alpha_seq.broadcast_add(&b.unsqueeze(0)?)?
+                        } else {
+                            alpha_seq
+                        };
+                        let sp = (alpha_plus.relu()? + (alpha_plus.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+                        let decay_all = sp.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?; // [this_len, n_heads_v]
+                        let beta_all_g = candle_nn::ops::sigmoid(&beta_seq)?;            // [this_len, n_heads_v]
+
+                        // 4. Recurrent DeltaNet state update
+                        let mut state = self.ssm_recurrent_state.lock()
+                            .get(&(seq_id, *layer_idx))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                Tensor::zeros((n_heads_v, d_head, d_head), DType::F32, &dev)
+                                    .expect("zeros allocation for ssm_recurrent_state")
+                            });
+
+                        let mut y_steps = Vec::with_capacity(this_len);
+                        for t in 0..this_len {
+                            let q_t = q_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
+                            let k_t = k_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
+                            let v_t = v_raw.narrow(0, t, 1)?.squeeze(0)?;    // [H, D]
+                            let d_t = decay_all.narrow(0, t, 1)?.reshape((n_heads_v, 1, 1))?;
+                            let b_t = beta_all_g.narrow(0, t, 1)?.reshape((n_heads_v, 1))?;
+
+                            state = state.broadcast_mul(&d_t)?;
+                            // v_pred = S^T @ k_t  -> (H, D_k, D_v) * (H, D_k, 1) -> sum dim 1 -> (H, D_v)
+                            let v_pred = state.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
+                            let delta = (v_t - v_pred)?.broadcast_mul(&b_t)?; // [H, D_v]
+                            // S += k_t[:, :, None] * delta[:, None, :]
+                            let outer = k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?;
+                            state = (state + outer)?;
+                            // y_t = S^T @ q_t -> (H, D_v)
+                            let y_t = state.broadcast_mul(&q_t.unsqueeze(2)?)?.sum(1)?;
+                            y_steps.push(y_t.unsqueeze(0)?);
+                        }
+                        self.ssm_recurrent_state.lock().insert((seq_id, *layer_idx), state);
+
+                        let y_seq = Tensor::cat(&y_steps, 0)?; // [this_len, n_heads_v, d_head]
+                        // 5. Per-head RMSNorm * SiLU(z)
+                        let y_normed = candle_nn::ops::rms_norm(&y_seq.contiguous()?, &ssm_norm_w, *eps)?;
+                        let y_flat = y_normed.reshape((this_len, d_inner))?;
+                        let z_act = (&z_seq * &candle_nn::ops::sigmoid(&z_seq)?)?;
+                        let y_gated = (y_flat * z_act)?;
+                        seq_outputs.push(y_gated);
+                    }
+
+                    let y_cat = Tensor::cat(&seq_outputs, 0)?.reshape((b_sz, total_tokens, d_inner))?;
+                    let out = run_proj(&y_cat, out_weight, &mut local_cache)?;
+                    let out = if out.dtype() != orig_dtype { out.to_dtype(orig_dtype)? } else { out };
+                    ctx.insert(output.clone(), out);
+                }
             }
 
             if let Some(t0) = profile_t_op_start {
@@ -3193,28 +3587,33 @@ impl LlmBackend for CandleBackend {
         let mut next_tokens = Vec::with_capacity(num_seqs);
         let mut batch_logits = Vec::with_capacity(num_seqs);
 
-        for i in 0..num_seqs {
-            // Per-sequence length (from cu_seqlens, the authoritative source of how many
-            // tokens sequence `i` actually contributed to this batch) must be > 0 before
-            // we can subtract 1 to index the last token's logits — a batch entry with
-            // zero tokens would otherwise underflow (usize) and panic/wrap.
-            let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
-            if this_seq_len == 0 {
-                return Err(anyhow!(
-                    "forward_pass: sequence at batch index {} has zero tokens (cu_seqlens[{}]={}, cu_seqlens[{}]={}) — cannot extract next-token logits",
-                    i, i, batch.cu_seqlens[i], i + 1, batch.cu_seqlens[i + 1]
-                ));
+        let logits_is_presliced = logits.dim(1)? == num_seqs && num_seqs < total_tokens;
+        // Single batched D2H transfer for all sequences in the batch (1 CUDA sync
+        // instead of N sequential stalls at high concurrency).
+        let all_seq_logits: Vec<Vec<f32>> = if logits_is_presliced || logits.dim(1)? == num_seqs {
+            logits.squeeze(0)?.to_dtype(DType::F32)?.to_vec2::<f32>()?
+        } else {
+            let mut per_seq = Vec::with_capacity(num_seqs);
+            for i in 0..num_seqs {
+                let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
+                if this_seq_len == 0 {
+                    return Err(anyhow!(
+                        "forward_pass: sequence at batch index {} has zero tokens (cu_seqlens[{}]={}, cu_seqlens[{}]={}) — cannot extract next-token logits",
+                        i, i, batch.cu_seqlens[i], i + 1, batch.cu_seqlens[i + 1]
+                    ));
+                }
+                let last_abs_idx = batch.cu_seqlens[i + 1] as usize - 1;
+                let seq_logits_t = logits.narrow(0, 0, 1)?.narrow(1, last_abs_idx, 1)?.squeeze(0)?.squeeze(0)?;
+                per_seq.push(seq_logits_t.to_dtype(DType::F32)?.to_vec1::<f32>()?);
             }
-            let last_abs_idx = batch.cu_seqlens[i + 1] as usize - 1;
-            let seq_logits_t = logits.narrow(0, 0, 1)?.narrow(1, last_abs_idx, 1)?.squeeze(0)?.squeeze(0)?;
-            let seq_logits = seq_logits_t.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            per_seq
+        };
 
-
-
+        for seq_logits in all_seq_logits {
             let mut max_idx = 0;
-            let mut max_val_ref = seq_logits[0];
+            let mut max_val_ref = f32::NEG_INFINITY;
             for (idx, &val) in seq_logits.iter().enumerate() {
-                if val > max_val_ref {
+                if !val.is_nan() && val > max_val_ref {
                     max_val_ref = val;
                     max_idx = idx;
                 }

@@ -238,8 +238,17 @@ fn rotate_interleaved(
     n_heads: usize,
     head_dim: usize,
 ) -> Result<Tensor> {
-    let half_dim = head_dim / 2;
-    let x_reshaped = x.reshape((b_sz, seq_len, n_heads, half_dim, 2))?;
+    let half_dim = cos.dim(candle_core::D::Minus1)?;
+    let rope_dim = half_dim * 2;
+    let (x_rot, x_pass) = if rope_dim < head_dim {
+        (
+            x.narrow(candle_core::D::Minus1, 0, rope_dim)?.contiguous()?,
+            Some(x.narrow(candle_core::D::Minus1, rope_dim, head_dim - rope_dim)?),
+        )
+    } else {
+        (x.clone(), None)
+    };
+    let x_reshaped = x_rot.reshape((b_sz, seq_len, n_heads, half_dim, 2))?;
     let x1 = x_reshaped.narrow(candle_core::D::Minus1, 0, 1)?;
     let x2 = x_reshaped.narrow(candle_core::D::Minus1, 1, 1)?;
 
@@ -248,7 +257,12 @@ fn rotate_interleaved(
 
     let out1 = (x1.broadcast_mul(&cos)? - x2.broadcast_mul(&sin)?)?;
     let out2 = (x1.broadcast_mul(&sin)? + x2.broadcast_mul(&cos)?)?;
-    Ok(Tensor::cat(&[out1, out2], candle_core::D::Minus1)?.reshape((b_sz, seq_len, n_heads, head_dim))?)
+    let rotated = Tensor::cat(&[out1, out2], candle_core::D::Minus1)?.reshape((b_sz, seq_len, n_heads, rope_dim))?;
+    if let Some(pass) = x_pass {
+        Ok(Tensor::cat(&[&rotated, &pass], candle_core::D::Minus1)?)
+    } else {
+        Ok(rotated)
+    }
 }
 
 // ---------------------------------------------------------------------------

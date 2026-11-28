@@ -108,16 +108,13 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     if let Some(arr) = lookup("layer_types").and_then(|v| v.as_array()) {
         let unsupported: std::collections::BTreeSet<&str> = arr.iter()
             .filter_map(|v| v.as_str())
-            .filter(|s| *s != "full_attention" && *s != "sliding_attention")
+            .filter(|s| *s != "full_attention" && *s != "sliding_attention" && *s != "linear_attention")
             .collect();
         if !unsupported.is_empty() {
             return Err(anyhow!(
                 "this model's config.json declares layer_types {:?}, which include layer \
                  kind(s) {:?} that llm-rs's graph builder does not implement (only \
-                 \"full_attention\"/\"sliding_attention\" are supported today - this looks \
-                 like a hybrid attention/recurrent-mixer architecture, e.g. a Mamba/gated-\
-                 DeltaNet-style linear-attention hybrid, which needs its own dedicated \
-                 integration, not a config-parsing workaround)",
+                 \"full_attention\"/\"sliding_attention\"/\"linear_attention\" are supported today)",
                 arr, unsupported,
             ));
         }

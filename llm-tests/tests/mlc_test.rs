@@ -1192,6 +1192,8 @@ async fn test_http_chat_completions_returns_200() {
         temperature: Some(0.5),
         top_p: Some(0.9),
         max_tokens: Some(5),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -1240,6 +1242,8 @@ async fn test_http_chat_completions_response_has_choices() {
         temperature: None,
         top_p: None,
         max_tokens: Some(3),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app

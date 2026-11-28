@@ -41,7 +41,14 @@ pub(crate) fn splice_visual_embeddings(
         return Ok(text_embeds.clone());
     }
 
-    // --- Strategy 1: longest consecutive run (model-agnostic) ---
+    // --- Strategy 1: exact-length consecutive run (handles combined image+audio
+    // prompts cleanly where two different pad runs coexist in one sequence) ---
+    let target_len = visual_embeds.dim(1)?;
+    if let Some(run_start) = find_run_of_len(token_ids, target_len) {
+        return splice_at(text_embeds, visual_embeds, run_start, target_len, seq_len);
+    }
+
+    // --- Strategy 2: longest consecutive run (model-agnostic fallback) ---
     let (max_run_len, max_run_start) = find_longest_run(token_ids);
     if max_run_len >= 16 {
         return splice_at(text_embeds, visual_embeds, max_run_start, max_run_len, seq_len);
@@ -67,6 +74,28 @@ pub(crate) fn splice_visual_embeddings(
 
     // No placeholder found — return unmodified.
     Ok(text_embeds.clone())
+}
+
+/// Find the start index of the last consecutive run of identical token IDs
+/// whose exact length equals `target_len` (picking the last matching run ensures
+/// multi-turn chats with a new image/audio splice into the newest turn).
+fn find_run_of_len(token_ids: &[u32], target_len: usize) -> Option<usize> {
+    if target_len < 16 || token_ids.len() < target_len {
+        return None;
+    }
+    let mut matched = None;
+    let mut i = 0;
+    while i < token_ids.len() {
+        let mut j = i + 1;
+        while j < token_ids.len() && token_ids[j] == token_ids[i] {
+            j += 1;
+        }
+        if j - i == target_len {
+            matched = Some(i);
+        }
+        i = j;
+    }
+    matched
 }
 
 /// Find the start index and length of the longest run of identical token IDs.
@@ -152,8 +181,12 @@ pub(crate) fn splice_audio_embeddings(
         return Ok(text_embeds.clone());
     }
 
-    // Since chat.rs expands <audio> into 750 tokens of either <|audio_pad|> or <|audio|> etc.,
-    // the longest run of identical tokens in the sequence will represent the audio placeholder.
+    // Prefer an exact-length run matching `audio_embeds.dim(1)` so combined
+    // image+audio prompts never confuse the image pad run with the audio pad run.
+    let target_len = audio_embeds.dim(1)?;
+    if let Some(run_start) = find_run_of_len(token_ids, target_len) {
+        return splice_at(text_embeds, audio_embeds, run_start, target_len, seq_len);
+    }
     let (max_run_len, max_run_start) = find_longest_run(token_ids);
     if max_run_len >= 16 {
         return splice_at(text_embeds, audio_embeds, max_run_start, max_run_len, seq_len);

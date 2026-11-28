@@ -130,6 +130,14 @@ pub fn dequantize_mlx_linear(
     bits: usize,
     device: &Device,
 ) -> Result<Tensor> {
+    if !matches!(bits, 2 | 4 | 8) {
+        return Err(anyhow!(
+            "MLX dequantize: unsupported bit width {bits} (only 2, 4, or 8 bits are supported)"
+        ));
+    }
+    if group_size == 0 {
+        return Err(anyhow!("MLX dequantize: group_size must be > 0"));
+    }
     let per_word = 32 / bits;
     let mask: u32 = (1u32 << bits) - 1;
 

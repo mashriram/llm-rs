@@ -151,7 +151,7 @@ impl HardwareProfile {
                     "CUDA is available but nvidia-smi query and CUDA driver API both failed. \
                      Cannot determine free VRAM safely. Falling back to CPU. Set LLM_FORCE_CUDA=1 to override (risk: OOM)."
                 );
-                if std::env::var("LLM_FORCE_CUDA").is_ok() {
+                if !matches!(std::env::var("LLM_FORCE_CUDA").as_deref(), Err(_) | Ok("") | Ok("0") | Ok("false")) {
                     // User explicitly opts in; assume conservative 4 GB.
                     gpu_vram_total_bytes = Some(4 * 1024 * 1024 * 1024);
                     gpu_vram_free_bytes = Some(3 * 1024 * 1024 * 1024);
@@ -189,7 +189,7 @@ impl HardwareProfile {
     /// long sequences. On CUDA, checks free VRAM. On CPU, checks free RAM and
     /// refuses to load if the model would OOM (clean error > OS kill).
     pub fn choose_device(&self, estimated_bytes: u64) -> Result<BackendChoice, String> {
-        if std::env::var("LLM_FORCE_CPU").is_ok() {
+        if !matches!(std::env::var("LLM_FORCE_CPU").as_deref(), Err(_) | Ok("") | Ok("0") | Ok("false")) {
             info!("LLM_FORCE_CPU is set → forcing CPU execution.");
             return Ok(BackendChoice::Cpu);
         }

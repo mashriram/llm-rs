@@ -384,12 +384,26 @@ async fn main() -> anyhow::Result<()> {
             // Gemma-Conformer (2 stride-2 convs -> 750), 2x for Whisper (one
             // stride-1 + one stride-2 conv -> 1500). `audio_num_mel_bins`
             // already tells us which architecture this is (128 vs 80).
+            let (audio_start, audio_end) = if tokenizer.token_to_id("<|audio>").is_some()
+                && tokenizer.token_to_id("<audio|>").is_some() {
+                (Some("<|audio>"), Some("<audio|>"))
+            } else if tokenizer.token_to_id("<|audio_bos|>").is_some()
+                && tokenizer.token_to_id("<|audio_eos|>").is_some() {
+                (Some("<|audio_bos|>"), Some("<|audio_eos|>"))
+            } else {
+                (None, None)
+            };
+
             let num_audio_tokens = match meta.audio_num_mel_bins {
                 Some(80) => 1500,  // Whisper: 3000 / 2
                 _ => 750,          // Gemma-Conformer (128 mel bins): 3000 / 4
             };
             let pads = pad_token.repeat(num_audio_tokens);
-            prompt_str = prompt_str.replace("<audio>", &pads);
+            let replacement = match (audio_start, audio_end) {
+                (Some(st), Some(et)) => format!("{st}{pads}{et}"),
+                _ => pads,
+            };
+            prompt_str = prompt_str.replace("<audio>", &replacement);
         }
         let mut prompt_tokens = tokenizer.encode(&prompt_str, true)?;
         maybe_prepend_bos(&mut prompt_tokens, &meta);

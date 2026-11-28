@@ -119,6 +119,30 @@ pub enum Operator {
         post_per_layer_input_norm: String,
         output: String,
     },
+    /// Split fused `[Q, gate]` projection when `q_proj` is `2 * n_heads * head_dim`
+    /// wide (no-op passthrough for standard `[Q]` projections).
+    ExtractQGate {
+        input: String,
+        output_q: String,
+        output_gate: String,
+        layer_idx: usize,
+    },
+    /// Gated DeltaNet recurrent linear-attention block (e.g. Qwen 3.5).
+    GatedDeltaNet {
+        input: String,
+        qkv_weight: String,
+        gate_weight: String,
+        conv1d_weight: String,
+        ssm_a: String,
+        dt_bias: Option<String>,
+        alpha_weight: String,
+        beta_weight: String,
+        norm_weight: String,
+        out_weight: String,
+        layer_idx: usize,
+        eps: f32,
+        output: String,
+    },
 }
 
 #[derive(Debug, Clone)]

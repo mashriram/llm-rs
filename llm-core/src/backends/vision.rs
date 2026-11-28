@@ -137,6 +137,12 @@ impl VisionEncoder {
             // target device, so we dequantize directly there.
             let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             for name in model.tensor_infos.keys() {
+                // Only load vision/projector tensors (`v.*` and `mm.*`) from combined
+                // multimodal mmproj GGUF files — skipping `a.*` audio tensors avoids
+                // duplicating ~500 MB+ of audio weights inside VisionEncoder VRAM.
+                if !name.starts_with("v.") && !name.starts_with("mm.") {
+                    continue;
+                }
                 // Skip quantization scale/min/max tensors (input_max, input_min, output_max, output_min)
                 // These are calibration tensors from quantized models, not actual weights.
                 let last_part = name.rsplit('.').next().unwrap_or("");
@@ -152,24 +158,34 @@ impl VisionEncoder {
                 raw_weights.insert(name.clone(), tensor);
             }
         } else {
-            // Load from Safetensors directory or file
+            // Load from Safetensors onto CPU first, then upload ONLY vision/projector
+            // tensors to `device` so we never duplicate the entire LLM in GPU VRAM.
+            let cpu = Device::Cpu;
             let loaded = if path.is_dir() {
                 let mut sfs = HashMap::new();
                 for entry in std::fs::read_dir(path)?.flatten() {
                     let p = entry.path();
                     if p.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
-                        let chunk = candle_core::safetensors::load(&p, device)?;
+                        let chunk = candle_core::safetensors::load(&p, &cpu)?;
                         sfs.extend(chunk);
                     }
                 }
                 sfs
             } else {
-                candle_core::safetensors::load(path, device)?
+                candle_core::safetensors::load(path, &cpu)?
             };
 
             let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             for (k, v) in loaded {
-                raw_weights.insert(k, v.to_dtype(vision_dtype)?);
+                let is_vision_key = k.contains("vision")
+                    || k.contains("visual")
+                    || k.contains("patch_embedding")
+                    || k.contains("position_embedding")
+                    || k.contains("multi_modal_projector");
+                if !is_vision_key {
+                    continue;
+                }
+                raw_weights.insert(k, v.to_dtype(vision_dtype)?.to_device(device)?);
             }
 
             // If config.json is present in the parent or same folder, parse it

@@ -144,6 +144,8 @@ async fn test_chat_completions_non_streaming() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -184,6 +186,8 @@ async fn test_chat_completions_streaming() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -219,6 +223,8 @@ async fn test_max_tokens_over_limit_is_rejected() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(999_999_999),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -258,6 +264,8 @@ async fn test_oversized_request_body_is_rejected() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -295,4 +303,41 @@ fn test_qwen_arch_uses_chatml_format() {
     let messages = vec![ChatMessage { role: "user".to_string(), content: "hi".to_string() }];
     let rendered = llm_cli::render_prompt(&messages, &meta);
     assert!(rendered.contains("<|im_start|>user"), "expected ChatML format, got: {}", rendered);
+}
+
+#[test]
+fn test_parse_tool_calls_qwen_and_gemma4_formats() {
+    let qwen_out = "Sure!\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>";
+    let (clean, calls) = llm_cli::parse_tool_calls(qwen_out, 42);
+    assert_eq!(clean, "Sure!");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "get_weather");
+    assert!(calls[0].function.arguments.contains("Paris"));
+
+    let gemma_out = "<|call:get_weather{\"city\":\"Tokyo\"}|>";
+    let (clean_g, calls_g) = llm_cli::parse_tool_calls(gemma_out, 99);
+    assert!(clean_g.is_empty());
+    assert_eq!(calls_g.len(), 1);
+    assert_eq!(calls_g[0].function.name, "get_weather");
+    assert!(calls_g[0].function.arguments.contains("Tokyo"));
+}
+
+#[test]
+fn test_openai_multimodal_array_content_deserialization() {
+    let payload = r#"{
+        "model": "gemma4",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+                    {"type": "text", "text": "Describe this image."}
+                ]
+            }
+        ]
+    }"#;
+    let req: ChatCompletionRequest = serde_json::from_str(payload).unwrap();
+    assert_eq!(req.messages.len(), 1);
+    assert!(req.messages[0].content.contains("<image>"));
+    assert!(req.messages[0].content.contains("Describe this image."));
 }

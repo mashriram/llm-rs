@@ -103,6 +103,13 @@ impl AudioEncoder {
             let cpu = Device::Cpu;
             let audio_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             for name in model.tensor_infos.keys() {
+                // Only load audio tensors (`a.*`, `audio*`) from combined multimodal
+                // mmproj GGUF files — skipping `v.*`/`mm.*` vision tensors avoids
+                // duplicating ~500 MB+ of vision weights inside AudioEncoder VRAM
+                // (which caused OOM on 8 GB GPUs during audio prefill).
+                if !name.starts_with("a.") && !name.contains("audio") {
+                    continue;
+                }
                 let qtensor = model.tensor(&mut file, name, &cpu)
                     .context(format!("Failed to load audio tensor {}", name))?;
                 let tensor = qtensor.dequantize(&cpu)
@@ -112,24 +119,33 @@ impl AudioEncoder {
                 raw_weights.insert(name.clone(), tensor);
             }
         } else {
-            // Safetensors
+            // Safetensors: load on CPU first and upload ONLY audio tensors to `device`
+            // so we never duplicate the full LLM/vision weights in GPU VRAM.
+            let cpu = Device::Cpu;
             let loaded = if path.is_dir() {
                 let mut sfs = HashMap::new();
                 for entry in std::fs::read_dir(path)?.flatten() {
                     let p = entry.path();
                     if p.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
-                        let chunk = candle_core::safetensors::load(&p, device)?;
+                        let chunk = candle_core::safetensors::load(&p, &cpu)?;
                         sfs.extend(chunk);
                     }
                 }
                 sfs
             } else {
-                candle_core::safetensors::load(path, device)?
+                candle_core::safetensors::load(path, &cpu)?
             };
 
             let audio_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             for (k, v) in loaded {
-                raw_weights.insert(k, v.to_dtype(audio_dtype)?);
+                let is_audio_key = k.starts_with("a.")
+                    || k.contains("audio")
+                    || k.contains("conformer")
+                    || k.contains("whisper");
+                if !is_audio_key {
+                    continue;
+                }
+                raw_weights.insert(k, v.to_dtype(audio_dtype)?.to_device(device)?);
             }
 
             // Read audio dimensions from HF sidecar files (`config.json`'s
@@ -932,7 +948,14 @@ fn clippable_linear_forward(
 }
 
 fn softplus(x: &Tensor) -> Result<Tensor> {
-    Ok((x.exp()? + 1.0)?.log()?)
+    // Numerically stable softplus in F32: relu(x) + ln(1 + exp(-|x|)), avoiding
+    // F16 exp() overflow for x > 11.09.
+    let orig_dtype = x.dtype();
+    let x_f32 = if orig_dtype == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
+    let pos = x_f32.relu()?;
+    let neg_abs = x_f32.abs()?.neg()?;
+    let out_f32 = (pos + (neg_abs.exp()? + 1.0)?.log()?)?;
+    if orig_dtype == DType::F32 { Ok(out_f32) } else { Ok(out_f32.to_dtype(orig_dtype)?) }
 }
 
 fn glu(x: &Tensor) -> Result<Tensor> {
