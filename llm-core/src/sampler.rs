@@ -8,16 +8,31 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 /// without flooding the log on every decode step.
 static NAN_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// `partial_cmp(..).unwrap_or(Equal)` alone is NOT NaN-safe: it makes NaN
+/// compare as "equal" to every value it's compared against, which violates
+/// the total-order contract `sort_unstable_by` requires (NaN==5.0 and
+/// NaN==3.0 but 5.0>3.0 is not transitive) and does NOT reliably sort NaN
+/// to one end - where it lands is unspecified, so a NaN entry could end up
+/// looking like a top candidate instead of being excluded. Substituting
+/// `NEG_INFINITY` for NaN before comparing removes NaN from the comparison
+/// entirely (two non-NaN floats always have a defined order), which both
+/// restores a true total order AND guarantees NaN sorts last in descending
+/// order - a real, confirmed bug fix, not just a restated intent.
+#[inline]
+fn desc_key(v: f32) -> f32 {
+    if v.is_nan() { f32::NEG_INFINITY } else { v }
+}
+
 /// NaN-safe descending sort for `(prob, idx)` tuples; NaNs sort last.
 #[inline]
 fn cmp_desc_prob(a: &(f32, usize), b: &(f32, usize)) -> Ordering {
-    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+    desc_key(b.0).partial_cmp(&desc_key(a.0)).unwrap_or(Ordering::Equal)
 }
 
 /// NaN-safe descending sort for `(idx, logit)` tuples; NaNs sort last.
 #[inline]
 fn cmp_desc_logit(a: &(usize, f32), b: &(usize, f32)) -> Ordering {
-    b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)
+    desc_key(b.1).partial_cmp(&desc_key(a.1)).unwrap_or(Ordering::Equal)
 }
 
 
@@ -38,14 +53,23 @@ pub fn sample_logits(
 
     // 2. Greedy search (Temperature = 0)
     if params.temperature <= 1e-5 {
-        let mut max_idx = 0;
-        let mut max_val = local_logits[0];
+        // Seeding `max_val` from `local_logits[0]` meant a NaN at index 0
+        // poisoned every comparison after it (`val > NaN` is always false),
+        // so `max_idx` got stuck at 0 regardless of the real max elsewhere
+        // in the vector - a real, confirmed bug. Seeding from `NEG_INFINITY`
+        // and explicitly skipping NaN candidates fixes it at the root.
+        let mut best: Option<(usize, f32)> = None;
         for (i, &val) in local_logits.iter().enumerate() {
-            if val > max_val {
-                max_val = val;
-                max_idx = i;
+            if val.is_nan() {
+                continue;
+            }
+            if best.is_none_or(|(_, max_val)| val > max_val) {
+                best = Some((i, val));
             }
         }
+        let (max_idx, _) = best.ok_or_else(|| anyhow::anyhow!(
+            "sample_logits: every logit is NaN - a real upstream numerical bug, not a case this sampler can recover from"
+        ))?;
         return Ok(max_idx as u32);
     }
 
@@ -58,7 +82,15 @@ pub fn sample_logits(
         .iter()
         .enumerate()
         .map(|(idx, &l)| {
+            // A NaN logit (or `max_logit` itself being NaN, which happens
+            // when EVERY logit in this step is NaN) must become 0.0 here,
+            // not NaN: a NaN probability poisons `sum_prob` below (NaN
+            // propagates through `.sum()`), which previously made the
+            // `sum_prob > 0.0` normalization check silently false and left
+            // every probability un-normalized rather than treating only
+            // the genuinely-invalid entries as impossible.
             let p = if l == f32::NEG_INFINITY { 0.0 } else { (l - max_logit).exp() };
+            let p = if p.is_nan() { 0.0 } else { p };
             (p, idx)
         })
         .collect();
@@ -70,9 +102,11 @@ pub fn sample_logits(
         }
     }
 
-    // 5. Sort probabilities descending (NaN-safe: NaN logits sort last)
-    if probs.iter().any(|(p, _)| p.is_nan()) && !NAN_WARNED.swap(true, AtomicOrdering::Relaxed) {
-        tracing::warn!("NaN probabilities in sampler — numerical bug upstream; NaN tokens excluded by top-k/p");
+    // 5. Sort probabilities descending (`probs` itself can no longer contain
+    // NaN - zeroed at the source above - so check the original logits to
+    // decide whether this step's warning fires).
+    if local_logits.iter().any(|l| l.is_nan()) && !NAN_WARNED.swap(true, AtomicOrdering::Relaxed) {
+        tracing::warn!("NaN logits in sampler — numerical bug upstream; NaN tokens treated as zero-probability");
     }
     probs.sort_unstable_by(cmp_desc_prob);
 
@@ -126,7 +160,12 @@ pub fn sample_logits(
 
 /// Helper to apply repetition penalty in-place.
 pub fn apply_repetition_penalty(logits: &mut [f32], token_history: &[u32], penalty: f32) {
-    if penalty == 1.0 || token_history.is_empty() {
+    // `penalty <= 0.0` has no sensible meaning for this formula (it divides
+    // positive logits by `penalty` below) and would produce `Infinity` for
+    // any positive logit, contaminating every later softmax/sort step that
+    // consumes these logits - treat it the same as the existing `1.0`
+    // (no-op) escape rather than let it propagate.
+    if penalty <= 0.0 || penalty == 1.0 || token_history.is_empty() {
         return;
     }
     let mut unique_tokens = token_history.to_vec();
@@ -183,6 +222,12 @@ pub fn apply_top_p(logits: &mut [f32], top_p: f32) {
         .enumerate()
         .map(|(idx, &l)| {
             let p = if l == f32::NEG_INFINITY { 0.0 } else { (l - max_logit).exp() };
+            // See `sample_logits`'s identical fix: a NaN logit (or an
+            // all-NaN `max_logit`) must become a 0.0 probability here, not
+            // NaN - otherwise `sum_prob` below becomes NaN, `sum_prob <=
+            // 0.0` is false for NaN, and every probability gets divided by
+            // NaN, turning the entire distribution to NaN.
+            let p = if p.is_nan() { 0.0 } else { p };
             (idx, p)
             })
         .collect();

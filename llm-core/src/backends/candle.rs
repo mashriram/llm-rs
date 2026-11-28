@@ -16,6 +16,7 @@ use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_sca
 use crate::backends::multimodal::splice_visual_embeddings;
 use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_agnostic, meta_f32_agnostic, find_meta_key};
 use crate::backends::audio::AudioEncoder;
+use crate::backends::flash_paged;
 
 
 
@@ -406,7 +407,12 @@ pub struct CandleBackend {
     /// way, keyed by `(head_dim, dtype)` since the tensor is cast to the
     /// caller's compute dtype before being cached.
     hadamard_cache: Mutex<HashMap<(usize, DType), Tensor>>,
-    causal_mask_cache: Mutex<HashMap<(usize, usize, DType), Tensor>>,
+    // Keyed by `(num_tokens, total_seq_len, window, dtype)` - `window` must
+    // be part of the key (not just derived from `seq_len_before`, which
+    // isn't part of the key at all): two calls can share `(num_tokens,
+    // total_seq_len)` while meaning different masks if one passes a sliding
+    // window and the other doesn't, or passes a different window length.
+    causal_mask_cache: Mutex<HashMap<(usize, usize, Option<usize>, DType), Tensor>>,
 }
 
 
@@ -468,15 +474,22 @@ impl CandleBackend {
 
     /// Model-agnostic and hardware-agnostic causal mask caching to eliminate
     /// per-layer host vector allocations and PCIe host-to-device transfers.
+    /// `window`, when `Some(w)`, additionally excludes keys older than `w`
+    /// tokens relative to each query (`seq_len_before + q_idx - k_idx >= w`)
+    /// - needed whenever a sliding-window layer's un-narrowed, full K/V
+    /// history is passed in directly (a single prefill chunk longer than
+    /// the window itself: see the `PagedAttention` match arm's comment on
+    /// why narrowing to one global window is wrong in that case).
     fn get_causal_mask(
         &self,
         num_tokens: usize,
         total_seq_len: usize,
         seq_len_before: usize,
+        window: Option<usize>,
         dtype: DType,
         device: &Device,
     ) -> Result<Tensor> {
-        let key = (num_tokens, total_seq_len, dtype);
+        let key = (num_tokens, total_seq_len, window, dtype);
         {
             let cache = self.causal_mask_cache.lock();
             if let Some(mask) = cache.get(&key) {
@@ -489,7 +502,12 @@ impl CandleBackend {
         let mut mask_vec = vec![0.0f32; num_tokens * total_seq_len];
         for q_idx in 0..num_tokens {
             for k_idx in 0..total_seq_len {
-                if k_idx > seq_len_before + q_idx {
+                let too_future = k_idx > seq_len_before + q_idx;
+                let too_old = match window {
+                    Some(w) => (seq_len_before + q_idx).saturating_sub(k_idx) >= w,
+                    None => false,
+                };
+                if too_future || too_old {
                     mask_vec[q_idx * total_seq_len + k_idx] = f32::NEG_INFINITY;
                 }
             }
@@ -1462,7 +1480,7 @@ impl LlmBackend for CandleBackend {
         } else {
             weights.keys().cloned().collect()
         };
-        let group = scan_tensors(&names);
+        let group = scan_tensors(&names)?;
         let graph = build_graph(&meta, &group);
         tracing::info!("Compute graph built: {} operators", graph.ops.len());
 
@@ -2237,7 +2255,22 @@ impl LlmBackend for CandleBackend {
 
                     let mut gpu_cache = self.gpu_kv_cache.lock();
                     let block_size = self.kv_config.block_size;
-                    let mut att_outputs = Vec::with_capacity(batch.seq_ids.len());
+
+                    // Loop-invariant (same for every sequence this layer processes this
+                    // step) - hoisted out of the per-sequence loop below, where they used
+                    // to be recomputed on every iteration for no reason.
+                    let src_layer = if is_shared {
+                        meta.get_kv_source_layer(*layer_idx)
+                    } else {
+                        *layer_idx
+                    };
+                    let n_rep = layer_n_heads / n_kv_heads;
+                    let window_len = meta.get_sliding_window_len(*layer_idx);
+                    let softmax_scale = if meta.ple_dim.is_some() {
+                        1.0
+                    } else {
+                        (1.0 / (layer_head_dim as f64).sqrt()) as f32
+                    };
 
                     for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
                         let block_table = &batch.block_tables[i];
@@ -2347,15 +2380,19 @@ impl LlmBackend for CandleBackend {
                                 t_start = t_end;
                             }
                         }
+                    }
 
-                        let src_layer = if is_shared {
-                            meta.get_kv_source_layer(*layer_idx)
-                        } else {
-                            *layer_idx
-                        };
-
+                    // Per-sequence KV history fetch - ALWAYS runs (both the fused flash
+                    // path and the old per-sequence loop below consume this), so this is
+                    // now the one, shared place this lookup/extend happens instead of being
+                    // duplicated per path.
+                    let mut per_seq_hist: Vec<(Tensor, Tensor, usize)> = Vec::with_capacity(batch.seq_ids.len());
+                    for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
+                        let block_table = &batch.block_tables[i];
+                        let offset = kv_cache.get_seq_len(seq_id);
+                        let tok_start = batch.cu_seqlens[i] as usize;
+                        let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
                         let total_len = offset + this_seq_len;
-                        let n_rep = layer_n_heads / n_kv_heads;
 
                         // Fast path: extend the cached, already-repeated/transposed/contiguous
                         // K/V history instead of rebuilding it from block storage every step
@@ -2431,23 +2468,60 @@ impl LlmBackend for CandleBackend {
                             (seq_id, src_layer),
                             (total_seq_len, k_hist_rep.clone(), v_hist_rep.clone()),
                         );
+                        per_seq_hist.push((k_hist_rep, v_hist_rep, total_seq_len));
+                    }
+
+                    // Fused, batched attention (see `flash_paged`'s module doc) - one kernel
+                    // call for the WHOLE batch instead of the per-sequence loop below, using
+                    // the SAME cached per-sequence histories just computed above (so this has
+                    // the same memory/compute footprint as the existing per-sequence loop per
+                    // step, not an extra from-scratch gather of every physical block every
+                    // step - an earlier version of this code did that and regressed badly at
+                    // higher concurrency). `is_eligible` is a deterministic function of KV
+                    // dtype/device, decided once per layer - never a silent "try, then fall
+                    // back on failure" path. `None` means "not applicable here", not an
+                    // error; an `Err` once eligible propagates as a real failure.
+                    let flash_args = flash_paged::FlashPagedArgs {
+                        q: &q_4d_rotated,
+                        cu_seqlens: &batch.cu_seqlens,
+                        per_seq_hist: &per_seq_hist,
+                        softmax_scale,
+                        window_len,
+                    };
+                    let flash_result = flash_paged::try_run(self.kv_config.dtype, q_dev, &flash_args)?;
+
+                    let att_out_flat = if let Some(flash_out) = flash_result {
+                        // (total_q_tokens, n_heads, head_dim) -> (total_q_tokens, n_heads*head_dim)
+                        flash_out.reshape((seq_len, layer_n_heads * layer_head_dim))?
+                    } else {
+                    let mut att_outputs = Vec::with_capacity(batch.seq_ids.len());
+                    for (i, (k_hist_rep, v_hist_rep, total_seq_len)) in per_seq_hist.iter().cloned().enumerate() {
+                        let tok_start = batch.cu_seqlens[i] as usize;
+                        let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
 
                         // Sliding window is applied to a local view only - the cache above
                         // always holds the full un-windowed history so later steps can keep
                         // extending it correctly.
-                        let (k_hist_rep, v_hist_rep, total_seq_len) = if let Some(window_len) = meta.get_sliding_window_len(*layer_idx) {
-                            if total_seq_len > window_len {
-                                let start_idx = total_seq_len - window_len;
-                                (
-                                    k_hist_rep.narrow(1, start_idx, window_len)?,
-                                    v_hist_rep.narrow(1, start_idx, window_len)?,
-                                    window_len,
-                                )
-                            } else {
-                                (k_hist_rep, v_hist_rep, total_seq_len)
+                        //
+                        // Narrowing to one global `window_len` slice is only correct when
+                        // this step's own new tokens ALL fit within a single shared window
+                        // baseline (`this_seq_len <= window_len`, true for every decode step
+                        // and almost every prefill chunk). When `this_seq_len > window_len`
+                        // (a single prefill longer than the window itself - rare, but real:
+                        // e.g. a >4096-token prompt on a Gemma SWA layer), narrowing here
+                        // would cut into the MIDDLE of these new tokens' own valid ranges
+                        // (each has a different valid window start) and `total_seq_len -
+                        // num_tokens` below would underflow `usize` - a real, confirmed bug
+                        // (panics in debug, silently disables causal masking in release).
+                        // Keep the full, un-narrowed history in that case instead and let
+                        // the mask enforce both the causal AND window bounds per-query.
+                        let (k_hist_rep, v_hist_rep, total_seq_len, mask_window) = match window_len {
+                            Some(w) if total_seq_len > w && this_seq_len <= w => {
+                                let start_idx = total_seq_len - w;
+                                (k_hist_rep.narrow(1, start_idx, w)?, v_hist_rep.narrow(1, start_idx, w)?, w, None)
                             }
-                        } else {
-                            (k_hist_rep, v_hist_rep, total_seq_len)
+                            Some(w) if total_seq_len > w => (k_hist_rep, v_hist_rep, total_seq_len, Some(w)),
+                            _ => (k_hist_rep, v_hist_rep, total_seq_len, None),
                         };
 
                         let q_i = q_4d_rotated.narrow(1, tok_start, this_seq_len)?.squeeze(0)?;
@@ -2461,6 +2535,10 @@ impl LlmBackend for CandleBackend {
                         };
 
                         let scores = q_i.matmul(&k_hist_rep.transpose(1, 2)?.contiguous()?)?;
+                        // Kept as the original f64 division (not the hoisted f32
+                        // `softmax_scale`, which exists only because the flash kernel
+                        // requires an f32 scale) to avoid an extra precision-narrowing
+                        // step in this path.
                         let scores_scaled = if meta.ple_dim.is_some() {
                             scores
                         } else {
@@ -2468,10 +2546,14 @@ impl LlmBackend for CandleBackend {
                         };
 
                         let num_tokens = this_seq_len;
+                        // Never underflows: in the narrowed branch above, `w >= this_seq_len`
+                        // (`total_seq_len` here is that same `w`) is a match guard; in the
+                        // un-narrowed branch, `total_seq_len = offset + this_seq_len`, so
+                        // `total_seq_len - num_tokens = offset >= 0`.
                         let seq_len_before = total_seq_len - num_tokens;
 
-                        let scores = if num_tokens > 1 {
-                            let mask = self.get_causal_mask(num_tokens, total_seq_len, seq_len_before, scores_scaled.dtype(), q_dev)?;
+                        let scores = if num_tokens > 1 || mask_window.is_some() {
+                            let mask = self.get_causal_mask(num_tokens, total_seq_len, seq_len_before, mask_window, scores_scaled.dtype(), q_dev)?;
                             scores_scaled.broadcast_add(&mask)?
                         } else {
                             scores_scaled
@@ -2490,13 +2572,15 @@ impl LlmBackend for CandleBackend {
                         att_outputs.push(out_i);
                     }
 
-                    // Concatenate along the TOKEN axis (not stack along a batch axis):
-                    // each `out_i` has its own `this_seq_len`, which need not match across
-                    // sequences in this batch, so `Tensor::stack` (which requires identical
-                    // shapes) would panic on a mixed-length batch. Concatenating back-to-back
-                    // in `cu_seqlens` order reconstructs the same packed `(1, total_tokens, ..)`
-                    // layout as every other tensor flowing through this graph.
-                    let att_out_flat = Tensor::cat(&att_outputs, 0)?;
+                        // Concatenate along the TOKEN axis (not stack along a batch axis):
+                        // each `out_i` has its own `this_seq_len`, which need not match across
+                        // sequences in this batch, so `Tensor::stack` (which requires identical
+                        // shapes) would panic on a mixed-length batch. Concatenating back-to-back
+                        // in `cu_seqlens` order reconstructs the same packed `(1, total_tokens, ..)`
+                        // layout as every other tensor flowing through this graph.
+                        Tensor::cat(&att_outputs, 0)?
+                    };
+
                     let total_tokens_out = att_out_flat.dim(0)?;
                     let att_out = att_out_flat.reshape((1, total_tokens_out, layer_n_heads * layer_head_dim))?;
                     ctx.insert(output.clone(), att_out);

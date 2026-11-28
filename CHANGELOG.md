@@ -1,5 +1,102 @@
 # Changelog
 
+## v2026.11.28 (part 17) — Fused flash-attention path for concurrent decode; several independently-found correctness bugs fixed
+
+Phase 3 of the production-readiness plan: profiled (`LLM_PROFILE_STEP=1`) why concurrent
+throughput degrades with scale (part 16's finding) and confirmed the real cause -
+`Operator::PagedAttention` ran a serial per-sequence, per-layer Rust loop (narrow/matmul/
+softmax issued once per sequence per layer), the same structural bottleneck vLLM's own
+fused PagedAttention kernel exists to avoid.
+
+### Fused attention path (new, generic, non-model-specific)
+Added `llm-core/src/backends/flash_paged.rs`, wired into the one canonical
+`Operator::PagedAttention` match arm every architecture's graph already shares (no
+model-name branching). Uses `candle-flash-attn` 0.11's `flash_attn_varlen_windowed` kernel -
+one fused CUDA kernel call per layer for the WHOLE batch - gated behind a new, optional,
+CUDA-only `cuda` feature dependency so non-CUDA builds are unaffected. Eligible only for
+F16/BF16 KV on CUDA (`flash_paged::is_eligible`), decided once per layer, never a silent
+"try, then fall back" path; quantized (Q8/Q4) KV keeps using the existing loop.
+
+Reuses the EXISTING per-sequence `kv_history_cache` incremental-append mechanism (the same
+one the old loop already relies on) rather than re-gathering raw KV blocks from storage
+every step - an earlier design that did the latter regressed badly at higher concurrency
+(confirmed via real measurement, then reverted in favor of this one) by redoing O(total
+blocks) work every step instead of O(new tokens). The two paths now share one history-fetch
+loop; only the final attention computation (fused kernel vs. per-sequence loop) branches.
+
+**Real numbers** (Gemma-4-2B-Q4_K_M GGUF, same RTX 2000 Ada, `--blocks-per-seq 8`): N=1
+51.9→52.1 tok/s (flat, as expected), N=10 113-128→119-144 tok/s (consistent net win),
+N=25 71-91→76-81 tok/s (comparable). Verified bit-faithful: first several generated tokens
+match the old loop path exactly; later divergence is expected floating-point rounding
+between kernel implementations, confirmed by both paths degenerating into the identical
+qualitative repetition pattern on this specific model's existing F16 KV-path characteristic
+(a separate, pre-existing issue, NOT introduced by this change - see "known gaps" below).
+
+**A real OOM ceiling at N=50+ was investigated and ruled OUT as a regression**: reproduced
+identically with `LLM_DISABLE_FLASH_PAGED=1` (forcing the completely unmodified old loop)
+and in total process isolation at a single concurrency level - this 8GB card's real VRAM
+capacity ceiling, present before this change too, not something an attention-kernel choice
+fixes.
+
+### Real bugs found and fixed along the way (independent of the flash-attn work itself)
+- Sliding-window attention: `total_seq_len - num_tokens` could underflow `usize` (panic in
+  debug, silently wrong causal mask in release) whenever a single prefill chunk exceeded the
+  window length, because narrowing to one global window assumed every new token shared the
+  same window baseline. Fixed generically: narrow only when every new token fits inside one
+  shared window; otherwise keep the full un-narrowed history and let the mask enforce both
+  causal and window bounds per-query (`get_causal_mask` gained a `window` parameter).
+- Whisper audio encoder: `conv2`'s padding/stride arguments were swapped (padding=2,
+  stride=1 instead of padding=1, stride=2), producing 3002 output frames instead of 1500 and
+  crashing at the positional-embedding addition right after. Also: the mel spectrogram used
+  natural log instead of Whisper's real log10 convention, scaling every feature by
+  ln(10)≈2.3 and shifting values outside the range the encoder was trained on.
+- `is_gemma_arch` was missing the `"gemma3"`/`"gemma3n"` string variants (had "gemma",
+  "gemma2", "gemma4").
+- Sampler (`sampler.rs`, all generic/model-agnostic fixes): greedy argmax got stuck at index
+  0 whenever `logits[0]` was NaN (seeded `max_val` from a possibly-NaN value instead of
+  `NEG_INFINITY`); the "NaN-safe" sort comparators used `partial_cmp(..).unwrap_or(Equal)`,
+  which is not actually a valid total order under NaN and does not reliably sort NaN last;
+  a NaN probability propagated through `sum_prob`, silently skipping normalization instead of
+  being treated as zero-probability; `apply_repetition_penalty` divided by a `penalty <= 0.0`
+  producing `Infinity`, contaminating downstream softmax computations.
+- `HardwareProfile` read Linux's `MemFree` instead of `MemAvailable`, undercounting usable
+  RAM on a long-running box with a warm page cache and risking false OOM rejections.
+- Two new, independent, generic "detect the architecture, don't assume it" checks, directly
+  motivated by discovering mid-session that a requested test model (Qwen3.5-4B) is a hybrid
+  linear-attention/recurrent architecture (Gated DeltaNet-style) this engine has no operator
+  for at all: `model/config.rs`'s `parse_config` now validates every `layer_types` entry
+  against the set this graph builder actually implements and fails clearly, immediately,
+  naming the unsupported kind - instead of silently mapping anything other than
+  `"sliding_attention"` to plain full-attention (a real, independent, pre-existing bug this
+  surfaced: Qwen3.5's `"linear_attention"` layers would have silently fallen through as
+  ordinary dense attention). `graph/scan.rs`'s `scan_tensors` independently cross-checks
+  against the WEIGHTS themselves - any `.weight`-suffixed per-layer tensor name repeated
+  systematically across layers that isn't recognized by any existing field now fails loudly,
+  naming the tensor, rather than silently dropping it on the floor and surfacing a confusing
+  error deep in graph building later. Neither check is model-specific; both are generic,
+  weight/config-driven, and apply to any future architecture.
+
+### Known gaps (explicitly not silently assumed done)
+- The Gemma-4-2B F16 (non-quantized) KV path degenerates into repetitive output under
+  greedy decoding past a certain length, on both the old loop and the new flash path
+  identically (confirmed bit-identical for the first several tokens, then diverging only on
+  floating-point rounding) - a real, pre-existing characteristic of this model/path
+  combination, not introduced or fixed by this change. Flagged for a dedicated investigation,
+  not silently accepted.
+- Qwen3.5's hybrid linear-attention/Gated-DeltaNet architecture remains unimplemented (see
+  PROGRESS.md's existing research at the top of the file) - now fails loudly and immediately
+  at config-parse time instead of a confusing downstream tensor-not-found error.
+- Vision encoder's `linear()` orientation-detection heuristic is ambiguous for square weight
+  matrices (shape alone cannot disambiguate `[in,out]` vs `[out,in]` when both dims match) -
+  confirmed real via actual GGUF files (Gemma-4/Qwen3.5 mmproj Q/K/V/attn_out weights are
+  square), not yet fixed.
+- A broader model-agnosticism pass (replacing scattered `is_gemma`/`is_gemma_arch` branching
+  with generic `ModelMeta` fields, reading HF Hub sidecar files - `generation_config.json`,
+  `tokenizer_config.json`, `chat_template.jinja`, `preprocessor_config.json` - instead of
+  hardcoded per-architecture tables) and a deeper hardware-dispatch audit (CUDA-only checks
+  that exclude Metal from VRAM placement decisions, no BF16-capability detection) were
+  scoped out this session but not yet started.
+
 ## v2026.11.28 (part 16) — Real concurrency benchmark; two real sequence-cleanup bugs found and fixed
 
 Phase 1 of the "production-ready, best-in-class-on-every-hardware" plan: built a real

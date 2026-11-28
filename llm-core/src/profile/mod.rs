@@ -111,7 +111,14 @@ impl HardwareProfile {
         sys.refresh_all();
 
         let system_ram_total_bytes = sys.total_memory();
-        let system_ram_free_bytes = sys.free_memory();
+        // `free_memory()` (Linux's MemFree) excludes reclaimable page cache/
+        // buffers, which can read as only a few hundred MB on a long-running
+        // box with a warm cache even with tens of GB practically available -
+        // a real, confirmed bug: it made the OOM guard below reject loads
+        // that would have fit. `available_memory()` (Linux's MemAvailable)
+        // is the kernel's own estimate of what a new allocation can actually
+        // get, which is what this guard needs.
+        let system_ram_free_bytes = sys.available_memory();
         let cpu_cores = sys.cpus().len();
         let simd = CpuSimdCaps::detect();
         simd.log();

@@ -22,6 +22,13 @@ cubecl-cuda = "0.6"
 cubecl-wgpu = "0.6"
 candle-core = { version = "0.11" }
 candle-nn = "0.11"
+# CUDA-only (requires nvcc at build time - see llm-core/Cargo.toml's `cuda`
+# feature, which marks this `dep:` optional so non-CUDA builds never touch
+# it). Provides the fused, batched, paged-KV-cache attention kernel that
+# replaces PagedAttention's per-sequence host loop - see candle.rs's
+# `flash_paged` module for why that loop is the real concurrency-scaling
+# bottleneck (confirmed via LLM_PROFILE_STEP=1, PROGRESS.md "Phase 3").
+candle-flash-attn = "0.11"
 safetensors = "0.8"
 memmap2 = "0.9"
 tokio = { version = "1", features = ["full"] }

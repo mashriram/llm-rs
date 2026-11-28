@@ -188,8 +188,13 @@ impl AudioEncoder {
         }
         x = x.gelu()?;
 
-        // Conv2: stride 2, padding 1
-        x = x.conv1d(conv2_w, 2, 1, 1, 1)?;
+        // Conv2: stride 2, padding 1. `conv1d`'s own signature is
+        // `(kernel, padding, stride, dilation, groups)` - these two were
+        // swapped (padding=2, stride=1), which downsamples the wrong axis
+        // and produces 3002 output frames instead of Whisper's expected
+        // 1500, breaking the positional-embedding addition right after
+        // this function returns.
+        x = x.conv1d(conv2_w, 1, 2, 1, 1)?;
         if let Some(bias) = conv2_b {
             let b = bias.reshape((1, bias.dim(0)?, 1))?;
             x = x.broadcast_add(&b)?;
@@ -1230,7 +1235,7 @@ fn gemma4_num_frames(num_samples: usize) -> usize {
 /// Whisper's feature-extraction convention: 16kHz audio, 25ms/400-sample
 /// Hann-windowed frames, 10ms/160-sample hop, 3000 frames for 30s of audio,
 /// power spectrum, and Whisper's specific final normalization (clip dynamic
-/// range to the top 8 natural-log units, then rescale to roughly [-1, 1]).
+/// range to the top 8 log10 units, then rescale to roughly [-1, 1]).
 /// This replaces a previous placeholder that computed only a per-frame
 /// scalar RMS energy fanned out via a fixed sine envelope — a real but
 /// content-blind "spectrogram" carrying no actual frequency information.
@@ -1254,13 +1259,18 @@ fn whisper_mel_spectrogram(pcm_data: &[f32], device: &Device) -> Result<Tensor> 
         let power_spectrum = dft_power_spectrum(&frame_buf);
         for (bin, filter) in mel_filters.iter().enumerate() {
             let energy: f32 = filter.iter().zip(power_spectrum.iter()).map(|(f, p)| f * p).sum();
-            mel_data[bin * 3000 + frame] = energy.max(1e-10).ln();
+            // Real Whisper (OpenAI's own preprocessing) uses log10, not
+            // natural log - using `.ln()` here scaled every feature by
+            // ln(10) ≈ 2.3026 and shifted the `log_max - 8.0` clip range by
+            // the same factor, pushing values outside the distribution the
+            // audio encoder was actually trained on.
+            mel_data[bin * 3000 + frame] = energy.max(1e-10).log10();
         }
     }
 
     // Match Whisper's final normalization: clip the dynamic range to the top
-    // 8 natural-log units, then rescale to roughly [-1, 1] so the values fall
-    // in the range the audio encoders were actually trained on.
+    // 8 log10 units, then rescale to roughly [-1, 1] so the values fall in
+    // the range the audio encoders were actually trained on.
     let log_max = mel_data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     for v in mel_data.iter_mut() {
         *v = v.max(log_max - 8.0);

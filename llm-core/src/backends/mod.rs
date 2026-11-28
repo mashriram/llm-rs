@@ -6,6 +6,7 @@ pub mod audio;
 pub(crate) mod attention;
 pub(crate) mod multimodal;
 pub(crate) mod weights;
+pub(crate) mod flash_paged;
 
 use parking_lot::Mutex;
 

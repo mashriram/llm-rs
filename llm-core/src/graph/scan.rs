@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use anyhow::{anyhow, Result};
 use tracing::info;
 
 #[derive(Debug, Clone)]
@@ -98,14 +99,27 @@ pub fn map_gguf_name(name: &str) -> String {
     name.to_string()
 }
 
-pub fn scan_tensors(names: &[String]) -> TensorGroupMap {
+pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
     let mut embed_tokens = None;
     let mut final_norm = None;
     let mut lm_head = None;
     let mut per_layer_token_embd = None;
     let mut per_layer_model_proj = None;
     let mut per_layer_proj_norm = None;
-    
+
+    // Config-declared architecture (e.g. `config.json`'s `layer_types`,
+    // checked in `model/config.rs`) can be missing, use a convention this
+    // codebase doesn't parse yet, or simply not exist for a GGUF file with
+    // no equivalent metadata key. The WEIGHTS themselves are the one signal
+    // that's always ground truth, so independently track any per-layer
+    // tensor suffix this match arm's `_ => {}` doesn't recognize - a
+    // genuinely new architecture (a recurrent/SSM-style mixer, say) shows up
+    // here as a real, substantive (`.weight`-suffixed) tensor name repeated
+    // across most layers, which this loop would otherwise silently drop on
+    // the floor and let a confusing "weight not found" error surface much
+    // later, deep in graph building or the forward pass.
+    let mut unrecognized: HashMap<String, usize> = HashMap::new();
+
     let mut layer_map: HashMap<usize, LayerTensors> = HashMap::new();
     
     for raw_name in names {
@@ -202,7 +216,19 @@ pub fn scan_tensors(names: &[String]) -> TensorGroupMap {
                         "per_layer_projection.weight" => layer.per_layer_projection = Some(name.clone()),
                         "post_per_layer_input_norm.weight" => layer.post_per_layer_input_norm = Some(name.clone()),
                         "layer_output_scale.weight" => layer.layer_output_scale = Some(name.clone()),
-                        _ => {}
+                        _ => {
+                            // Only `.weight`-suffixed names count as "a real
+                            // parameter this architecture needs" - biases,
+                            // per-tensor quantization scale/zero-point
+                            // tensors (`.scales`, `.qzeros`, `.g_idx`, AWQ/
+                            // GPTQ's own packed-format metadata) and similar
+                            // are expected to not all have a dedicated field
+                            // here and are not, by themselves, evidence of
+                            // an unsupported architecture.
+                            if suffix.ends_with(".weight") {
+                                *unrecognized.entry(suffix.to_string()).or_insert(0) += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -212,12 +238,36 @@ pub fn scan_tensors(names: &[String]) -> TensorGroupMap {
     if per_layer_token_embd.is_none() && per_layer_model_proj.is_some() {
         per_layer_token_embd = embed_tokens.clone();
     }
-    
+
     let mut layers: Vec<LayerTensors> = layer_map.into_values().collect();
     layers.sort_by_key(|l| l.index);
-    
+
+    // A suffix recurring across at least half the layers is systematic, not
+    // a one-off/optional extra - real, independent (weight-derived, not
+    // config-derived) evidence that this checkpoint needs an architecture
+    // this graph builder doesn't implement. Fail now, naming exactly what
+    // was found, instead of silently dropping these tensors and surfacing a
+    // confusing downstream error (or worse, silently wrong output) later.
+    let half_layers = (layers.len() / 2).max(1);
+    let systematic: Vec<(&String, &usize)> = unrecognized.iter()
+        .filter(|(_, &count)| count >= half_layers)
+        .collect();
+    if !systematic.is_empty() && !layers.is_empty() {
+        let mut names: Vec<String> = systematic.iter()
+            .map(|(suffix, count)| format!("{suffix} ({count}/{} layers)", layers.len()))
+            .collect();
+        names.sort();
+        return Err(anyhow!(
+            "this checkpoint has per-layer weight tensor(s) this graph builder does not \
+             recognize, repeated systematically across layers: {} - this looks like an \
+             architecture (or a per-layer mixing scheme) llm-rs does not support yet, not a \
+             naming-convention gap this loader can paper over",
+            names.join(", "),
+        ));
+    }
+
     info!("Scanned tensors: found {} layers", layers.len());
-    TensorGroupMap {
+    Ok(TensorGroupMap {
         embed_tokens,
         final_norm,
         lm_head,
@@ -225,5 +275,5 @@ pub fn scan_tensors(names: &[String]) -> TensorGroupMap {
         per_layer_model_proj,
         per_layer_proj_norm,
         layers,
-    }
+    })
 }

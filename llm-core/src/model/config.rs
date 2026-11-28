@@ -87,6 +87,41 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // NOT independently verified against a real forward pass here - same
     // "written, not numerically verified" posture as this codebase's
     // AWQ/GPTQ CUDA dequant path (see quant-performance-plan.md phase 4).
+    // `layer_types` is the generic, standard HF config field a growing
+    // family of architectures (Jamba, Zamba2, Qwen3-Next/3.5, Granite-hybrid,
+    // ...) use to declare a per-layer MIX of attention mechanisms - not just
+    // Gemma's local/global sliding-window split. Mapping every value that
+    // isn't literally "sliding_attention" to `false` (plain full-attention)
+    // was a real, confirmed bug for any OTHER declared type: a model whose
+    // `layer_types` contains e.g. "linear_attention" (a genuinely different,
+    // recurrent/SSM-style mixer this engine's graph builder has no operator
+    // for at all - confirmed via `Qwen3.5-4B`'s own config.json, which pairs
+    // this with `full_attention_interval`/`linear_conv_kernel_dim`/
+    // `mamba_ssm_dtype`) would silently fall through as "ordinary dense
+    // attention, no sliding window" here - WRONG, not just incomplete - and
+    // only surface later as a confusing "weight not found" error deep in
+    // tensor scanning, or worse, silently wrong output if names happened to
+    // partially overlap. Fail clearly here instead, naming exactly what's
+    // unsupported, at the one point this codebase actually knows the full
+    // architecture declaration - per this project's own "no silent
+    // fallback" rule applied one level up, to model loading itself.
+    if let Some(arr) = lookup("layer_types").and_then(|v| v.as_array()) {
+        let unsupported: std::collections::BTreeSet<&str> = arr.iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| *s != "full_attention" && *s != "sliding_attention")
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(anyhow!(
+                "this model's config.json declares layer_types {:?}, which include layer \
+                 kind(s) {:?} that llm-rs's graph builder does not implement (only \
+                 \"full_attention\"/\"sliding_attention\" are supported today - this looks \
+                 like a hybrid attention/recurrent-mixer architecture, e.g. a Mamba/gated-\
+                 DeltaNet-style linear-attention hybrid, which needs its own dedicated \
+                 integration, not a config-parsing workaround)",
+                arr, unsupported,
+            ));
+        }
+    }
     let sliding_window_pattern: Option<Vec<bool>> = lookup("layer_types")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().map(|v| v.as_str() == Some("sliding_attention")).collect());

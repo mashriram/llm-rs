@@ -39,6 +39,8 @@ pub enum HiddenAct {
 pub fn is_gemma_arch(arch_or_model_type: &str, architectures: &[String]) -> bool {
     arch_or_model_type == "gemma"
         || arch_or_model_type == "gemma2"
+        || arch_or_model_type == "gemma3"
+        || arch_or_model_type == "gemma3n"
         || arch_or_model_type == "gemma4"
         || architectures.iter().any(|a| a.contains("Gemma"))
 }
