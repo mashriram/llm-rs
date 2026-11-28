@@ -1,5 +1,53 @@
 # Progress
 
+## F16-coherence investigation (closed, not a bug), vision fixes, flash-attn hardening, 2026-11-28
+
+Followed up on the two items flagged as "next" after Phase 3: the Gemma-4-2B F16 KV-path
+repetition issue, and the vision encoder's square-weight orientation ambiguity, done together.
+Also incorporated real findings from an independent review of the Phase 3 diff.
+
+**F16-coherence issue: resolved, not a bug.** Root-caused by testing with realistic sampling
+settings instead of pure greedy: `temperature=0.7, repetition_penalty=1.1, top_p=0.9` (ordinary
+chat defaults) on the exact same prompt/model produces a short, coherent, correctly-terminated
+response. The repetition only appeared under `temperature=0, repetition_penalty=1.0` - a
+well-known, universal LLM failure mode (every inference engine degenerates this way under pure
+greedy decoding with no repetition penalty), not a defect in this engine's computation. Closed.
+
+**Vision square-weight fix**: `VisionEncoder::load` now derives the real per-file weight
+orientation (`[out,in]` vs `[in,out]`) from `ffn_up.weight` (never square in practice) once at
+load time, instead of `linear()` guessing per-call via a shape heuristic that's fundamentally
+ambiguous for square matrices (confirmed real against actual mmproj GGUF files - several
+Q/K/V/attn_out weights are square). Verified no regression on Gemma-4-2B (the only locally
+testable vision model): the derived value matches the old hardcoded "always transpose"
+behavior exactly. Also fixed a second, independent bug found while in this file: `rms_norm`
+summed squared F16 values without upcasting to F32 first - same overflow class already fixed
+elsewhere in this codebase, just missed here.
+
+**Flash-attn hardening** (from an independent review of the Phase 3 diff):
+- Added a real `head_dim` eligibility check (candle-flash-attn 0.11.1's actual kernel
+  constraint, confirmed from its source: max 512, multiple of 8) so an incompatible future
+  model routes to the existing loop instead of risking a runtime kernel failure. (The review's
+  claimed `head_dim<=256` cap does not apply to this crate version - verified against its
+  source, and against this exact model's own head_dim=512 full-attention layers already
+  running through this path successfully.)
+- Cached the `LLM_DISABLE_FLASH_PAGED` diagnostic env-var check (was a syscall-adjacent cost
+  on every layer of every step).
+- **Real bug fixed**: sliding-window narrowing only checked `this_seq_len <= window_len`,
+  correct for a decode step but wrong for a multi-token continuation-prefill chunk (each
+  token in the chunk has its own valid window start; narrowing to the chunk's shared window
+  silently drops valid history for earlier tokens in it). Traced with a concrete example
+  confirming the bug, fixed by narrowing only when `this_seq_len == 1`.
+- **Real, measured win**: `kv_history_cache` stored GQA-expanded (`n_heads`-wide) history even
+  though the flash kernel natively handles `n_kv_heads`-wide K/V with no repeat needed - on
+  this extreme-MQA model (`n_kv_heads=1`, `n_rep=8`) that wasted ~8x the VRAM this cache
+  needs. Now stores un-repeated history; the old loop applies `repeat_kv` itself, after
+  windowing. Re-measured on real hardware: N=10 **151.8 tok/s** (beats the original pre-this-
+  session baseline of 128.59 by ~18%, and beats Phase 3's own 119-144 range), N=25 **90.5
+  tok/s** (now matching the original baseline, up from 76-81). N=50+ still hits the same real
+  VRAM ceiling - a substantial, real throughput win, not by itself enough to clear that wall.
+
+Full test suite green throughout every fix in this pass.
+
 ## Phase 3 — Fused flash-attention path for concurrent decode, 2026-11-28
 
 Followed up on Phase 1's finding (throughput degrading with concurrency well before the

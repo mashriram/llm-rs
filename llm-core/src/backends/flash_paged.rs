@@ -35,21 +35,33 @@ use crate::types::KvDtype;
 
 /// Whether the fused attention path applies to this layer's KV
 /// configuration. Independent of any particular request - purely a
-/// function of how this backend is configured (device, KV dtype), so the
-/// choice is identical for every sequence/layer/step.
-pub(crate) fn is_eligible(dtype: KvDtype, device: &Device) -> bool {
+/// function of how this backend is configured (device, KV dtype, head_dim),
+/// so the choice is identical for every sequence/layer/step. `head_dim` is a
+/// real, generic kernel constraint (confirmed from candle-flash-attn
+/// 0.11.1's own source: `bail!` on `head_size_og > 512` or not a multiple of
+/// 8) - checking it here means an incompatible future model/layer routes to
+/// the existing loop instead of failing at the kernel call itself.
+pub(crate) fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> bool {
     // Temporary diagnostic escape hatch while verifying this path's
     // correctness against the pre-existing loop - not a permanent feature.
-    if std::env::var("LLM_DISABLE_FLASH_PAGED").is_ok() {
+    // Cached (not re-read every layer/step): `std::env::var` is a real
+    // syscall-adjacent cost paid on this backend's hottest path otherwise.
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DISABLED.get_or_init(|| std::env::var("LLM_DISABLE_FLASH_PAGED").is_ok()) {
         return false;
     }
-    matches!(device, Device::Cuda(_)) && matches!(dtype, KvDtype::F16 | KvDtype::BF16)
+    matches!(device, Device::Cuda(_))
+        && matches!(dtype, KvDtype::F16 | KvDtype::BF16)
+        && head_dim > 0
+        && head_dim <= 512
+        && head_dim % 8 == 0
 }
 
 /// Inputs for one layer's fused attention call.
 pub(crate) struct FlashPagedArgs<'a> {
     /// Rotated Q, shape `(1, total_q_tokens, n_heads_q, head_dim)`.
     pub q: &'a Tensor,
+    pub head_dim: usize,
     /// `batch.cu_seqlens` - cumulative NEW-token boundaries this step.
     pub cu_seqlens: &'a [u32],
     /// Per-sequence `(k_hist_rep, v_hist_rep, total_len)`, same order as
@@ -75,7 +87,7 @@ pub(crate) fn try_run(
     device: &Device,
     args: &FlashPagedArgs,
 ) -> Result<Option<Tensor>> {
-    if !is_eligible(kv_dtype, device) {
+    if !is_eligible(kv_dtype, device, args.head_dim) {
         return Ok(None);
     }
 

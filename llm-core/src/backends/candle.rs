@@ -2433,37 +2433,54 @@ impl LlmBackend for CandleBackend {
                                 } else {
                                     (k_i, v_i)
                                 };
-                                let k_new = k_i.squeeze(0)?.transpose(0, 1)?;
-                                let v_new = v_i.squeeze(0)?.transpose(0, 1)?;
-                                let k_new_rep = repeat_kv(k_new, n_rep)?.contiguous()?;
-                                let v_new_rep = repeat_kv(v_new, n_rep)?.contiguous()?;
-                                let k_new_rep = if k_new_rep.dtype() != cached_k.dtype() {
-                                    k_new_rep.to_dtype(cached_k.dtype())?
+                                // Kept un-repeated (n_kv_heads-wide, not n_heads-wide) - see
+                                // this cache's own doc note below for why. Still needs the
+                                // dtype-align-to-cache step: `k_4d`/`v_4d` (this layer's own
+                                // K/V projection output `k_i`/`v_i` comes from) can be F32 on
+                                // some architectures/code paths (confirmed real on Gemma-4)
+                                // even when the cache itself is reliably `compute_dtype`
+                                // (F16) - `repeat_kv` used to be the thing this cast ran
+                                // after, but removing it doesn't remove the need for the cast
+                                // itself.
+                                let k_new = k_i.squeeze(0)?.transpose(0, 1)?.contiguous()?;
+                                let v_new = v_i.squeeze(0)?.transpose(0, 1)?.contiguous()?;
+                                let k_new = if k_new.dtype() != cached_k.dtype() {
+                                    k_new.to_dtype(cached_k.dtype())?
                                 } else {
-                                    k_new_rep
+                                    k_new
                                 };
-                                let v_new_rep = if v_new_rep.dtype() != cached_v.dtype() {
-                                    v_new_rep.to_dtype(cached_v.dtype())?
+                                let v_new = if v_new.dtype() != cached_v.dtype() {
+                                    v_new.to_dtype(cached_v.dtype())?
                                 } else {
-                                    v_new_rep
+                                    v_new
                                 };
-                                let k_full = Tensor::cat(&[&cached_k, &k_new_rep], 1)?.contiguous()?;
-                                let v_full = Tensor::cat(&[&cached_v, &v_new_rep], 1)?.contiguous()?;
+                                let k_full = Tensor::cat(&[&cached_k, &k_new], 1)?.contiguous()?;
+                                let v_full = Tensor::cat(&[&cached_v, &v_new], 1)?.contiguous()?;
                                 (k_full, v_full, total_len)
                             }
                             _ => {
                                 // Cache miss, or stale/mismatched length (new sequence,
                                 // evicted/reused seq_id, prefix-cache reuse, etc.) - safe
                                 // fallback to full reconstruction rather than risk building
-                                // on top of the wrong history.
+                                // on top of the wrong history. `n_rep=1`: see this cache's
+                                // own doc note on why it stays un-repeated now.
                                 let (k, v) = rebuild_kv_history_from_blocks(
                                     &gpu_cache, src_layer, block_table, offset, this_seq_len,
-                                    block_size, self.kv_config.dtype, self.compute_dtype, n_rep,
+                                    block_size, self.kv_config.dtype, self.compute_dtype, 1,
                                 )?;
                                 (k, v, total_len)
                             }
                         };
 
+                        // Cached UN-repeated (`n_kv_heads`-wide, not `n_heads`-wide): GQA
+                        // expansion is now applied at the point of use instead - the flash
+                        // path doesn't need it at all (the kernel broadcasts `n_kv_heads`
+                        // over `n_heads` internally), and the old per-sequence loop below
+                        // applies `repeat_kv` itself, after windowing (smaller tensor at that
+                        // point). For an extreme-MQA model (`n_kv_heads=1`, confirmed real on
+                        // Gemma-4-2B: `n_rep=8`), storing the expanded form here was wasting
+                        // ~8x the VRAM this cache actually needs - a real, confirmed
+                        // contributor to this backend's VRAM ceiling under concurrency.
                         self.kv_history_cache.lock().insert(
                             (seq_id, src_layer),
                             (total_seq_len, k_hist_rep.clone(), v_hist_rep.clone()),
@@ -2483,6 +2500,7 @@ impl LlmBackend for CandleBackend {
                     // error; an `Err` once eligible propagates as a real failure.
                     let flash_args = flash_paged::FlashPagedArgs {
                         q: &q_4d_rotated,
+                        head_dim: layer_head_dim,
                         cu_seqlens: &batch.cu_seqlens,
                         per_seq_hist: &per_seq_hist,
                         softmax_scale,
@@ -2503,26 +2521,37 @@ impl LlmBackend for CandleBackend {
                         // always holds the full un-windowed history so later steps can keep
                         // extending it correctly.
                         //
-                        // Narrowing to one global `window_len` slice is only correct when
-                        // this step's own new tokens ALL fit within a single shared window
-                        // baseline (`this_seq_len <= window_len`, true for every decode step
-                        // and almost every prefill chunk). When `this_seq_len > window_len`
-                        // (a single prefill longer than the window itself - rare, but real:
-                        // e.g. a >4096-token prompt on a Gemma SWA layer), narrowing here
-                        // would cut into the MIDDLE of these new tokens' own valid ranges
-                        // (each has a different valid window start) and `total_seq_len -
-                        // num_tokens` below would underflow `usize` - a real, confirmed bug
-                        // (panics in debug, silently disables causal masking in release).
-                        // Keep the full, un-narrowed history in that case instead and let
-                        // the mask enforce both the causal AND window bounds per-query.
+                        // Narrowing to one global `window_len` slice is only exact when
+                        // this step contributes exactly ONE new token (`this_seq_len == 1`,
+                        // true for every decode step): then there is only one query
+                        // position, so one shared window start is unambiguous. For a
+                        // multi-token chunk (`this_seq_len > 1`) on a CONTINUATION prefill
+                        // (`offset > 0`, so `total_seq_len > w` is possible even with
+                        // `this_seq_len <= w`), narrowing to the window ending at the
+                        // CHUNK's last token would cut off valid history for the chunk's
+                        // EARLIER tokens, each of which has its own, smaller, valid window
+                        // start - a real bug (confirmed by tracing a concrete case: offset=8,
+                        // this_seq_len=5, window=10 narrows to history positions [3..13), but
+                        // the chunk's first query at absolute position 8 needs positions
+                        // [0..8], missing 0..3 entirely). Also covers the earlier-confirmed
+                        // underflow case (`this_seq_len > window_len`, e.g. a single
+                        // first-ever prefill longer than the window). Keep the full,
+                        // un-narrowed history in both cases and let the mask enforce both
+                        // the causal AND window bounds per-query instead.
                         let (k_hist_rep, v_hist_rep, total_seq_len, mask_window) = match window_len {
-                            Some(w) if total_seq_len > w && this_seq_len <= w => {
+                            Some(w) if total_seq_len > w && this_seq_len == 1 => {
                                 let start_idx = total_seq_len - w;
                                 (k_hist_rep.narrow(1, start_idx, w)?, v_hist_rep.narrow(1, start_idx, w)?, w, None)
                             }
                             Some(w) if total_seq_len > w => (k_hist_rep, v_hist_rep, total_seq_len, Some(w)),
                             _ => (k_hist_rep, v_hist_rep, total_seq_len, None),
                         };
+
+                        // `per_seq_hist` now stores UN-repeated (`n_kv_heads`-wide) history
+                        // (see where it's populated above) - expand to `n_heads`-wide here,
+                        // after windowing (smaller tensor at this point than before it).
+                        let k_hist_rep = repeat_kv(k_hist_rep, n_rep)?.contiguous()?;
+                        let v_hist_rep = repeat_kv(v_hist_rep, n_rep)?.contiguous()?;
 
                         let q_i = q_4d_rotated.narrow(1, tok_start, this_seq_len)?.squeeze(0)?;
                         let q_i = q_i.transpose(0, 1)?.contiguous()?; // (n_heads, this_seq_len, head_dim)

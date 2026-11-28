@@ -13,16 +13,31 @@ pub struct VisionEncoder {
     pub projection_dim: usize,
     pub spatial_merge_size: usize,
     pub is_deepstack_layers: Vec<bool>,
+    /// Resolved once at load time from an unambiguous (non-square) weight -
+    /// see `load`'s own doc comment on why a square weight's orientation
+    /// can't be determined from its shape alone.
+    transpose_square_weights: bool,
 }
 
+/// Computes the sum-of-squares reduction in F32 regardless of input dtype -
+/// same fix already applied to every other RMSNorm in this codebase (see
+/// `attention.rs`'s `RmsNorm::forward`/`rms_norm_no_scale`). Squaring F16
+/// activations and summing across `hidden_dim` real values easily exceeds
+/// F16's ~65504 max (confirmed real: this is the same class of bug already
+/// fixed for the main decoder's RMSNorm and the audio encoder's softplus),
+/// silently producing `Inf`/`NaN` instead of a real normalized value.
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let s = x.sqr()?;
+    let orig_dtype = x.dtype();
+    let x_f32 = if orig_dtype == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
+    let s = x_f32.sqr()?;
     let sum = s.sum_keepdim(candle_core::D::Minus1)?;
-    let last_dim = x.dim(candle_core::D::Minus1)?;
+    let last_dim = x_f32.dim(candle_core::D::Minus1)?;
     let mean = (sum / (last_dim as f64))?;
     let norm = (mean + eps)?.sqrt()?;
-    let x_normed = x.broadcast_div(&norm)?;
-    Ok(x_normed.broadcast_mul(weight)?)
+    let x_normed = x_f32.broadcast_div(&norm)?;
+    let x_normed = if orig_dtype == DType::F32 { x_normed } else { x_normed.to_dtype(orig_dtype)? };
+    let weight = if weight.dtype() != x_normed.dtype() { weight.to_dtype(x_normed.dtype())? } else { weight.clone() };
+    Ok(x_normed.broadcast_mul(&weight)?)
 }
 
 impl VisionEncoder {
@@ -177,6 +192,38 @@ impl VisionEncoder {
             }
         }
 
+        // `linear()`'s shape-only orientation heuristic (`[out,in]` vs
+        // `[in,out]`) is fundamentally ambiguous for a SQUARE weight matrix
+        // (both dims equal `in_dim`) - confirmed real, not theoretical: this
+        // family's own Q/K/V/attn_out weights are square whenever
+        // `embed_dim == embed_dim` (trivially, every file checked so far).
+        // Resolve it ONCE per file instead of guessing per-call: `ffn_up`'s
+        // weight is never square in practice (MLP hidden dim != embed dim
+        // for every real transformer), so its orientation - determined the
+        // same way `linear()` already determines it for any non-square
+        // weight, just against the known `hidden_dim` instead of a runtime
+        // `x` - tells us this FILE's convention, which this format has
+        // confirmed (see `linear`'s own doc comment) is consistent within
+        // one file even though it differs BETWEEN files/export tools.
+        let transpose_square_weights = weights.get("vision.layers.0.ffn_up.weight")
+            .and_then(|w| {
+                let dims = w.dims();
+                if dims.len() != 2 || hidden_dim == 0 {
+                    return None;
+                }
+                if dims[1] == hidden_dim {
+                    Some(true) // [out, in] - square weights need transposing too
+                } else if dims[0] == hidden_dim {
+                    Some(false) // [in, out] - square weights need no transpose
+                } else {
+                    None
+                }
+            })
+            // No usable reference tensor (e.g. zero layers, or `hidden_dim`
+            // unknown) - fall back to the old per-call guess for square
+            // weights (transpose-first), no worse than before this fix.
+            .unwrap_or(true);
+
         Ok(Self {
             weights,
             image_size,
@@ -187,6 +234,7 @@ impl VisionEncoder {
             projection_dim,
             spatial_merge_size,
             is_deepstack_layers,
+            transpose_square_weights,
         })
     }
 
@@ -255,7 +303,7 @@ impl VisionEncoder {
             // Direct projection
             if let Some(mm_0_w) = self.weights.get("projector.0.weight") {
                 let mm_0_b = self.weights.get("projector.0.bias");
-                x = linear(&x, mm_0_w)?;
+                x = linear(&x, mm_0_w, self.transpose_square_weights)?;
                 if let Some(b) = mm_0_b {
                     x = x.broadcast_add(b)?;
                 }
@@ -286,7 +334,7 @@ impl VisionEncoder {
                 .ok_or_else(|| anyhow!("vision.layers.{}.attn_qkv.weight not found", i))?;
             let qkv_b = self.weights.get(&format!("vision.layers.{}.attn_qkv.bias", i));
 
-            let mut qkv = linear(&x_ln1, qkv_w)?;
+            let mut qkv = linear(&x_ln1, qkv_w, self.transpose_square_weights)?;
             if let Some(bias) = qkv_b {
                 qkv = qkv.broadcast_add(bias)?;
             }
@@ -313,7 +361,7 @@ impl VisionEncoder {
             let out_w = self.weights.get(&format!("vision.layers.{}.attn_out.weight", i))
                 .ok_or_else(|| anyhow!("vision.layers.{}.attn_out.weight not found", i))?;
             let out_b = self.weights.get(&format!("vision.layers.{}.attn_out.bias", i));
-            let mut attn_out_proj = linear(&attn_out, out_w)?.to_dtype(work_dtype)?;
+            let mut attn_out_proj = linear(&attn_out, out_w, self.transpose_square_weights)?.to_dtype(work_dtype)?;
             if let Some(bias) = out_b {
                 attn_out_proj = attn_out_proj.broadcast_add(&bias.to_dtype(work_dtype)?)?;
             }
@@ -348,18 +396,18 @@ impl VisionEncoder {
 
             let mlp = if let Some(gate_w) = ffn_gate_w {
                 // Gated MLP (GeGLU)
-                let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w)?, ffn_up_b, "ffn_up")?;
-                let gate = add_bias_if_matching(linear(&x_ln2, gate_w)?, ffn_gate_b, "ffn_gate")?;
+                let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w, self.transpose_square_weights)?, ffn_up_b, "ffn_up")?;
+                let gate = add_bias_if_matching(linear(&x_ln2, gate_w, self.transpose_square_weights)?, ffn_gate_b, "ffn_gate")?;
                 let gate_act = gate.gelu()?;
                 (gate_act * up)?
             } else {
                 // Standard MLP
-                let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w)?, ffn_up_b, "ffn_up")?;
+                let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w, self.transpose_square_weights)?, ffn_up_b, "ffn_up")?;
                 up.gelu()?
             };
 
             let mut mlp_out = add_bias_if_matching(
-                linear(&mlp, ffn_down_w)?.to_dtype(work_dtype)?,
+                linear(&mlp, ffn_down_w, self.transpose_square_weights)?.to_dtype(work_dtype)?,
                 ffn_down_b.map(|b| b.to_dtype(work_dtype)).transpose()?.as_ref(),
                 "ffn_down",
             )?;
@@ -391,13 +439,13 @@ impl VisionEncoder {
                     rms_norm(&merged, ds_norm_w, 1e-6)?
                 };
 
-                let mut ds_fc1 = linear(&ds_norm, ds_fc1_w)?;
+                let mut ds_fc1 = linear(&ds_norm, ds_fc1_w, self.transpose_square_weights)?;
                 if let Some(bias) = ds_fc1_b {
                     ds_fc1 = ds_fc1.broadcast_add(bias)?;
                 }
                 let ds_fc1 = ds_fc1.gelu()?;
 
-                let mut ds_fc2 = linear(&ds_fc1, ds_fc2_w)?;
+                let mut ds_fc2 = linear(&ds_fc1, ds_fc2_w, self.transpose_square_weights)?;
                 if let Some(bias) = ds_fc2_b {
                     ds_fc2 = ds_fc2.broadcast_add(bias)?;
                 }
@@ -426,7 +474,7 @@ impl VisionEncoder {
             .ok_or_else(|| anyhow!("projector.0.weight not found"))?;
         let mm_0_b = self.weights.get("projector.0.bias");
  
-        let mut proj = linear(&merged, mm_0_w)?;
+        let mut proj = linear(&merged, mm_0_w, self.transpose_square_weights)?;
         if let Some(b) = mm_0_b {
             proj = proj.broadcast_add(b)?;
         }
@@ -434,7 +482,7 @@ impl VisionEncoder {
         if let Some(mm_2_w) = self.weights.get("projector.2.weight") {
             let mm_2_b = self.weights.get("projector.2.bias");
             proj = proj.gelu()?;
-            proj = linear(&proj, mm_2_w)?;
+            proj = linear(&proj, mm_2_w, self.transpose_square_weights)?;
             if let Some(b) = mm_2_b {
                 proj = proj.broadcast_add(b)?;
             }
@@ -769,11 +817,23 @@ fn matmul_3d_2d(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
 /// one file or the other; detecting per-tensor from its actual shape
 /// works for both, and for any other GGUF export regardless of which
 /// convention it happens to use.
-fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+/// `transpose_square_weights`: when `weight` is SQUARE (`dims[0]==dims[1]`),
+/// shape alone can never disambiguate orientation (both axes trivially
+/// match `in_dim`) - a real, confirmed bug fixed by resolving this ONCE per
+/// file from an unambiguous reference weight instead (see
+/// `VisionEncoder::load`'s own doc comment for how and why).
+fn linear(x: &Tensor, weight: &Tensor, transpose_square_weights: bool) -> Result<Tensor> {
     let in_dim = x.dim(x.rank() - 1)?;
     let dims = weight.dims();
     if dims.len() != 2 {
         anyhow::bail!("linear: expected a 2D weight tensor, got shape {:?}", dims);
+    }
+    if dims[0] == dims[1] {
+        return if transpose_square_weights {
+            matmul_3d_2d(x, &weight.t()?)
+        } else {
+            matmul_3d_2d(x, weight)
+        };
     }
     if dims[1] == in_dim {
         // [out, in] - standard orientation, transpose before matmul.

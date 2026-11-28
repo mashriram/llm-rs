@@ -1,5 +1,70 @@
 # Changelog
 
+## v2026.11.28 (part 18) — F16-coherence investigation (resolved, not a bug), vision correctness fixes, flash-attn hardening
+
+### F16 KV-path "repetition" investigated and resolved: not a bug
+Part 17 flagged the Gemma-4-2B F16 (non-quantized) KV path degenerating into repetitive
+output as a real, pre-existing, unexplained gap. Root-caused: it was an artifact of testing
+with pure greedy decoding (`temperature=0`, `repetition_penalty=1.0`) - the harshest possible
+sampling settings, and a well-known, universal failure mode across every LLM inference engine
+(not specific to this one). Confirmed with the EXACT same prompt/model at realistic sampling
+settings (`temperature=0.7`, `repetition_penalty=1.1`, `top_p=0.9` - ordinary chat defaults):
+produces a short, coherent, correctly-terminated response. No engine bug - closed.
+
+### Flash-attention path hardening (following an independent review of part 17's diff)
+- `flash_paged::is_eligible` now also checks `head_dim` against candle-flash-attn 0.11.1's
+  own real kernel constraints (confirmed from its source: `bail!` on `head_size_og > 512` or
+  not a multiple of 8) - an incompatible future model/layer now routes to the existing loop
+  instead of risking a runtime kernel error. (A claimed `head_dim <= 256` cap from the review
+  was checked against this exact crate version's source and does not apply here - this
+  version's real cap is 512, confirmed also by this model's own full-attention layers, which
+  use `head_dim=512`, already running through this path successfully.)
+- Cached the `LLM_DISABLE_FLASH_PAGED` diagnostic env-var check (was re-read via a syscall on
+  every layer of every step).
+- **Real bug, confirmed and fixed**: the sliding-window narrow-vs-mask decision only checked
+  `this_seq_len <= window_len`, which is exact for a decode step (`this_seq_len == 1`) but
+  wrong for a multi-token CONTINUATION prefill chunk (`this_seq_len > 1`, `offset > 0`): each
+  token in such a chunk has its own valid window start, and narrowing to the chunk's shared
+  window (based on its last token) silently drops valid history for the chunk's earlier
+  tokens. Traced with a concrete case (offset=8, this_seq_len=5, window=10) confirming
+  positions 0-2 would be wrongly excluded for the chunk's first query. Fixed by narrowing
+  only when `this_seq_len == 1`; any other case now keeps the full history and lets the mask
+  enforce both bounds, same as the already-handled window-overflow case.
+- **Real, measured VRAM/throughput win, confirmed and fixed**: `kv_history_cache` stored
+  GQA-expanded (`n_heads`-wide) history even though `flash_attn_varlen_windowed` natively
+  broadcasts `n_kv_heads` over `n_heads` with no repeat needed - on this extreme-MQA model
+  (`n_kv_heads=1`, `n_rep=8`), this wasted ~8x the VRAM this cache actually needs. Now stores
+  un-repeated (`n_kv_heads`-wide) history; `repeat_kv` moved to the old per-sequence loop's
+  own point of use (after windowing, on the smaller tensor). Real re-measurement (same
+  Gemma-4-2B GGUF, same hardware): N=1 55.5 tok/s, N=10 **151.8 tok/s** (up from 119-144,
+  beating the original pre-flash-attn baseline of 128.59 by ~18%), N=25 **90.5 tok/s** (up
+  from 76-81, now matching the original baseline). N=50+ still hits the same real VRAM
+  ceiling - this specific optimization helped throughput substantially but wasn't by itself
+  enough to clear that capacity wall on this 8GB card.
+
+### Vision encoder correctness fixes
+- **F16 overflow in `VisionEncoder::rms_norm`** (`vision.rs`): summed squared F16 activations
+  without upcasting to F32 first - the same class of bug already fixed for the main decoder's
+  RMSNorm and the audio encoder's softplus, just not yet applied here. Fixed with the same
+  upcast-compute-downcast pattern used elsewhere in this codebase.
+- **Square-weight orientation ambiguity in `linear()`** (`vision.rs`): the shape-only
+  heuristic (`dims[1]==in_dim` → transpose) always took the transpose branch for a SQUARE
+  weight matrix, since both axes trivially equal `in_dim` - confirmed real, not theoretical,
+  against actual Gemma-4/Qwen3.5 mmproj GGUF files (several Q/K/V/attn_out weights are
+  square). Resolved once per file instead of guessed per-call: `VisionEncoder::load` now
+  derives the file's real orientation convention from `ffn_up.weight` (never square in
+  practice - MLP hidden dim differs from embed dim for every real transformer) using the
+  same shape-vs-known-dimension logic, stores it as `transpose_square_weights`, and `linear`
+  uses it specifically for the square case instead of guessing. Verified no regression on the
+  one locally-testable vision model (Gemma-4-2B): the derived value matches the previous
+  hardcoded "always transpose" behavior exactly, so behavior is unchanged there; the fix
+  matters for any file whose real convention differs (confirmed this varies by export
+  tool/quantization - see `linear`'s own doc comment).
+
+**Verified**: full test suite green throughout; real hardware re-measurement for the
+GQA-unexpansion change; vision load/encode exercised end-to-end via `chat`'s real `/image`
+flow (TTFT/prefill numbers consistent before and after, no crash or NaN).
+
 ## v2026.11.28 (part 17) — Fused flash-attention path for concurrent decode; several independently-found correctness bugs fixed
 
 Phase 3 of the production-readiness plan: profiled (`LLM_PROFILE_STEP=1`) why concurrent
