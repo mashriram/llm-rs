@@ -30,6 +30,15 @@ impl RawKvCache {
     pub fn set_seq_len(&mut self, seq_id: crate::types::SeqId, len: usize) {
         self.seq_lengths.insert(seq_id, len);
     }
+
+    /// Remove a finished/aborted sequence's tracked length. Without this,
+    /// `clear_sequence` left a stale entry behind: a reused `seq_id` would
+    /// start `get_seq_len` from wherever the PREVIOUS owner of that id left
+    /// off instead of 0, corrupting RoPE position offsets and KV-cache
+    /// bookkeeping for whichever new sequence reuses the id.
+    pub fn remove_seq(&mut self, seq_id: crate::types::SeqId) {
+        self.seq_lengths.remove(&seq_id);
+    }
 }
 
 // ---------------------------------------------------------------------------

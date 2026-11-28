@@ -1,5 +1,56 @@
 # Changelog
 
+## v2026.11.28 (part 16) — Real concurrency benchmark; two real sequence-cleanup bugs found and fixed
+
+Phase 1 of the "production-ready, best-in-class-on-every-hardware" plan: built a real
+concurrent-throughput benchmark (`llm-cli/src/bin/concurrency_bench.rs`) where previously
+none existed - the only prior "concurrency" tests ran against a dummy backend doing zero
+real computation. Loads a real model once, builds one real `ServingEngine`, fires N
+concurrent requests through it at each of several concurrency levels (same engine reused
+across levels, matching real server usage), measures real aggregate tokens/sec and
+TTFT/total latency percentiles.
+
+### Two real bugs found and fixed
+Both had been precisely diagnosed during this session's earlier DEEPA-integration research
+pass but not yet fixed - building this benchmark is what made them actually bite:
+
+1. `Scheduler::abort_all_running` freed scheduler-level KV blocks on error but never called
+   `backend.clear_sequence()` per aborted sequence. Reproduced live: one real OOM at a high
+   concurrency level left enough backend-side GPU KV-cache state behind that every
+   subsequent, even much smaller, concurrency level in the same long-lived engine became
+   unusable (aggregate throughput collapsed to ~1 tok/s, continuous OOM on every scheduler
+   step) - one real failure cascading into a seemingly permanent one. Fixed in
+   `llm-scheduler/src/scheduler.rs`.
+2. `CandleBackend::clear_sequence` never reset `RawKvCache`'s tracked sequence length, so a
+   reused `seq_id` would start from the previous owner's length instead of 0, corrupting RoPE
+   position offsets. Added `RawKvCache::remove_seq` (`llm-core/src/backends/attention.rs`),
+   wired into `clear_sequence`.
+
+### A real GPU-runtime characteristic, not a bug
+Repeatedly constructing a new `Device::Cuda` (one per `load_weights` call) within one
+process leaves each prior instance's allocator cache resident until the whole process exits
+- confirmed via `nvidia-smi`: free VRAM dropped 7782 → 4628 → 1588 MiB across two full
+load/unload cycles despite both backends being dropped and confirmed exited, then jumped
+straight back to 7782 MiB the instant the process itself exited. Relevant to any future
+model-hot-reload feature, not to normal single-load serving - the benchmark itself was
+redesigned to load once and reuse the engine across levels rather than work around this.
+
+### Real numbers (Gemma-4-2B-Q4_K_M, this RTX 2000 Ada, 64 max_new_tokens, greedy)
+| concurrency | agg tok/s | TTFT p50 |
+|---|---|---|
+| 1 | 51.66 | 122ms |
+| 10 | **128.59** | 1.13s |
+| 25 | 90.69 | 6.81s |
+| 50 | 28.03 | 28.3s |
+| 100 | fails (real VRAM capacity ceiling for this model on this 8GB card) | — |
+
+Aggregate throughput *degrades* well before the real OOM ceiling (128.59 → 90.69 → 28.03 as
+concurrency rises 10 → 25 → 50), not plateauing the way a well-scaling batching engine
+should - the concrete, profiling-ready lead for Phase 3 (the already-profiled
+`PagedAttention`/KV-cache perf work). Not yet compared against a real vLLM baseline on this
+same hardware - that comparison is the natural next step once this degradation is
+root-caused, not before.
+
 ## v2026.11.28 (part 15) — Dependency + toolchain upgrade across the workspace
 
 Upgraded the Rust toolchain (`rustc`/`rustup` were on 1.94, four months stale) and every

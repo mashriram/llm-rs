@@ -617,6 +617,13 @@ impl LlmBackend for CandleBackend {
         // forward_pass call wrongly believe it can append onto someone else's
         // history instead of rebuilding from scratch.
         self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
+        // Same reuse hazard for the tracked sequence length itself - a real,
+        // confirmed bug (not previously fixed): without this, a reused
+        // seq_id's RoPE position offset and KV bookkeeping would start from
+        // wherever the PREVIOUS owner of that id left off, not from 0.
+        if let Some(kv_cache) = &self.kv_cache {
+            kv_cache.lock().remove_seq(seq_id);
+        }
     }
 
     fn set_explicit_dequantize(&mut self, val: bool) {

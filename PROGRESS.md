@@ -280,6 +280,75 @@ reviewed by reading code), then (5) the other known-missing pieces
 (CPU/GPU offload, AWQ/GPTQ real tensor-core kernel, multimodal audio).
 Full phase breakdown in the approved plan file.
 
+## Phase 1 — Real concurrency/throughput benchmark harness, 2026-11-28
+
+Built `llm-cli/src/bin/concurrency_bench.rs`: loads a real model once through
+the real `CandleBackend`, builds one real `ServingEngine`, then fires N
+concurrent generation requests through it at each of several requested
+concurrency levels (same engine, same load, reused across levels - the
+realistic way a server is actually used), measuring real aggregate
+tokens/sec, real requests/sec, and p50/p99 TTFT/total latency. This replaces
+having *no* real measurement at all: the only prior "concurrency" tests
+(`llm-tests/tests/concurrency_test.rs`) run against a dummy backend whose
+`forward_pass` does zero computation.
+
+**Two real bugs found and fixed while building this** (confirmed, not
+theoretical - both were precisely diagnosed during this session's earlier
+DEEPA-integration research pass but not yet fixed):
+
+1. `Scheduler::abort_all_running` (`llm-scheduler/src/scheduler.rs`) freed
+   scheduler-level KV blocks on error but never called
+   `backend.clear_sequence()` per aborted sequence. Effect, reproduced live:
+   one real OOM at a high concurrency level left enough backend-side state
+   (GPU KV-cache entries, KV-history cache) behind that every subsequent,
+   even much *smaller*, concurrency level in the same long-lived engine
+   became unusable (aggregate throughput collapsed to ~1 tok/s with
+   continuous OOM errors on every scheduler step) - one real failure
+   cascading into a seemingly permanent one. Fixed by calling
+   `self.backend.clear_sequence(seq.seq_id)` in the same loop that already
+   frees the scheduler-level blocks.
+2. `CandleBackend::clear_sequence` never reset `RawKvCache`'s tracked
+   sequence length (`backends/attention.rs`) - a reused `seq_id` would start
+   from whichever length the previous owner of that id left off, corrupting
+   RoPE position offsets and KV bookkeeping. Added `RawKvCache::remove_seq`
+   and wired it into `clear_sequence` alongside the existing cache cleanup.
+
+**A third, separate real finding - not a bug in this codebase, a GPU-runtime
+characteristic worth knowing**: repeatedly constructing a new `Device::Cuda`
+(one per `CandleBackend::load_weights` call) within a single process leaves
+each prior instance's allocator cache resident until the *whole process*
+exits, not reclaimed when that `CandleBackend` and its `ServingEngine` are
+dropped. Measured directly: free VRAM after two load/unload cycles dropped
+from a 7782 MiB baseline to 4628 MiB then 1588 MiB despite both backends
+being fully dropped and confirmed exited, but jumped straight back to 7782
+MiB the instant the process itself exited. Relevant to any future
+hot-model-reload feature in a long-running server; not relevant to normal
+single-load serving.
+
+**Real numbers, Gemma-4-2B-Q4_K_M, this RTX 2000 Ada, 64 max_new_tokens,
+greedy, after both scheduler fixes above:**
+
+| concurrency | agg tok/s | req/s | TTFT p50 |
+|---|---|---|---|
+| 1 | 51.66 | 0.82 | 122ms |
+| 10 | **128.59** | 2.04 | 1.13s |
+| 25 | 90.69 | 1.44 | 6.81s |
+| 50 | 28.03 | 0.46 | 28.3s |
+| 100 | fails (real VRAM capacity ceiling on this 8GB card for this model) | — | — |
+
+Honest read: real continuous-batching benefit is real (10 concurrent
+requests serve at 2.5x one request's aggregate throughput) - but aggregate
+throughput then *degrades* well before the real OOM ceiling (128.59 → 90.69
+→ 28.03 as concurrency rises 10 → 25 → 50), not plateauing the way a
+well-scaling batching engine should. This is the concrete lead for Phase 3
+(finishing the `PagedAttention`/KV-cache perf work): something in the
+current batching/scheduling path scales worse than linearly with the number
+of concurrent sequences, and that's worth root-causing with
+`LLM_PROFILE_STEP=1` before any "beats vLLM" comparison is meaningful. Not
+yet compared against a real vLLM baseline on this same hardware/model - that
+real same-machine comparison (this project's own standing discipline) is
+the natural next step once Phase 3's degradation is understood, not before.
+
 v1.0.0 shipped. Branch **v2026.7.19** (off master) has since done: a full
 7-agent audit and fix pass (see "v2" below), a real HF downloader with
 hardware-aware quant recommendation, real TCP networking for

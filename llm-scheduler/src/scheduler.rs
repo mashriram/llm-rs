@@ -301,6 +301,17 @@ impl Scheduler {
                 let _ = self.block_allocator.free(block);
             }
             self.prefix_cache.recycle_sequence(seq.seq_id);
+            // Same cleanup as the normal per-sequence-completion path (above):
+            // without this, the backend's own per-sequence state (GPU KV-cache
+            // blocks, KV-history cache, and any recurrent/matrix-memory state a
+            // future architecture adds) never gets freed for an aborted
+            // sequence - a real, confirmed bug found via this project's own
+            // concurrency benchmarking: a single real OOM at one concurrency
+            // level left enough backend-side state behind to make every
+            // subsequent (even much smaller) concurrency level unusable in the
+            // same long-lived engine, cascading one real failure into a
+            // seemingly-permanent one.
+            self.backend.clear_sequence(seq.seq_id);
         }
     }
 
