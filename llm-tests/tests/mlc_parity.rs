@@ -447,6 +447,9 @@ fn test_graph_builder_gemma4_ple() {
             ssm_beta: None,
             ssm_norm: None,
             ssm_out: None,
+            moe_router: None,
+            moe_experts: std::collections::BTreeMap::new(),
+            moe_shared_expert: (None, None, None),
         }
     ];
 

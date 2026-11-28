@@ -118,13 +118,14 @@ pub(crate) fn rms_norm_no_scale(x: &Tensor, eps: f64) -> Result<Tensor> {
 // Rotary Position Embedding (interleaved, GGUF-compatible)
 // ---------------------------------------------------------------------------
 
-/// Apply interleaved RoPE to both Q and K using precomputed cos/sin.
-pub(crate) fn apply_rope_with_cos_sin(
+/// Apply interleaved (GGUF) or half-split/NeoX (HF SafeTensors) RoPE to both Q and K.
+pub(crate) fn apply_rope_with_cos_sin_mode(
     q: &Tensor,
     k: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
     rope_theta: f32,
+    use_neox: bool,
 ) -> Result<(Tensor, Tensor)> {
     if rope_theta == 0.0 {
         return Ok((q.clone(), k.clone()));
@@ -132,23 +133,36 @@ pub(crate) fn apply_rope_with_cos_sin(
     let (b_sz, seq_len, n_heads, head_dim) = q.dims4()?;
     let (_, _, n_kv_heads, _) = k.dims4()?;
 
-    let q_out = rotate_interleaved(q, cos, sin, b_sz, seq_len, n_heads, head_dim)?;
-    let k_out = rotate_interleaved(k, cos, sin, b_sz, seq_len, n_kv_heads, head_dim)?;
+    let q_out = if use_neox {
+        rotate_neox(q, cos, sin, b_sz, seq_len, n_heads, head_dim)?
+    } else {
+        rotate_interleaved(q, cos, sin, b_sz, seq_len, n_heads, head_dim)?
+    };
+    let k_out = if use_neox {
+        rotate_neox(k, cos, sin, b_sz, seq_len, n_kv_heads, head_dim)?
+    } else {
+        rotate_interleaved(k, cos, sin, b_sz, seq_len, n_kv_heads, head_dim)?
+    };
     Ok((q_out, k_out))
 }
 
-/// Apply interleaved RoPE to Q only using precomputed cos/sin.
-pub(crate) fn apply_rope_q_with_cos_sin(
+/// Apply interleaved or half-split/NeoX RoPE to Q only using precomputed cos/sin.
+pub(crate) fn apply_rope_q_with_cos_sin_mode(
     q: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
     rope_theta: f32,
+    use_neox: bool,
 ) -> Result<Tensor> {
     if rope_theta == 0.0 {
         return Ok(q.clone());
     }
     let (b_sz, seq_len, n_heads, head_dim) = q.dims4()?;
-    rotate_interleaved(q, cos, sin, b_sz, seq_len, n_heads, head_dim)
+    if use_neox {
+        rotate_neox(q, cos, sin, b_sz, seq_len, n_heads, head_dim)
+    } else {
+        rotate_interleaved(q, cos, sin, b_sz, seq_len, n_heads, head_dim)
+    }
 }
 
 /// Build the inverse frequency vector: `1 / theta^(2i / head_dim)`. Pure
@@ -258,6 +272,41 @@ fn rotate_interleaved(
     let out1 = (x1.broadcast_mul(&cos)? - x2.broadcast_mul(&sin)?)?;
     let out2 = (x1.broadcast_mul(&sin)? + x2.broadcast_mul(&cos)?)?;
     let rotated = Tensor::cat(&[out1, out2], candle_core::D::Minus1)?.reshape((b_sz, seq_len, n_heads, rope_dim))?;
+    if let Some(pass) = x_pass {
+        Ok(Tensor::cat(&[&rotated, &pass], candle_core::D::Minus1)?)
+    } else {
+        Ok(rotated)
+    }
+}
+
+/// Half-split (NeoX / HuggingFace SafeTensors) rotary embedding:
+/// pairs `(x[i], x[i + half_dim])` rather than `(x[2i], x[2i + 1])`.
+fn rotate_neox(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    b_sz: usize,
+    seq_len: usize,
+    _n_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    let half_dim = cos.dim(candle_core::D::Minus1)?;
+    let rope_dim = half_dim * 2;
+    let (x_rot, x_pass) = if rope_dim < head_dim {
+        (
+            x.narrow(candle_core::D::Minus1, 0, rope_dim)?.contiguous()?,
+            Some(x.narrow(candle_core::D::Minus1, rope_dim, head_dim - rope_dim)?),
+        )
+    } else {
+        (x.clone(), None)
+    };
+    let x1 = x_rot.narrow(candle_core::D::Minus1, 0, half_dim)?;
+    let x2 = x_rot.narrow(candle_core::D::Minus1, half_dim, half_dim)?;
+    let cos = cos.reshape((b_sz, seq_len, 1, half_dim))?;
+    let sin = sin.reshape((b_sz, seq_len, 1, half_dim))?;
+    let out1 = (x1.broadcast_mul(&cos)? - x2.broadcast_mul(&sin)?)?;
+    let out2 = (x1.broadcast_mul(&sin)? + x2.broadcast_mul(&cos)?)?;
+    let rotated = Tensor::cat(&[&out1, &out2], candle_core::D::Minus1)?;
     if let Some(pass) = x_pass {
         Ok(Tensor::cat(&[&rotated, &pass], candle_core::D::Minus1)?)
     } else {

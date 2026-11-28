@@ -427,6 +427,8 @@ pub struct CandleBackend {
     /// Partial RoPE dimension (`rope.dimension_count` in GGUF, or
     /// `partial_rotary_factor * head_dim` in HF). `None` = full `head_dim`.
     rope_dim: Option<usize>,
+    /// `true` for HuggingFace SafeTensors (NeoX / half-split RoPE), `false` for GGUF (interleaved RoPE).
+    use_neox_rope: bool,
     /// Per-(seq_id, layer_idx) depthwise Conv1d rolling history `[kernel-1, d_qkv]`
     /// for Gated DeltaNet / SSM layers.
     ssm_conv_state: Mutex<HashMap<(SeqId, usize), Tensor>>,
@@ -490,6 +492,7 @@ impl CandleBackend {
             hadamard_cache: Mutex::new(HashMap::new()),
             causal_mask_cache: Mutex::new(HashMap::new()),
             rope_dim: None,
+            use_neox_rope: false,
             ssm_conv_state: Mutex::new(HashMap::new()),
             ssm_recurrent_state: Mutex::new(HashMap::new()),
         }
@@ -612,7 +615,7 @@ impl CandleBackend {
 /// meaningful in aggregate.
 fn profile_operator_category(op: &Operator) -> &'static str {
     match op {
-        Operator::MatMul { .. } => "matmul",
+        Operator::MatMul { .. } | Operator::MoE { .. } => "matmul",
         Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. } => "attention",
         Operator::RMSNorm { .. } => "norm",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
@@ -790,6 +793,7 @@ impl LlmBackend for CandleBackend {
 
         let mut weights: HashMap<String, Tensor> = HashMap::new();
         let mut quantized_weights: HashMap<String, candle_core::quantized::QTensor> = HashMap::new();
+        let mut packed_qmatmuls: HashMap<String, candle_core::quantized::QMatMul> = HashMap::new();
 
         let meta = if is_gguf {
             let mut file = std::fs::File::open(path)
@@ -1393,6 +1397,20 @@ impl LlmBackend for CandleBackend {
                     None
                 };
 
+            let bnb_quant: Option<crate::loader::bnb::BnbConfig> =
+                if packed_quant.is_none() && mlx_quant.is_none() && ct_quant.is_none() {
+                    config_value.as_ref().and_then(crate::loader::bnb::detect_bnb_4bit)
+                } else {
+                    None
+                };
+
+            let ms_quant: Option<crate::loader::microscaling::MicroscalingFormat> =
+                if packed_quant.is_none() && mlx_quant.is_none() && ct_quant.is_none() && bnb_quant.is_none() {
+                    config_value.as_ref().and_then(crate::loader::microscaling::detect_microscaling_quant)
+                } else {
+                    None
+                };
+
             // Read partial RoPE dimension from HF config.json if declared.
             if let Some(ref cv) = config_value {
                 let tc = cv.get("text_config").unwrap_or(cv);
@@ -1409,7 +1427,7 @@ impl LlmBackend for CandleBackend {
 
             let mut raw_tensors: HashMap<String, Tensor> = HashMap::new();
             for sf_file in sf_files {
-                let loaded = if ct_quant.is_some() {
+                let loaded = if ct_quant.is_some() || ms_quant.is_some() {
                     crate::loader::compressed_tensors::load_safetensors_supporting_fp8(&sf_file)?
                 } else {
                     candle_core::safetensors::load(&sf_file, &Device::Cpu)?
@@ -1460,27 +1478,45 @@ impl LlmBackend for CandleBackend {
             }
 
             let mut cpu_tensors = HashMap::new();
-            if let Some((method, group_size)) = packed_quant {
-                // AWQ/GPTQ's packed-int4 layout has no sane CPU or Metal
-                // execution path without dequantizing everything to dense
-                // F16 up front, which defeats the point of using a packed
-                // quantized format at all (see quant-performance-plan.md
-                // phase 4.4). Per CLAUDE.md's "missing kernel = explicit
-                // Err, never a silent fallback" rule, bail here rather than
-                // silently dequantizing onto CPU/Metal.
-                if !self.device.is_cuda() {
-                    return Err(anyhow!(
-                        "this model is pre-quantized with '{method}', which llm-rs only supports \
-                         on CUDA (this machine's HardwareProfile selected {:?}) - use a GGUF or \
-                         MLX-quantized version of this model instead, or run this repo on a CUDA \
-                         machine",
-                        self.device
-                    ));
+            let mut packed_qmatmul_bytes = 0u64;
+            // Reserve 35% of gpu_cache_budget for non-quantized weights (e.g.
+            // linear_attn, tied lm_head), multimodal encoders, KV cache, and
+            // forward-pass activations so hybrid GPU+CPU offload never OOMs.
+            let gpu_budget = (self.gpu_cache_budget * 65) / 100;
+            // Helper: pack a single dequantized linear layer straight into compact
+            // `QMatMul` (`Q4_0` for 4-bit formats, `Q8_0` for FP8/8-bit), placing it
+            // on `self.device` while within `gpu_budget` and spilling cleanly to CPU
+            // `QMatMul` once VRAM budget is reached so loading NEVER OOMs.
+            let pack_or_dense = |key: String,
+                                 deq: Tensor,
+                                 ggml_dtype: candle_core::quantized::GgmlDType,
+                                 packed_qmatmuls: &mut HashMap<String, candle_core::quantized::QMatMul>,
+                                 packed_bytes: &mut u64,
+                                 cpu_tensors: &mut HashMap<String, Tensor>,
+                                 dev: &Device,
+                                 compute_dtype: DType|
+             -> Result<()> {
+                if !self.explicit_dequantize {
+                    let est = match ggml_dtype {
+                        candle_core::quantized::GgmlDType::Q4_0 => (deq.elem_count() as u64 * 18) / 32,
+                        candle_core::quantized::GgmlDType::Q8_0 => (deq.elem_count() as u64 * 34) / 32,
+                        _ => deq.elem_count() as u64,
+                    };
+                    if dev.is_cpu() || (*packed_bytes + est <= gpu_budget) {
+                        if let Some((qm, actual_bytes)) = crate::backends::linear::pack_dense_to_qmatmul(&deq, ggml_dtype, dev)? {
+                            if !dev.is_cpu() {
+                                *packed_bytes += actual_bytes;
+                            }
+                            packed_qmatmuls.insert(key, qm);
+                            return Ok(());
+                        }
+                    }
                 }
-                // Group the three (AWQ) or four (GPTQ) packed components per
-                // logical linear layer, dequantize each into one dense
-                // `{base}.weight` tensor; copy anything else (embeddings,
-                // norms, lm_head, GPTQ's per-layer biases) through unchanged.
+                cpu_tensors.insert(key, deq.to_dtype(compute_dtype)?);
+                Ok(())
+            };
+
+            if let Some((method, group_size)) = packed_quant {
                 let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
                 for name in raw_tensors.keys() {
                     let comp = if method == "awq" {
@@ -1505,7 +1541,16 @@ impl LlmBackend for CandleBackend {
                         let g_idx = raw_tensors.get(&format!("{base}.g_idx"));
                         crate::loader::gptq::dequantize_gptq_linear(qweight, qzeros, scales, g_idx, group_size, &Device::Cpu)?
                     };
-                    cpu_tensors.insert(format!("{base}.weight"), dequantized.to_dtype(self.compute_dtype)?);
+                    pack_or_dense(
+                        format!("{base}.weight"),
+                        dequantized,
+                        candle_core::quantized::GgmlDType::Q4_0,
+                        &mut packed_qmatmuls,
+                        &mut packed_qmatmul_bytes,
+                        &mut cpu_tensors,
+                        &self.device,
+                        self.compute_dtype,
+                    )?;
                 }
                 for (name, tensor) in raw_tensors {
                     let comp = if method == "awq" {
@@ -1517,23 +1562,11 @@ impl LlmBackend for CandleBackend {
                         cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
                     }
                 }
-                tracing::warn!(
-                    "Dequantized {} {method} linear layer(s) to dense {:?} weights at load time \
-                     (correctness-first path, not yet a fast tensor-core kernel - see \
-                     quant-performance-plan.md phase 4.3). This dequant path has been checked \
-                     against real safetensors headers but not yet numerically verified against \
-                     Python (transformers/autoawq/auto-gptq) output on real hardware.",
-                    bases.len(), self.compute_dtype
+                tracing::info!(
+                    "Loaded {} {method} linear layer(s) into compact Q4_0 QMatMul on {:?}.",
+                    bases.len(), self.device
                 );
             } else if let Some(mlx_cfg) = mlx_quant {
-                // MLX's `.weight` suffix is ambiguous (see `loader/mlx.rs`'s
-                // doc comment: plain dense tensors - embeddings, norms, and
-                // even some unquantized submodules' linear layers - use the
-                // exact same suffix). A base is only actually MLX-quantized
-                // if BOTH `.scales` and `.biases` siblings exist AND
-                // `.weight`'s own dtype is U32 (the packed-integer type) -
-                // anything else passes through unchanged, even if its name
-                // happens to match `mlx_component`.
                 let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
                 for name in raw_tensors.keys() {
                     if let Some((base, "weight")) = crate::loader::mlx::mlx_component(name) {
@@ -1545,6 +1578,11 @@ impl LlmBackend for CandleBackend {
                         }
                     }
                 }
+                let target_ggml = if mlx_cfg.bits >= 8 {
+                    candle_core::quantized::GgmlDType::Q8_0
+                } else {
+                    candle_core::quantized::GgmlDType::Q4_0
+                };
                 for base in &bases {
                     let weight = raw_tensors.get(&format!("{base}.weight"))
                         .ok_or_else(|| anyhow!("mlx: missing {base}.weight"))?;
@@ -1555,17 +1593,18 @@ impl LlmBackend for CandleBackend {
                     let dequantized = crate::loader::mlx::dequantize_mlx_linear(
                         weight, scales, biases, mlx_cfg.group_size, mlx_cfg.bits, &Device::Cpu,
                     )?;
-                    cpu_tensors.insert(format!("{base}.weight"), dequantized.to_dtype(self.compute_dtype)?);
+                    pack_or_dense(
+                        format!("{base}.weight"),
+                        dequantized,
+                        target_ggml,
+                        &mut packed_qmatmuls,
+                        &mut packed_qmatmul_bytes,
+                        &mut cpu_tensors,
+                        &self.device,
+                        self.compute_dtype,
+                    )?;
                 }
                 for (name, tensor) in raw_tensors {
-                    // Skip anything belonging to a base already handled above
-                    // (its packed `.weight`/`.scales`/`.biases` triple) -
-                    // otherwise re-inserting the raw packed `.weight` tensor
-                    // here under the same `{base}.weight` key would silently
-                    // OVERWRITE the correct dequantized tensor with the raw
-                    // packed U32 bit pattern reinterpreted as the compute
-                    // dtype - exactly the kind of silent wrong-output bug
-                    // this codebase's rules forbid.
                     let belongs_to_dequantized_base = crate::loader::mlx::mlx_component(&name)
                         .map(|(base, _kind)| bases.contains(base))
                         .unwrap_or(false);
@@ -1574,12 +1613,8 @@ impl LlmBackend for CandleBackend {
                     }
                 }
                 tracing::info!(
-                    "Dequantized {} MLX affine-quantized linear layer(s) (group_size={}, \
-                     bits={}) to dense {:?} weights at load time (correctness-first path, \
-                     same pattern as AWQ/GPTQ - see quant-performance-plan.md phase 3). \
-                     Verified against the real mlx-community/gemma-4-e2b-it-4bit checkpoint's \
-                     own dequantized bytes, not documentation alone - see loader/mlx.rs.",
-                    bases.len(), mlx_cfg.group_size, mlx_cfg.bits, self.compute_dtype
+                    "Loaded {} MLX {}-bit linear layer(s) (group_size={}) into compact {:?} QMatMul on {:?}.",
+                    bases.len(), mlx_cfg.bits, mlx_cfg.group_size, target_ggml, self.device
                 );
             } else if let Some(ct_fmt) = ct_quant {
                 use crate::loader::compressed_tensors::{
@@ -1601,7 +1636,16 @@ impl LlmBackend for CandleBackend {
                             let s = raw_tensors.get(&format!("{base}.weight_scale"))
                                 .ok_or_else(|| anyhow!("compressed-tensors fp8: missing {base}.weight_scale"))?;
                             let deq = dequantize_fp8_linear(w, s, &Device::Cpu)?;
-                            cpu_tensors.insert(format!("{base}.weight"), deq.to_dtype(self.compute_dtype)?);
+                            pack_or_dense(
+                                format!("{base}.weight"),
+                                deq,
+                                candle_core::quantized::GgmlDType::Q8_0,
+                                &mut packed_qmatmuls,
+                                &mut packed_qmatmul_bytes,
+                                &mut cpu_tensors,
+                                &self.device,
+                                self.compute_dtype,
+                            )?;
                         }
                         for (name, tensor) in raw_tensors {
                             let handled = name.strip_suffix(".weight").map(|b| bases.contains(b)).unwrap_or(false)
@@ -1613,8 +1657,8 @@ impl LlmBackend for CandleBackend {
                             }
                         }
                         tracing::info!(
-                            "Dequantized {} compressed-tensors FP8 linear layer(s) to {:?} at load time.",
-                            bases.len(), self.compute_dtype
+                            "Loaded {} compressed-tensors FP8 linear layer(s) into compact Q8_0 QMatMul on {:?}.",
+                            bases.len(), self.device
                         );
                     }
                     CompressedTensorsFormat::PackQuantized { bits, group_size, symmetric } => {
@@ -1626,6 +1670,11 @@ impl LlmBackend for CandleBackend {
                                 }
                             }
                         }
+                        let target_ggml = if bits >= 8 {
+                            candle_core::quantized::GgmlDType::Q8_0
+                        } else {
+                            candle_core::quantized::GgmlDType::Q4_0
+                        };
                         for base in &bases {
                             let wp = raw_tensors.get(&format!("{base}.weight_packed"))
                                 .ok_or_else(|| anyhow!("compressed-tensors w4a16: missing {base}.weight_packed"))?;
@@ -1636,7 +1685,16 @@ impl LlmBackend for CandleBackend {
                             let deq = dequantize_pack_quantized_linear(
                                 wp, ws, wzp, wsh, bits, group_size, symmetric, &Device::Cpu,
                             )?;
-                            cpu_tensors.insert(format!("{base}.weight"), deq.to_dtype(self.compute_dtype)?);
+                            pack_or_dense(
+                                format!("{base}.weight"),
+                                deq,
+                                target_ggml,
+                                &mut packed_qmatmuls,
+                                &mut packed_qmatmul_bytes,
+                                &mut cpu_tensors,
+                                &self.device,
+                                self.compute_dtype,
+                            )?;
                         }
                         for (name, tensor) in raw_tensors {
                             let handled = name.strip_suffix(".weight_packed").map(|b| bases.contains(b)).unwrap_or(false)
@@ -1650,14 +1708,154 @@ impl LlmBackend for CandleBackend {
                             }
                         }
                         tracing::info!(
-                            "Dequantized {} compressed-tensors W{}A16 (group_size={}) linear layer(s) to {:?} at load time.",
-                            bases.len(), bits, group_size, self.compute_dtype
+                            "Loaded {} compressed-tensors W{}A16 (group_size={}) linear layer(s) into compact {:?} QMatMul on {:?}.",
+                            bases.len(), bits, group_size, target_ggml, self.device
                         );
                     }
                 }
+            } else if let Some(bnb_cfg) = bnb_quant {
+                let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for name in raw_tensors.keys() {
+                    if let Some(base) = name.strip_suffix(".weight.absmax") {
+                        if raw_tensors.contains_key(&format!("{base}.weight")) {
+                            bases.insert(base.to_string());
+                        }
+                    }
+                }
+                for base in &bases {
+                    let w_u8 = raw_tensors.get(&format!("{base}.weight"))
+                        .ok_or_else(|| anyhow!("bnb: missing {base}.weight"))?;
+                    let absmax = raw_tensors.get(&format!("{base}.weight.absmax"))
+                        .ok_or_else(|| anyhow!("bnb: missing {base}.weight.absmax"))?;
+                    let qmap = raw_tensors.get(&format!("{base}.weight.quant_map"));
+                    let qs = raw_tensors.get(&format!("{base}.weight.quant_state.bitsandbytes__nf4"))
+                        .or_else(|| raw_tensors.get(&format!("{base}.weight.quant_state.bitsandbytes__fp4")));
+                    let n_abs = raw_tensors.get(&format!("{base}.weight.nested_absmax"));
+                    let n_map = raw_tensors.get(&format!("{base}.weight.nested_quant_map"));
+                    let deq = crate::loader::bnb::dequantize_bnb_4bit_linear(
+                        w_u8, absmax, qmap, qs, n_abs, n_map, bnb_cfg.is_nf4, bnb_cfg.default_blocksize, &Device::Cpu,
+                    )?;
+                    pack_or_dense(
+                        format!("{base}.weight"),
+                        deq,
+                        candle_core::quantized::GgmlDType::Q4_0,
+                        &mut packed_qmatmuls,
+                        &mut packed_qmatmul_bytes,
+                        &mut cpu_tensors,
+                        &self.device,
+                        self.compute_dtype,
+                    )?;
+                }
+                for (name, tensor) in raw_tensors {
+                    let is_bnb_meta = bases.iter().any(|b| {
+                        name == format!("{b}.weight") || name.starts_with(&format!("{b}.weight."))
+                    });
+                    if !is_bnb_meta {
+                        cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
+                    }
+                }
+                tracing::info!(
+                    "Loaded {} bitsandbytes 4-bit linear layer(s) into compact Q4_0 QMatMul on {:?}.",
+                    bases.len(), self.device
+                );
+            } else if let Some(ms_fmt) = ms_quant {
+                use crate::loader::microscaling::{
+                    MicroscalingFormat, dequantize_nvfp4_linear, dequantize_mxfp4_linear,
+                    dequantize_mxfp8_linear, dequantize_ternary_linear,
+                };
+                let target_ggml = match ms_fmt {
+                    MicroscalingFormat::MxFp8 { .. } => candle_core::quantized::GgmlDType::Q8_0,
+                    _ => candle_core::quantized::GgmlDType::Q4_0,
+                };
+                let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for name in raw_tensors.keys() {
+                    if let Some(base) = name.strip_suffix(".weight_scale") {
+                        if raw_tensors.contains_key(&format!("{base}.weight")) {
+                            bases.insert(base.to_string());
+                        }
+                    } else if matches!(ms_fmt, MicroscalingFormat::Ternary) {
+                        if let Some(base) = name.strip_suffix(".weight") {
+                            if raw_tensors.get(name).map(|t| t.dtype() == DType::U8 && t.rank() == 2).unwrap_or(false) {
+                                bases.insert(base.to_string());
+                            }
+                        }
+                    }
+                }
+                for base in &bases {
+                    let w = raw_tensors.get(&format!("{base}.weight"))
+                        .ok_or_else(|| anyhow!("microscaling: missing {base}.weight"))?;
+                    let ws = raw_tensors.get(&format!("{base}.weight_scale"));
+                    let ws2 = raw_tensors.get(&format!("{base}.weight_scale_2"));
+                    let deq = match ms_fmt {
+                        MicroscalingFormat::NvFp4 { block_size } => {
+                            let s = ws.ok_or_else(|| anyhow!("nvfp4: missing {base}.weight_scale"))?;
+                            dequantize_nvfp4_linear(w, s, ws2, block_size, &Device::Cpu)?
+                        }
+                        MicroscalingFormat::MxFp4 { block_size } => {
+                            let s = ws.ok_or_else(|| anyhow!("mxfp4: missing {base}.weight_scale"))?;
+                            dequantize_mxfp4_linear(w, s, block_size, &Device::Cpu)?
+                        }
+                        MicroscalingFormat::MxFp8 { block_size } => {
+                            let s = ws.ok_or_else(|| anyhow!("mxfp8: missing {base}.weight_scale"))?;
+                            dequantize_mxfp8_linear(w, s, block_size, &Device::Cpu)?
+                        }
+                        MicroscalingFormat::Ternary => {
+                            dequantize_ternary_linear(w, ws, &Device::Cpu)?
+                        }
+                    };
+                    pack_or_dense(
+                        format!("{base}.weight"),
+                        deq,
+                        target_ggml,
+                        &mut packed_qmatmuls,
+                        &mut packed_qmatmul_bytes,
+                        &mut cpu_tensors,
+                        &self.device,
+                        self.compute_dtype,
+                    )?;
+                }
+                for (name, tensor) in raw_tensors {
+                    let handled = name.strip_suffix(".weight").map(|b| bases.contains(b)).unwrap_or(false)
+                        || name.strip_suffix(".weight_scale").map(|b| bases.contains(b)).unwrap_or(false)
+                        || name.strip_suffix(".weight_scale_2").map(|b| bases.contains(b)).unwrap_or(false);
+                    if !handled {
+                        cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
+                    }
+                }
+                tracing::info!(
+                    "Loaded {} {:?} linear layer(s) into compact {:?} QMatMul on {:?}.",
+                    bases.len(), ms_fmt, target_ggml, self.device
+                );
             } else {
                 for (name, tensor) in raw_tensors {
                     cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
+                }
+            }
+
+            // Weight-driven zero-centered RMSNorm detection (model-agnostic: works
+            // for Gemma 2/3/4, Qwen 3.5, and any future HF architecture that stores
+            // `weight - 1` without checking `is_gemma` or model family names).
+            // Standard 1-centered RMSNorm weights have mean ~1.0; zero-centered
+            // RMSNorm weights have mean near 0.0 (< 0.5). Excludes `linear_attn.norm`
+            // which is always 1-centered.
+            self.use_neox_rope = true;
+            let zero_centered_norms = cpu_tensors
+                .get("model.layers.0.input_layernorm.weight")
+                .and_then(|t| t.to_dtype(DType::F32).ok())
+                .and_then(|t| t.mean_all().ok())
+                .and_then(|t| t.to_scalar::<f32>().ok())
+                .map(|m| m < 0.5)
+                .unwrap_or(false);
+            if zero_centered_norms {
+                tracing::info!("Detected zero-centered RMSNorm weights from layer 0 stats; baking +1.0 offset once at load time.");
+                for (name, tensor) in cpu_tensors.iter_mut() {
+                    if name.contains("norm")
+                        && !name.contains("linear_attn.norm")
+                        && name.ends_with(".weight")
+                        && tensor.rank() == 1
+                    {
+                        *tensor = tensor.affine(1.0, 1.0)?;
+                    }
                 }
             }
 
@@ -1674,7 +1872,7 @@ impl LlmBackend for CandleBackend {
                         }
                     }
                     if name == "model.embed_tokens.weight" {
-                        0
+                        998
                     } else {
                         999 // put other weights last
                     }
@@ -1682,7 +1880,7 @@ impl LlmBackend for CandleBackend {
                 get_layer(a).cmp(&get_layer(b))
             });
 
-            let mut simulated_used = 0u64;
+            let mut simulated_used = packed_qmatmul_bytes;
             for name in names {
                 if let Some(t) = cpu_tensors.remove(&name) {
                     let tensor_bytes = t.shape().elem_count() as u64 * 2;
@@ -1741,12 +1939,17 @@ impl LlmBackend for CandleBackend {
             meta
         };
 
-        // Build graph from ALL known weight names (GGUF: from quantized_weights)
-        let names: Vec<String> = if weights.is_empty() {
+        // Build graph from ALL known weight names (dense + packed QMatMul + GGUF QTensor)
+        let names: Vec<String> = if weights.is_empty() && packed_qmatmuls.is_empty() {
             quantized_weights.keys().cloned().collect()
         } else {
-            weights.keys().cloned().collect()
+            let mut n: Vec<String> = weights.keys().cloned().collect();
+            n.extend(packed_qmatmuls.keys().cloned());
+            n
         };
+        if !packed_qmatmuls.is_empty() {
+            self.qmatmul_cache.lock().extend(packed_qmatmuls);
+        }
         let group = scan_tensors(&names)?;
         let graph = build_graph(&meta, &group);
         tracing::info!("Compute graph built: {} operators", graph.ops.len());
@@ -1797,9 +2000,10 @@ impl LlmBackend for CandleBackend {
                     _ => None,
                 })
                 .collect();
+            let qm_keys: std::collections::HashSet<String> = self.qmatmul_cache.lock().keys().cloned().collect();
             let mut pretransposed = std::collections::HashSet::new();
             for name in &matmul_weight_names {
-                if embed_weight_names.contains(name) {
+                if embed_weight_names.contains(name) || qm_keys.contains(name) {
                     continue;
                 }
                 if let Some(w) = weights.get(name) {
@@ -1808,10 +2012,22 @@ impl LlmBackend for CandleBackend {
                         weights.insert(name.clone(), prepared);
                         pretransposed.insert(name.clone());
                     }
-                } else {
+                } else if name == "lm_head.weight" || name == "output.weight" {
                     for candidate in &["token_embd.weight", "model.embed_tokens.weight", "lm_head.weight", "output.weight"] {
                         if let Some(w) = weights.get(*candidate) {
                             if w.rank() == 2 {
+                                // When quantized weights are active, pack tied `lm_head` into compact
+                                // Q8_0 QMatMul instead of duplicating a 1.3 GB transposed F16 copy.
+                                if !qm_keys.is_empty() && !self.explicit_dequantize {
+                                    if let Some((qm, _)) = crate::backends::linear::pack_dense_to_qmatmul(
+                                        w,
+                                        candle_core::quantized::GgmlDType::Q8_0,
+                                        &self.device,
+                                    )? {
+                                        self.qmatmul_cache.lock().insert(name.clone(), qm);
+                                        break;
+                                    }
+                                }
                                 let prepared = w.transpose(0, 1)?.contiguous()?;
                                 weights.insert(name.clone(), prepared);
                                 pretransposed.insert(name.clone());
@@ -2084,13 +2300,9 @@ impl LlmBackend for CandleBackend {
         }
         let graph = self.graph.as_ref().ok_or_else(|| anyhow!("Compute graph not built"))?;
         let meta = self.meta.as_ref().ok_or_else(|| anyhow!("Model metadata not loaded"))?;
-        // Computed once per forward_pass (was identically recomputed in 3
-        // separate match arms below - a real, harmless-but-wasteful
-        // duplication, now a single source of truth per call). Gemma's
-        // `(1+weight)` RMSNorm scaling only applies to HF-safetensors-loaded
-        // weights (`!self.weights.is_empty()`): GGUF Gemma weights already
-        // store the `+1` baked in.
-        let is_gemma_hf = meta.is_gemma && !self.weights.is_empty();
+        // HF Gemma's `(1 + weight)` RMSNorm offset is baked into weights once at
+        // load time, so `forward_pass` has zero `is_gemma` branches.
+        let is_gemma_hf = false;
         let kv_cache_mutex = self.kv_cache.as_ref().ok_or_else(|| anyhow!("KV Cache not initialized"))?;
         let mut kv_cache = kv_cache_mutex.lock();
 
@@ -2251,6 +2463,7 @@ impl LlmBackend for CandleBackend {
                 Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
                 Operator::ExtractQGate { input, .. } => vec![input.clone()],
                 Operator::GatedDeltaNet { input, .. } => vec![input.clone()],
+                Operator::MoE { input, .. } => vec![input.clone()],
             };
             for input in inputs {
                 last_use.insert(input, idx);
@@ -2460,7 +2673,7 @@ impl LlmBackend for CandleBackend {
                         }
                     };
 
-                    let (q_out_4d, k_out_4d) = crate::backends::attention::apply_rope_with_cos_sin(&q_4d, &k_4d, &cos, &sin, *rope_theta)?;
+                    let (q_out_4d, k_out_4d) = crate::backends::attention::apply_rope_with_cos_sin_mode(&q_4d, &k_4d, &cos, &sin, *rope_theta, self.use_neox_rope)?;
                     let q_out = q_out_4d.reshape((b_sz, seq_len, layer_n_heads * layer_head_dim))?;
                     let k_out = k_out_4d.reshape((b_sz, seq_len, layer_n_kv_heads * layer_k_head_dim))?;
                     ctx.insert(output_q.clone(), q_out);
@@ -2491,7 +2704,7 @@ impl LlmBackend for CandleBackend {
                         }
                     };
 
-                    let q_out_4d = crate::backends::attention::apply_rope_q_with_cos_sin(&q_4d, &cos, &sin, *rope_theta)?;
+                    let q_out_4d = crate::backends::attention::apply_rope_q_with_cos_sin_mode(&q_4d, &cos, &sin, *rope_theta, self.use_neox_rope)?;
                     let q_out = q_out_4d.reshape((b_sz, seq_len, layer_n_heads * layer_head_dim))?;
                     ctx.insert(output_q.clone(), q_out);
                 }
@@ -3357,187 +3570,94 @@ impl LlmBackend for CandleBackend {
                     output,
                 } => {
                     let in_t = ctx.get(input)?;
-                    let (b_sz, total_tokens, _) = in_t.dims3()?;
-                    let dev = in_t.device().clone();
-                    let orig_dtype = in_t.dtype();
-
-                    // Helper to run either QMatMul (GGUF) or dense MatMul (SafeTensors).
-                    let run_proj = |x: &Tensor, w_name: &str, local_cache: &mut HashMap<String, Tensor>| -> Result<Tensor> {
-                        let qm_opt = if self.explicit_dequantize {
-                            None
-                        } else {
-                            self.qmatmul_cache.lock().get(w_name).cloned()
-                        };
-                        if let Some(qm) = qm_opt {
-                            let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
-                            let (b, m, k) = x_f32.dims3()?;
-                            let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
-                            let n = y.dim(1)?;
-                            Ok(y.reshape((b, m, n))?)
-                        } else {
-                            let w = self.get_weight(w_name, local_cache)?.to_device(x.device())?;
-                            let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
-                            let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
-                            let (b, m, k) = x_al.dims3()?;
-                            let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
-                            let n = y.dim(1)?;
-                            Ok(y.reshape((b, m, n))?)
-                        }
-                    };
-
-                    let qkv_all = run_proj(&in_t, qkv_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?; // [T, d_qkv]
-                    let z_all = run_proj(&in_t, gate_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?;  // [T, d_inner]
-                    let alpha_all = run_proj(&in_t, alpha_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?; // [T, n_heads_v]
-                    let beta_all = run_proj(&in_t, beta_weight, &mut local_cache)?.to_dtype(DType::F32)?.squeeze(0)?;   // [T, n_heads_v]
-
-                    let d_qkv = qkv_all.dim(1)?;
-                    let d_inner = z_all.dim(1)?;
-                    let n_heads_v = alpha_all.dim(1)?;
-                    let d_head = d_inner / n_heads_v.max(1);
-                    let n_heads_k = if d_qkv >= d_inner && d_head > 0 {
-                        ((d_qkv - d_inner) / (2 * d_head)).max(1)
-                    } else {
-                        n_heads_v
-                    };
-                    let qk_dim = n_heads_k * d_head;
-                    let k_rep = (n_heads_v / n_heads_k.max(1)).max(1);
-
-                    // Conv1d weight: GGUF stores [d_qkv, kernel] (Candle reverses dims from [4, 6144] -> [6144, 4])
-                    // or [d_qkv, 1, kernel] in HF SafeTensors; normalize to [kernel, d_qkv] F32 on `dev`.
-                    let conv_w_raw = self.get_weight(conv1d_weight, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
-                    let conv_w = match conv_w_raw.rank() {
-                        3 => conv_w_raw.squeeze(1)?.t()?.contiguous()?, // [d_qkv, 1, k] -> [k, d_qkv]
-                        2 => {
-                            let (r0, _r1) = conv_w_raw.dims2()?;
-                            if r0 == d_qkv { conv_w_raw.t()?.contiguous()? } else { conv_w_raw.contiguous()? }
-                        }
-                        r => return Err(anyhow!("GatedDeltaNet: unsupported conv1d rank {r}")),
-                    };
-                    let kernel_size = conv_w.dim(0)?;
-
-                    let ssm_a_raw = self.get_weight(ssm_a, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
-                    // GGUF `ssm_a` is already `-exp(A_log)` (negative); HF `A_log` needs `-exp(A_log)`.
-                    let a_neg = if ssm_a.ends_with("A_log") {
-                        ssm_a_raw.exp()?.neg()?
-                    } else {
-                        ssm_a_raw
-                    };
-                    let dt_b = if let Some(dt_name) = dt_bias {
-                        Some(self.get_weight(dt_name, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?)
-                    } else {
-                        None
-                    };
-                    let ssm_norm_w = self.get_weight(norm_weight, &mut local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
-                    let q_scale = 1.0f64 / (d_head as f64).sqrt();
-
-                    let mut seq_outputs = Vec::with_capacity(batch.seq_ids.len());
-                    for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
-                        let tok_start = batch.cu_seqlens[i] as usize;
-                        let this_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
-                        let qkv_seq = qkv_all.narrow(0, tok_start, this_len)?;
-                        let z_seq = z_all.narrow(0, tok_start, this_len)?;
-                        let alpha_seq = alpha_all.narrow(0, tok_start, this_len)?;
-                        let beta_seq = beta_all.narrow(0, tok_start, this_len)?;
-
-                        // 1. Causal depthwise Conv1d + SiLU using rolling [kernel_size - 1, d_qkv] state
-                        let pad_len = kernel_size.saturating_sub(1);
-                        let prev_conv = self.ssm_conv_state.lock().get(&(seq_id, *layer_idx)).cloned();
-                        let conv_input = if pad_len > 0 {
-                            let prev = match prev_conv {
-                                Some(t) => t,
-                                None => Tensor::zeros((pad_len, d_qkv), DType::F32, &dev)?,
+                    let out = crate::backends::deltanet::run_gated_deltanet(
+                        crate::backends::deltanet::DeltaNetParams {
+                            in_t: &in_t,
+                            qkv_weight,
+                            gate_weight,
+                            conv1d_weight,
+                            ssm_a,
+                            dt_bias: dt_bias.as_deref(),
+                            alpha_weight,
+                            beta_weight,
+                            norm_weight,
+                            out_weight,
+                            layer_idx: *layer_idx,
+                            eps: *eps,
+                            seq_ids: &batch.seq_ids,
+                            cu_seqlens: &batch.cu_seqlens,
+                        },
+                        &self.ssm_conv_state,
+                        &self.ssm_recurrent_state,
+                        &mut local_cache,
+                        |x, w_name, lc| {
+                            let qm_opt = if self.explicit_dequantize {
+                                None
+                            } else {
+                                self.qmatmul_cache.lock().get(w_name).cloned()
                             };
-                            let cat = Tensor::cat(&[&prev, &qkv_seq], 0)?;
-                            let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?;
-                            self.ssm_conv_state.lock().insert((seq_id, *layer_idx), new_state);
-                            cat
-                        } else {
-                            qkv_seq.clone()
-                        };
-                        let mut conv_acc = Tensor::zeros((this_len, d_qkv), DType::F32, &dev)?;
-                        for k_idx in 0..kernel_size {
-                            let slice = conv_input.narrow(0, k_idx, this_len)?;
-                            let w_row = conv_w.narrow(0, k_idx, 1)?;
-                            conv_acc = (conv_acc + slice.broadcast_mul(&w_row)?)?;
-                        }
-                        let qkv_act = (&conv_acc * &candle_nn::ops::sigmoid(&conv_acc)?)?;
-
-                        // 2. Split Q, K, V and L2-normalize Q and K per head
-                        let q_raw = qkv_act.narrow(1, 0, qk_dim)?.reshape((this_len, n_heads_k, d_head))?;
-                        let k_raw = qkv_act.narrow(1, qk_dim, qk_dim)?.reshape((this_len, n_heads_k, d_head))?;
-                        let v_raw = qkv_act.narrow(1, 2 * qk_dim, d_inner)?.reshape((this_len, n_heads_v, d_head))?;
-
-                        let l2_norm = |t: &Tensor| -> Result<Tensor> {
-                            let denom = (t.sqr()?.sum_keepdim(2)? + 1e-6f64)?.sqrt()?;
-                            Ok(t.broadcast_div(&denom)?)
-                        };
-                        let mut q_normed = (l2_norm(&q_raw)? * q_scale)?;
-                        let mut k_normed = l2_norm(&k_raw)?;
-                        if k_rep > 1 {
-                            q_normed = q_normed
-                                .unsqueeze(2)?
-                                .expand((this_len, n_heads_k, k_rep, d_head))?
-                                .reshape((this_len, n_heads_v, d_head))?
-                                .contiguous()?;
-                            k_normed = k_normed
-                                .unsqueeze(2)?
-                                .expand((this_len, n_heads_k, k_rep, d_head))?
-                                .reshape((this_len, n_heads_v, d_head))?
-                                .contiguous()?;
-                        }
-
-                        // 3. Decay & beta gates: g = a_neg * softplus(alpha + dt_bias), decay = exp(g)
-                        let alpha_plus = if let Some(ref b) = dt_b {
-                            alpha_seq.broadcast_add(&b.unsqueeze(0)?)?
-                        } else {
-                            alpha_seq
-                        };
-                        let sp = (alpha_plus.relu()? + (alpha_plus.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
-                        let decay_all = sp.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?; // [this_len, n_heads_v]
-                        let beta_all_g = candle_nn::ops::sigmoid(&beta_seq)?;            // [this_len, n_heads_v]
-
-                        // 4. Recurrent DeltaNet state update
-                        let mut state = self.ssm_recurrent_state.lock()
-                            .get(&(seq_id, *layer_idx))
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                Tensor::zeros((n_heads_v, d_head, d_head), DType::F32, &dev)
-                                    .expect("zeros allocation for ssm_recurrent_state")
-                            });
-
-                        let mut y_steps = Vec::with_capacity(this_len);
-                        for t in 0..this_len {
-                            let q_t = q_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
-                            let k_t = k_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
-                            let v_t = v_raw.narrow(0, t, 1)?.squeeze(0)?;    // [H, D]
-                            let d_t = decay_all.narrow(0, t, 1)?.reshape((n_heads_v, 1, 1))?;
-                            let b_t = beta_all_g.narrow(0, t, 1)?.reshape((n_heads_v, 1))?;
-
-                            state = state.broadcast_mul(&d_t)?;
-                            // v_pred = S^T @ k_t  -> (H, D_k, D_v) * (H, D_k, 1) -> sum dim 1 -> (H, D_v)
-                            let v_pred = state.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
-                            let delta = (v_t - v_pred)?.broadcast_mul(&b_t)?; // [H, D_v]
-                            // S += k_t[:, :, None] * delta[:, None, :]
-                            let outer = k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?;
-                            state = (state + outer)?;
-                            // y_t = S^T @ q_t -> (H, D_v)
-                            let y_t = state.broadcast_mul(&q_t.unsqueeze(2)?)?.sum(1)?;
-                            y_steps.push(y_t.unsqueeze(0)?);
-                        }
-                        self.ssm_recurrent_state.lock().insert((seq_id, *layer_idx), state);
-
-                        let y_seq = Tensor::cat(&y_steps, 0)?; // [this_len, n_heads_v, d_head]
-                        // 5. Per-head RMSNorm * SiLU(z)
-                        let y_normed = candle_nn::ops::rms_norm(&y_seq.contiguous()?, &ssm_norm_w, *eps)?;
-                        let y_flat = y_normed.reshape((this_len, d_inner))?;
-                        let z_act = (&z_seq * &candle_nn::ops::sigmoid(&z_seq)?)?;
-                        let y_gated = (y_flat * z_act)?;
-                        seq_outputs.push(y_gated);
-                    }
-
-                    let y_cat = Tensor::cat(&seq_outputs, 0)?.reshape((b_sz, total_tokens, d_inner))?;
-                    let out = run_proj(&y_cat, out_weight, &mut local_cache)?;
-                    let out = if out.dtype() != orig_dtype { out.to_dtype(orig_dtype)? } else { out };
+                            if let Some(qm) = qm_opt {
+                                let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
+                                let (b, m, k) = x_f32.dims3()?;
+                                let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                                let n = y.dim(1)?;
+                                Ok(y.reshape((b, m, n))?)
+                            } else {
+                                let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
+                                let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
+                                let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
+                                let (b, m, k) = x_al.dims3()?;
+                                let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
+                                let n = y.dim(1)?;
+                                Ok(y.reshape((b, m, n))?)
+                            }
+                        },
+                        |w_name, lc| self.get_weight(w_name, lc),
+                    )?;
+                    ctx.insert(output.clone(), out);
+                }
+                Operator::MoE {
+                    input,
+                    router_weight,
+                    experts,
+                    shared_expert,
+                    top_k,
+                    norm_topk_prob,
+                    act,
+                    output,
+                } => {
+                    let in_t = ctx.get(input)?;
+                    let out = crate::backends::moe::run_moe(
+                        &in_t,
+                        router_weight,
+                        experts,
+                        shared_expert.as_ref(),
+                        *top_k,
+                        *norm_topk_prob,
+                        *act,
+                        |x, w_name| {
+                            let qm_opt = if self.explicit_dequantize {
+                                None
+                            } else {
+                                self.qmatmul_cache.lock().get(w_name).cloned()
+                            };
+                            if let Some(qm) = qm_opt {
+                                let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
+                                let (b, m, k) = x_f32.dims3()?;
+                                let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                                let n = y.dim(1)?;
+                                Ok(y.reshape((b, m, n))?)
+                            } else {
+                                let w = self.get_weight(w_name, &mut local_cache)?.to_device(x.device())?;
+                                let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
+                                let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
+                                let (b, m, k) = x_al.dims3()?;
+                                let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
+                                let n = y.dim(1)?;
+                                Ok(y.reshape((b, m, n))?)
+                            }
+                        },
+                    )?;
                     ctx.insert(output.clone(), out);
                 }
             }

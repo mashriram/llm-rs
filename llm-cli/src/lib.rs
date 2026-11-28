@@ -308,6 +308,7 @@ pub async fn chat_completions(
 
     if req.stream {
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
+        let engine_cancel = state.engine.clone();
         tokio::spawn(async move {
             let mut is_first = true;
             let mut emitted = 0usize;
@@ -340,6 +341,7 @@ pub async fn chat_completions(
                         match serde_json::to_string(&chunk) {
                             Ok(json) => {
                                 if tx.send(Event::default().data(json)).await.is_err() {
+                                    engine_cancel.cancel_request(seq_id);
                                     break; // client disconnected
                                 }
                             }
@@ -355,6 +357,7 @@ pub async fn chat_completions(
                     Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("stream for seq_id {} lagged behind by {} events; truncating with an error event", seq_id, n);
+                        engine_cancel.cancel_request(seq_id);
                         let _ = tx.send(Event::default().event("error").data(
                             json!({ "error": { "message": "response stream fell behind and was truncated, please retry", "type": "stream_lagged" } }).to_string()
                         )).await;
@@ -688,7 +691,7 @@ pub fn manual_format(messages: &[ChatMessage], meta: &ModelMeta) -> String {
             result.push_str(&format!("<|turn>{}\n{}<turn|>\n", role, msg.content));
         }
         result.push_str("<|turn>model\n");
-    } else if meta.is_gemma {
+    } else if meta.eos_token_str.as_deref() == Some("<end_of_turn>") {
         // Gemma 1/2 format: <start_of_turn>role\ncontent<end_of_turn>\n
         for msg in messages {
             let role = if msg.role == "assistant" { "model" } else { &msg.role };

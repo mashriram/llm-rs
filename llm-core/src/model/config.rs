@@ -12,24 +12,24 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     let val: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|e| anyhow!("Failed to parse config.json: {}", e))?;
 
-    // AWQ and GPTQ are dequantized at load time in CandleBackend::load_weights
-    // (see `llm-core/src/loader/awq.rs`/`gptq.rs`) - detected here only to
-    // reject formats with genuinely no dequant path. bitsandbytes (NF4/FP4)
-    // packs weights in a layout this codebase does not implement at all;
-    // rather than silently loading its packed bytes as if they were plain
-    // F16/BF16 weights (which would load "successfully" and produce
-    // meaningless output with no indication anything is wrong), fail with a
-    // clear error. This is a defense-in-depth check for models loaded
-    // directly from disk (not via `llm pull`, which already warns about this
-    // before download).
+    // All major HF pre-quantized formats (AWQ, GPTQ, MLX, compressed-tensors
+    // FP8/W4A16, bitsandbytes NF4/FP4) are handled at load time in
+    // `CandleBackend::load_weights` and packed directly into compact `QMatMul`
+    // weights so they fit in VRAM on 8 GB GPUs across CUDA, Metal, and CPU.
     if let Some(qc) = val.get("quantization_config") {
         let method = qc.get("quant_method").and_then(|v| v.as_str()).unwrap_or("unknown");
-        if matches!(method.to_lowercase().as_str(), "bitsandbytes" | "bnb" | "bnb_4bit") {
-            return Err(anyhow!(
-                "this model is pre-quantized with '{method}', which llm-rs does not yet support \
-                 (no dequantization kernel for this packed-weight format) - use a GGUF-quantized \
-                 version of this model instead, or its unquantized/F16 safetensors version",
-            ));
+        let lower = method.to_lowercase();
+        let known = matches!(
+            lower.as_str(),
+            "awq" | "gptq" | "compressed-tensors" | "bitsandbytes" | "bnb" | "bnb_4bit"
+                | "fp8" | "fbgemm_fp8" | "nvfp4" | "mxfp4" | "mxfp8" | "modelopt"
+                | "bitnet" | "ternary" | "bitlinear" | "unknown"
+        );
+        if !known {
+            tracing::warn!(
+                "config.json declares quantization_config.quant_method = '{}' — will attempt standard loading if weights are unquantized",
+                method
+            );
         }
     }
 

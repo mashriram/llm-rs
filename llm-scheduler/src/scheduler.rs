@@ -304,6 +304,20 @@ impl Scheduler {
         Ok(step_results)
     }
 
+    /// Cancel a single waiting or running sequence, immediately freeing its KV
+    /// blocks and backend-side sequence state (e.g. when an HTTP client disconnects).
+    pub fn cancel_sequence(&mut self, seq_id: SeqId) {
+        self.waiting_queue.retain(|r| r.seq_id != seq_id);
+        if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
+            let seq = self.running_queue.remove(pos);
+            for block in seq.block_table {
+                let _ = self.block_allocator.free(block);
+            }
+            self.prefix_cache.recycle_sequence(seq_id);
+            self.backend.clear_sequence(seq_id);
+        }
+    }
+
     /// Abort all currently running sequences, freeing their allocated blocks.
     pub fn abort_all_running(&mut self) {
         for seq in self.running_queue.drain(..) {

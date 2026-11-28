@@ -30,7 +30,10 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use llm_core::types::{InferRequest, SampleParams};
-use llm_cli::{load_candle_backend, log_compiled_backend_support, maybe_prepend_bos, resolve_eos_token_ids};
+use llm_cli::{
+    ChatMessage, load_candle_backend, log_compiled_backend_support, maybe_prepend_bos,
+    render_prompt, resolve_eos_token_ids,
+};
 use llm_scheduler::engine::ServingEngine;
 
 #[derive(Parser, Debug)]
@@ -112,11 +115,10 @@ async fn main() -> anyhow::Result<()> {
     println!("Model loaded in {:.2?}", start_load.elapsed());
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
 
-    let prompt = if meta.is_gemma {
-        format!("<|turn>user\n{}<turn|>\n<|turn>model\n", args.prompt)
-    } else {
-        format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", args.prompt)
-    };
+    let prompt = render_prompt(
+        &[ChatMessage { role: "user".to_string(), content: args.prompt.clone() }],
+        &meta,
+    );
     let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
     maybe_prepend_bos(&mut prompt_tokens, &meta);
 

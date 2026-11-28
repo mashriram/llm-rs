@@ -15,6 +15,20 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
 
     let mut current_hidden = "text_embeddings".to_string();
 
+    // Scale text token embeddings BEFORE splicing multimodal embeddings:
+    // vision/audio projectors already project into the post-scale LLM residual
+    // space, so scaling after splice would over-amplify visual/audio tokens by
+    // sqrt(hidden_dim) (~39x on Gemma-4).
+    if let Some(scale) = meta.embed_scale {
+        let scaled_out = format!("{}_scaled", current_hidden);
+        graph.add_op(Operator::Scale {
+            input: current_hidden,
+            scale,
+            output: scaled_out.clone(),
+        });
+        current_hidden = scaled_out;
+    }
+
     if meta.has_vision_encoder {
         graph.add_op(Operator::VisualEmbed {
             pixel_values: "pixel_values".to_string(),
@@ -39,16 +53,6 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             output: "spliced_audio_embeddings".to_string(),
         });
         current_hidden = "spliced_audio_embeddings".to_string();
-    }
-
-    if let Some(scale) = meta.embed_scale {
-        let scaled_out = format!("{}_scaled", current_hidden);
-        graph.add_op(Operator::Scale {
-            input: current_hidden,
-            scale,
-            output: scaled_out.clone(),
-        });
-        current_hidden = scaled_out;
     }
 
     let has_ple = meta.ple_dim.is_some()
@@ -289,11 +293,42 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             eps: meta.rms_norm_eps,
         });
 
-        // MLP Block (Architecture Gated vs Non-Gated)
+        // MLP Block (Sparse MoE vs Gated MLP vs Non-Gated MLP)
         let mlp_out = format!("layer_{}_mlp_out", l_idx);
         let down_proj_w = layer.down_proj.clone().unwrap_or_else(|| format!("model.layers.{}.mlp.down_proj.weight", l_idx));
 
-        if let Some(gate_proj_w) = &layer.gate_proj {
+        if let (Some(router_w), true) = (&layer.moe_router, !layer.moe_experts.is_empty()) {
+            let experts: Vec<crate::backends::moe::MoeExpertWeights> = layer
+                .moe_experts
+                .values()
+                .filter_map(|(g, u, d)| {
+                    Some(crate::backends::moe::MoeExpertWeights {
+                        gate_proj: g.clone()?,
+                        up_proj: u.clone()?,
+                        down_proj: d.clone()?,
+                    })
+                })
+                .collect();
+            let shared_expert = match &layer.moe_shared_expert {
+                (Some(g), Some(u), Some(d)) => Some(crate::backends::moe::MoeExpertWeights {
+                    gate_proj: g.clone(),
+                    up_proj: u.clone(),
+                    down_proj: d.clone(),
+                }),
+                _ => None,
+            };
+            let top_k = experts.len().min(2).max(1);
+            graph.add_op(Operator::MoE {
+                input: post_norm_out,
+                router_weight: router_w.clone(),
+                experts,
+                shared_expert,
+                top_k,
+                norm_topk_prob: true,
+                act: meta.hidden_act,
+                output: mlp_out.clone(),
+            });
+        } else if let Some(gate_proj_w) = &layer.gate_proj {
             // Gated MLP (SwiGLU)
             let gate_out = format!("layer_{}_gate_proj", l_idx);
             let up_out = format!("layer_{}_up_proj", l_idx);

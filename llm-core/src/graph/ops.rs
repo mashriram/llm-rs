@@ -143,6 +143,17 @@ pub enum Operator {
         eps: f32,
         output: String,
     },
+    /// Sparse Mixture-of-Experts block (Mixtral, Qwen2/3-MoE, DeepSeek, Llama-4, Gemma-4 MoE).
+    MoE {
+        input: String,
+        router_weight: String,
+        experts: Vec<crate::backends::moe::MoeExpertWeights>,
+        shared_expert: Option<crate::backends::moe::MoeExpertWeights>,
+        top_k: usize,
+        norm_topk_prob: bool,
+        act: HiddenAct,
+        output: String,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -4,8 +4,8 @@ use llm_scheduler::engine::ServingEngine;
 use llm_core::types::{InferRequest, SampleParams};
 use clap::Parser;
 use llm_cli::{
-    consume_generation, load_candle_backend, log_compiled_backend_support, maybe_prepend_bos,
-    print_gen_stats, resolve_eos_token_ids,
+    ChatMessage, consume_generation, load_candle_backend, log_compiled_backend_support,
+    maybe_prepend_bos, print_gen_stats, render_prompt, resolve_eos_token_ids,
 };
 
 #[derive(Parser, Debug)]
@@ -86,11 +86,10 @@ async fn main() -> anyhow::Result<()> {
     let engine = Arc::new(ServingEngine::new(backend, 1024));
     let mut rx = engine.subscribe();
 
-    let prompt = if meta.is_gemma {
-        format!("<|turn>user\n{}<turn|>\n<|turn>model\n", args.prompt)
-    } else {
-        format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", args.prompt)
-    };
+    let prompt = render_prompt(
+        &[ChatMessage { role: "user".to_string(), content: args.prompt.clone() }],
+        &meta,
+    );
     let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
     maybe_prepend_bos(&mut prompt_tokens, &meta);
     let prompt_len = prompt_tokens.len();

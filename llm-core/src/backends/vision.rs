@@ -45,6 +45,19 @@ fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     Ok(x_normed.broadcast_mul(&weight)?)
 }
 
+/// Parameterless RMSNorm (`x / sqrt(mean(x^2) + eps)`), computed in F32 to avoid F16 overflow.
+fn rms_norm_no_scale(x: &Tensor, eps: f64) -> Result<Tensor> {
+    let orig_dtype = x.dtype();
+    let x_f32 = if orig_dtype == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
+    let s = x_f32.sqr()?;
+    let sum = s.sum_keepdim(candle_core::D::Minus1)?;
+    let last_dim = x_f32.dim(candle_core::D::Minus1)?;
+    let mean = (sum / (last_dim as f64))?;
+    let norm = (mean + eps)?.sqrt()?;
+    let x_normed = x_f32.broadcast_div(&norm)?;
+    if orig_dtype == DType::F32 { Ok(x_normed) } else { Ok(x_normed.to_dtype(orig_dtype)?) }
+}
+
 impl VisionEncoder {
     pub fn load(path: &Path, device: &Device) -> Result<Self> {
         tracing::info!("Loading vision encoder mmproj / weights from {:?}", path);
@@ -447,7 +460,12 @@ impl VisionEncoder {
         // 3. ViT Block Layers
         let mut deepstack_outputs = Vec::new();
         let head_dim = self.hidden_dim / self.num_heads;
-        let scale = 1.0 / (head_dim as f64).sqrt();
+        // Weight-driven Gemma-4-style ViT detection: layers that carry
+        // `attn_post_norm` + `attn_q_norm`/`attn_k_norm` apply parameterless
+        // RMSNorm to V, use attention scale 1.0, and apply parameterless
+        // RMSNorm before the projector when `vision.post_ln.weight` is absent.
+        let has_post_norm_vit = self.weights.contains_key("vision.layers.0.attn_post_norm.weight");
+        let scale = if has_post_norm_vit { 1.0 } else { 1.0 / (head_dim as f64).sqrt() };
         // Determine working dtype from the patch embedding weight
         let work_dtype = patch_emb_w.dtype();
 
@@ -474,14 +492,17 @@ impl VisionEncoder {
             let qkv_chunks = qkv.chunk(3, 2)?;
             let mut q = qkv_chunks[0].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
             let mut k = qkv_chunks[1].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
-            let v = qkv_chunks[2].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
+            let mut v = qkv_chunks[2].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
 
-            // QK-Norm
+            // QK-Norm (and parameterless V-Norm when post-norm ViT layout is present)
             let q_norm_w = self.weights.get(&format!("vision.layers.{}.attn_q_norm.weight", i));
             let k_norm_w = self.weights.get(&format!("vision.layers.{}.attn_k_norm.weight", i));
             if let (Some(qw), Some(kw)) = (q_norm_w, k_norm_w) {
                 q = rms_norm(&q, qw, 1e-6)?;
                 k = rms_norm(&k, kw, 1e-6)?;
+                if has_post_norm_vit {
+                    v = rms_norm_no_scale(&v, 1e-6)?;
+                }
             }
 
             let attn_weights = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
@@ -595,6 +616,8 @@ impl VisionEncoder {
             } else {
                 rms_norm(&x, post_ln_w, 1e-6)?
             }
+        } else if has_post_norm_vit {
+            rms_norm_no_scale(&x, 1e-6)?
         } else {
             x.clone()
         };

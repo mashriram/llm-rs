@@ -15,10 +15,15 @@ pub struct TokenEvent {
     pub is_eos: bool,
 }
 
+enum EngineCommand {
+    Add(InferRequest),
+    Cancel(SeqId),
+}
+
 /// Thread-safe orchestrator for the LLM inference engine.
 /// Spawns a background task that drives the scheduler step loop.
 pub struct ServingEngine {
-    request_tx: UnboundedSender<InferRequest>,
+    request_tx: UnboundedSender<EngineCommand>,
     event_tx: broadcast::Sender<TokenEvent>,
 }
 
@@ -42,8 +47,14 @@ impl ServingEngine {
 
     /// Add a request to the serving engine.
     pub fn add_request(&self, request: InferRequest) -> Result<()> {
-        self.request_tx.send(request)
+        self.request_tx.send(EngineCommand::Add(request))
             .map_err(|_| anyhow::anyhow!("Failed to send request to ServingEngine background task"))
+    }
+
+    /// Cancel an in-flight request (e.g. on HTTP/SSE client disconnect or stream lag)
+    /// so its KV blocks and GPU compute are freed immediately.
+    pub fn cancel_request(&self, seq_id: SeqId) {
+        let _ = self.request_tx.send(EngineCommand::Cancel(seq_id));
     }
 
     /// Subscribe to the token generation events.
@@ -54,29 +65,26 @@ impl ServingEngine {
     async fn run_engine_loop(
         backend: Box<dyn LlmBackend>,
         block_pool_size: usize,
-        mut request_rx: UnboundedReceiver<InferRequest>,
+        mut request_rx: UnboundedReceiver<EngineCommand>,
         event_tx: broadcast::Sender<TokenEvent>,
     ) -> Result<()> {
         let mut scheduler = Scheduler::new(backend, block_pool_size)?;
         info!("ServingEngine background loop started.");
 
         loop {
-            // 1. Handle incoming requests
+            // 1. Handle incoming commands
             if scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0 {
-                // Blocking wait if there are no active or waiting sequences
                 match request_rx.recv().await {
-                    Some(req) => {
-                        scheduler.add_request(req);
-                    }
-                    None => {
-                        // Channel closed, shutdown
-                        break;
-                    }
+                    Some(EngineCommand::Add(req)) => scheduler.add_request(req),
+                    Some(EngineCommand::Cancel(seq_id)) => scheduler.cancel_sequence(seq_id),
+                    None => break,
                 }
             } else {
-                // Non-blocking poll for new requests when we are already processing batches
-                while let Ok(req) = request_rx.try_recv() {
-                    scheduler.add_request(req);
+                while let Ok(cmd) = request_rx.try_recv() {
+                    match cmd {
+                        EngineCommand::Add(req) => scheduler.add_request(req),
+                        EngineCommand::Cancel(seq_id) => scheduler.cancel_sequence(seq_id),
+                    }
                 }
             }
 

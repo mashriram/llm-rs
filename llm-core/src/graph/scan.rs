@@ -39,6 +39,10 @@ pub struct LayerTensors {
     pub ssm_beta: Option<String>,
     pub ssm_norm: Option<String>,
     pub ssm_out: Option<String>,
+    // Sparse Mixture-of-Experts weights (Mixtral, Qwen2/3-MoE, DeepSeek, Llama-4, Gemma-4 MoE)
+    pub moe_router: Option<String>,
+    pub moe_experts: std::collections::BTreeMap<usize, (Option<String>, Option<String>, Option<String>)>,
+    pub moe_shared_expert: (Option<String>, Option<String>, Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +200,9 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         ssm_beta: None,
                         ssm_norm: None,
                         ssm_out: None,
+                        moe_router: None,
+                        moe_experts: std::collections::BTreeMap::new(),
+                        moe_shared_expert: (None, None, None),
                     });
                     
                     match suffix {
@@ -268,16 +275,35 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         "ssm_beta.weight" | "linear_attn.in_proj_b.weight" => layer.ssm_beta = Some(name.clone()),
                         "ssm_norm.weight" | "linear_attn.norm.weight" => layer.ssm_norm = Some(name.clone()),
                         "ssm_out.weight" | "linear_attn.out_proj.weight" => layer.ssm_out = Some(name.clone()),
+                        "mlp.gate.weight" | "block_sparse_moe.gate.weight" | "ffn_gate_inp.weight" => {
+                            layer.moe_router = Some(name.clone());
+                        }
+                        "mlp.shared_expert.gate_proj.weight" => layer.moe_shared_expert.0 = Some(name.clone()),
+                        "mlp.shared_expert.up_proj.weight" => layer.moe_shared_expert.1 = Some(name.clone()),
+                        "mlp.shared_expert.down_proj.weight" => layer.moe_shared_expert.2 = Some(name.clone()),
                         _ => {
-                            // Only `.weight`-suffixed names count as "a real
-                            // parameter this architecture needs" - biases,
-                            // per-tensor quantization scale/zero-point
-                            // tensors (`.scales`, `.qzeros`, `.g_idx`, AWQ/
-                            // GPTQ's own packed-format metadata) and similar
-                            // are expected to not all have a dedicated field
-                            // here and are not, by themselves, evidence of
-                            // an unsupported architecture.
-                            if suffix.ends_with(".weight") {
+                            // Parse per-expert MoE weights:
+                            //   mlp.experts.<id>.{gate_proj,up_proj,down_proj}.weight
+                            //   block_sparse_moe.experts.<id>.{w1,w3,w2}.weight
+                            let expert_rest = suffix
+                                .strip_prefix("mlp.experts.")
+                                .or_else(|| suffix.strip_prefix("block_sparse_moe.experts."));
+                            let mut handled_moe = false;
+                            if let Some(rest) = expert_rest {
+                                let mut sp = rest.splitn(2, '.');
+                                if let (Some(id_s), Some(proj)) = (sp.next(), sp.next()) {
+                                    if let Ok(eid) = id_s.parse::<usize>() {
+                                        let entry = layer.moe_experts.entry(eid).or_insert((None, None, None));
+                                        match proj {
+                                            "gate_proj.weight" | "w1.weight" => { entry.0 = Some(name.clone()); handled_moe = true; }
+                                            "up_proj.weight" | "w3.weight" => { entry.1 = Some(name.clone()); handled_moe = true; }
+                                            "down_proj.weight" | "w2.weight" => { entry.2 = Some(name.clone()); handled_moe = true; }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            if !handled_moe && suffix.ends_with(".weight") {
                                 *unrecognized.entry(suffix.to_string()).or_insert(0) += 1;
                             }
                         }
