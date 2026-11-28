@@ -238,6 +238,48 @@ quant-performance-plan.md phase 4.3 for the real Marlin-kernel throughput
 work, not attempted here); then CPU/GPU layer-split offload for models
 bigger than this card's 8GB VRAM (phase 3 of the GPU-enablement plan).
 
+## Dependency + toolchain upgrade, 2026-11-28
+
+Full workspace dependency and Rust toolchain upgrade to latest stable, per
+explicit direction, before continuing into the "production-ready,
+best-in-class-on-every-hardware" plan below. `rustc` 1.94 → 1.100.1;
+`candle-core`/`candle-nn` 0.9 → 0.11 plus a dozen other crates to their
+latest majors (full list in CHANGELOG.md "part 15"). Two dependencies
+deliberately NOT upgraded and clearly flagged as such: `symphonia` (0.6 is a
+full codec/probe API rewrite, and it's the exact file behind the
+already-known-broken audio multimodal path — a real rewrite belongs with
+that fix, not this pass) and `cubecl`/`cubecl-cuda`/`cubecl-wgpu` (0.11
+breaks every kernel in `llm-kernel`'s `#[cube(launch)]` macros via an
+indexing-type change; that crate is confirmed dead code, never wired into
+real inference, so migrating it is deferred). Full test suite green with
+and without `--features cuda`; real end-to-end generation re-verified
+correct and performance-neutral post-upgrade on GGUF/plain-safetensors/AWQ/
+GPTQ, on this same RTX 2000 Ada. One real scare during verification turned
+out to be a red herring: Gemma's decode speed appeared to collapse to
+CPU-like levels (8.2 t/s) on the first post-upgrade run — root-caused to an
+unrelated `vllm` process already holding 6.2GB of this 8GB card's VRAM at
+the time, not a regression; killed with explicit user confirmation,
+re-measured clean (54.2 t/s, consistent with the pre-upgrade baseline).
+
+## Next: production-readiness / best-in-class-on-every-hardware plan
+
+Per explicit direction ("see beyond Deepa, first make this production
+ready — why are we struggling to make an inference engine that is best on
+all hardware, hardware aware"), the next body of work is NOT the DEEPA
+architecture (deferred, see the approved plan's appendix) but: (1) a real
+concurrency/throughput benchmark harness (today's only "concurrency" tests
+run against a dummy backend doing zero real computation — there is no real
+measurement of this engine's actual concurrent throughput anywhere), (2) an
+audit pass for more bugs of the same class already found twice this project
+(an invariant applied to one code branch but not its sibling; a per-call
+cost nobody profiled because the path had never been exercised under real
+load), (3) finishing the CUDA `PagedAttention`/KV-cache perf work already
+profiled and left at "~1.6x slower than llama.cpp," (4) a real x86
+AVX2/AVX-512 CPU benchmark on this actual machine (never done — only
+reviewed by reading code), then (5) the other known-missing pieces
+(CPU/GPU offload, AWQ/GPTQ real tensor-core kernel, multimodal audio).
+Full phase breakdown in the approved plan file.
+
 v1.0.0 shipped. Branch **v2026.7.19** (off master) has since done: a full
 7-agent audit and fix pass (see "v2" below), a real HF downloader with
 hardware-aware quant recommendation, real TCP networking for

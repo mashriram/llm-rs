@@ -1,5 +1,57 @@
 # Changelog
 
+## v2026.11.28 (part 15) — Dependency + toolchain upgrade across the workspace
+
+Upgraded the Rust toolchain (`rustc`/`rustup` were on 1.94, four months stale) and every
+workspace dependency to its latest stable release, per explicit direction to keep the engine
+on current libraries rather than let it drift. Checked each crate's real API diff (not just
+bumped version strings and hoped) before committing to the change.
+
+**Toolchain**: `rustup update stable` (1.94.0 → 1.100.1) — several newly-released crate
+versions (`sysinfo`, `parking_lot`, `cubecl-monitoring`) required it.
+
+**Upgraded cleanly** (compile-verified + full test suite green, with and without
+`--features cuda`): `candle-core`/`candle-nn` 0.9 → 0.11, `tokenizers` 0.20 → 0.23, `axum`
+0.7 → 0.8, `tower-http` 0.6 → 0.7, `reqwest` 0.12 → 0.13, `image` 0.24 → 0.25, `minijinja`/
+`minijinja-contrib` 2 → 3, `sysinfo` 0.29 → 0.40, `parking_lot` 0.12 → 0.13, `rand` 0.8 →
+0.10, `thiserror` 1 → 2, `safetensors` 0.5 → 0.8, `half` 2.4 → 2.7, `http` 1.1 → 1.5, plus
+patch-level bumps for `tokio`/`clap`/`dashmap`/`crossbeam-channel`/`tracing`/`serde`/
+`serde_json`/`anyhow`/`memmap2`/`futures-util`/`tokio-stream`/`tower`/`cudarc`. Fixed every
+real break this surfaced: `sysinfo::System::new()`/`new_all()` became fallible (now handled
+with a loud, clear error - no silent fallback - in `HardwareProfile::detect()` and
+`llm-cluster`'s node profiler, matching CLAUDE.md's rule); `parking_lot::const_mutex` was
+removed (`Mutex::new` is const now); `rand::thread_rng()`/`Rng::gen()` were renamed to
+`rand::rng()`/`RngExt::random()`; `image::io::Reader` to `image::ImageReader`; `reqwest`'s
+`rustls-tls` feature renamed to `rustls`; `minijinja`'s `loader` feature was dropped (we
+never used its functionality, just an unused flag).
+
+**Deliberately NOT upgraded, both confirmed to be real architectural rewrites, not
+mechanical fixes:**
+
+- `symphonia` (audio decoding) stays on 0.5: 0.6 restructured its codec/probe API from the
+  ground up (`Signal` trait → a new `Audio`/`AudioMut`/`AudioBytes` family, `CodecParameters`
+  split into per-media-type types, the probe module moved and its constructor functions
+  removed). This is the exact file backing this project's already-known-broken audio
+  multimodal path - a real rewrite belongs with that already-deferred fix, not bundled into
+  a dependency bump.
+- `cubecl`/`cubecl-cuda`/`cubecl-wgpu` (in `llm-kernel`) stay on 0.6: 0.11 changed the
+  `#[cube(launch)]` macro's `Tensor` indexing from `usize` to a dedicated `u32` index type,
+  breaking every kernel in the crate (92 compile errors). `llm-kernel` is confirmed dead code
+  today - never wired into the real inference path (investigated and explicitly rejected,
+  see "part 13" below) - so migrating its kernels is deferred rather than blocking this pass
+  on code with zero current production impact.
+
+**Verification**: real end-to-end generation re-confirmed correct and performance-neutral on
+this RTX 2000 Ada post-upgrade for GGUF (Gemma-4-2B, 54.2 t/s decode vs. the pre-upgrade
+~56.7 t/s baseline - within run-to-run noise), plain safetensors (Qwen2-1.5B, tied
+embeddings), AWQ (Qwen2.5-1.5B), and GPTQ (Qwen2-1.5B, 11.67 t/s decode vs. ~10.98-11.6 t/s
+baseline) - all still producing `"The capital of France is Paris."` or its AWQ-shortened
+equivalent. One real false alarm caught and corrected mid-verification: the first
+post-upgrade benchmark run showed Gemma decode had apparently collapsed to CPU-like speed
+(8.2 t/s) - traced to a concurrent, unrelated `vllm` process (`VLLM::EngineCore`) holding
+6.2GB of this 8GB card's VRAM at the time, not a regression; killed with the user's
+explicit confirmation, re-measured clean.
+
 ## v1.1.0-rc2 — Release candidate, 2026-07-25
 
 Supersedes `v1.1.0-rc1` (same content below, plus these two fixes found

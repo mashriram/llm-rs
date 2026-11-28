@@ -729,7 +729,7 @@ fn normalize_vision_tensors(
 pub fn load_image(path: &Path, image_size: usize, device: &Device) -> Result<Tensor> {
     tracing::info!("Loading image from {:?} resized to {}", path, image_size);
 
-    let img = image::io::Reader::open(path)?
+    let img = image::ImageReader::open(path)?
         .decode()
         .context("Failed to decode image file")?
         .resize_exact(image_size as u32, image_size as u32, image::imageops::FilterType::Triangle);

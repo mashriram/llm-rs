@@ -15,7 +15,7 @@
 use std::process::Command;
 use std::sync::OnceLock;
 use tracing::{info, warn};
-use sysinfo::{System, SystemExt};
+use sysinfo::System;
 
 // ---------------------------------------------------------------------------
 // BackendChoice
@@ -103,7 +103,11 @@ impl HardwareProfile {
     }
 
     fn detect() -> Self {
-        let mut sys = System::new_all();
+        // sysinfo 0.40 made System::new_all() fallible (it can fail in sandboxed
+        // environments). A hardware-detection failure is a loud, clear error here
+        // (no silent fallback to guessed values), not a panic-free default.
+        let mut sys = System::new_all()
+            .expect("sysinfo: failed to detect system hardware (RAM/CPU) - cannot proceed without basic hardware info");
         sys.refresh_all();
 
         let system_ram_total_bytes = sys.total_memory();

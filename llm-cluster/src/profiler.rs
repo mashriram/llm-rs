@@ -1,7 +1,7 @@
 use std::time::Instant;
 use serde::{Serialize, Deserialize};
 use anyhow::Result;
-use sysinfo::{System, SystemExt};
+use sysinfo::System;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeCapability {
@@ -67,7 +67,7 @@ fn run_gemm_benchmark() -> f64 {
 /// `block_in_place` would panic without a runtime to hand off to.
 pub fn profile_node() -> Result<NodeCapability> {
     // 1. Get memory stats
-    let mut sys = System::new();
+    let mut sys = System::new()?;
     sys.refresh_memory();
 
     let total_memory_gb = sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0;

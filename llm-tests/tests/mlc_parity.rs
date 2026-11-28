@@ -1121,8 +1121,8 @@ fn test_openai_v1_completions_seed() {
     let mut rng1 = rand::rngs::StdRng::seed_from_u64(seed);
     let mut rng2 = rand::rngs::StdRng::seed_from_u64(seed);
     
-    let r1: u32 = rand::Rng::gen(&mut rng1);
-    let r2: u32 = rand::Rng::gen(&mut rng2);
+    let r1: u32 = rand::RngExt::random(&mut rng1);
+    let r2: u32 = rand::RngExt::random(&mut rng2);
     assert_eq!(r1, r2, "Deterministic seeds must generate identical values");
 }
 

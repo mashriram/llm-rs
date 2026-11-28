@@ -1,5 +1,5 @@
 use crate::types::SampleParams;
-use rand::Rng;
+use rand::RngExt;
 use anyhow::{Result, bail};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -110,8 +110,8 @@ pub fn sample_logits(
     }
 
     // 8. Sample from the remaining distribution
-    let mut rng = rand::thread_rng();
-    let r: f32 = rng.gen();
+    let mut rng = rand::rng();
+    let r: f32 = rng.random();
     let mut cumulative = 0.0;
     for &(p, idx) in &probs {
         cumulative += p;
