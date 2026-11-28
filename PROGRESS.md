@@ -1,5 +1,36 @@
 # Progress
 
+## Model-agnosticism pass, started: generic multi-EOS resolution, 2026-11-28
+
+First concrete step of the broader "replace `is_gemma`-style special-casing with generic,
+config-driven behavior" pass. Chose a real, confirmed, previously-silent bug over a cosmetic
+rename: `eos_token_id` was read as a scalar only, from `config.json` only. Real checkpoints
+commonly declare it as a LIST (confirmed in this repo's own test models -
+`qwen2-1_5b-plain/generation_config.json` has `[151645, 151643]`, its `config.json` only
+`151645`), and `generation_config.json` (the file HF's `generate()` actually reads this from)
+wasn't read at all.
+
+Added `LlmBackend::eos_token_ids() -> Vec<u32>`, default-implemented as a wrap of the existing
+single-value method (zero breakage for other/future backend implementors - checked `llm-py`'s
+two call sites specifically, both use only the unchanged original method).
+`CandleBackend` now reads `generation_config.json` first, falls back to `config.json`, then
+the existing tokenizer-file search; supports scalar or array JSON forms; collects every id
+found. The scheduler's actual stop decision and `resolve_eos_token_ids` now check membership
+in the full set. Verified on the real local list-valued model: clean, correct stop.
+
+Also deduplicated an identically-repeated `is_gemma_hf` computation across 3 separate
+`forward_pass` match arms (computed once per call now).
+
+Full test suite green; real-hardware re-check on Gemma-4-2B (unaffected, coherent) and
+Qwen2-1.5B (clean EOS stop).
+
+**Scoped, not yet done** (queued, not dropped): `tokenizer_config.json`/`chat_template.jinja`
+generic reading for safetensors models, real `add_bos_token`/`bos_token_id` resolution
+instead of the hardcoded Gemma BOS id, `preprocessor_config.json` reading for vision/audio
+defaults instead of hardcoded per-architecture constants. Still open beyond that: the deeper
+hardware-dispatch audit, generalized hybrid-recurrent-architecture support, and the
+llm-scheduler/llm-kernel/llm-cluster/cli separation-of-concerns wiring.
+
 ## F16-coherence investigation (closed, not a bug), vision fixes, flash-attn hardening, 2026-11-28
 
 Followed up on the two items flagged as "next" after Phase 3: the Gemma-4-2B F16 KV-path

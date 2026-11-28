@@ -46,6 +46,18 @@ pub trait LlmBackend: Send + Sync {
         None
     }
 
+    /// Get EVERY EOS token id this model's own config/metadata declares as
+    /// valid, not just one. Real HF checkpoints commonly declare
+    /// `eos_token_id` as a LIST (e.g. Gemma/Llama-3/Qwen often ship both a
+    /// pretraining EOS and a chat-template turn-end id this way) - treating
+    /// only the first/a single value as "the" EOS silently misses the
+    /// others. Default implementation degrades to the single-value method
+    /// (existing backends that only ever had one real id keep working
+    /// unchanged); `CandleBackend` overrides this with the real full list.
+    fn eos_token_ids(&self) -> Vec<u32> {
+        self.eos_token_id().into_iter().collect()
+    }
+
     /// Set whether the backend should explicitly dequantize weights to F16.
     fn set_explicit_dequantize(&mut self, _val: bool) {}
 

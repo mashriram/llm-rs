@@ -335,10 +335,13 @@ pub struct CandleBackend {
     meta: Option<ModelMeta>,
     kv_cache: Option<Mutex<RawKvCache>>,
     kv_config: KvCacheConfig,
-    /// `None` when no EOS token id could be determined from model metadata/config
-    /// or a best-effort tokenizer lookup — see `LlmBackend::eos_token_id`'s doc
-    /// comment for why this must not silently default to Llama's `2`.
-    eos_token_id: Option<u32>,
+    /// Empty when no EOS token id could be determined from model metadata/
+    /// config or a best-effort tokenizer lookup — see `LlmBackend::
+    /// eos_token_id`'s doc comment for why this must not silently default to
+    /// Llama's `2`. Can hold more than one real id (real HF checkpoints
+    /// commonly declare `eos_token_id` as a list - see `LlmBackend::
+    /// eos_token_ids`'s doc comment).
+    eos_token_ids: Vec<u32>,
     /// Primary compute device (CUDA or CPU)
     device: Device,
     /// Compute dtype: F32 on CPU (prevents f16 overflow), F16 on CUDA.
@@ -445,7 +448,7 @@ impl CandleBackend {
                     _ => KvDtype::F16,
                 },
             },
-            eos_token_id: None,
+            eos_token_ids: Vec::new(),
             device: Device::Cpu,
             // F32 on CPU prevents f16 accumulation overflow in matmul;
             // updated to F16 when CUDA device is selected at load time.
@@ -613,7 +616,11 @@ impl LlmBackend for CandleBackend {
     }
 
     fn eos_token_id(&self) -> Option<u32> {
-        self.eos_token_id
+        self.eos_token_ids.first().copied()
+    }
+
+    fn eos_token_ids(&self) -> Vec<u32> {
+        self.eos_token_ids.clone()
     }
 
     fn clear_sequence(&self, seq_id: SeqId) {
@@ -892,7 +899,7 @@ impl LlmBackend for CandleBackend {
                     path
                 );
             }
-            self.eos_token_id = eos_token_id;
+            self.eos_token_ids = eos_token_id.into_iter().collect();
 
             tracing::info!("Loading {} GGUF tensors as QTensor", model.tensor_infos.len());
 
@@ -1158,33 +1165,65 @@ impl LlmBackend for CandleBackend {
             let mut meta = parse_config(&config_path)
                 .context("Failed to parse config.json in CandleBackend")?;
 
-            let eos_token_id = {
-                let mut file = std::fs::File::open(&config_path)?;
-                let mut contents = String::new();
-                use std::io::Read;
-                file.read_to_string(&mut contents)?;
-                let v: serde_json::Value = serde_json::from_str(&contents)?;
-                v.get("eos_token_id")
-                    .and_then(|id| id.as_u64())
-                    .map(|id| id as u32)
-                    // Do not silently assume Llama's EOS id (2) when config.json
-                    // lacks an explicit one — try the tokenizer files' own special
-                    // tokens for common EOS strings as a best-effort fallback.
-                    .or_else(|| find_eos_in_hf_tokenizer_files(
+            // `eos_token_id` in a real HF checkpoint is commonly a LIST, not a
+            // single value (Gemma/Llama-3/Qwen often declare both a
+            // pretraining EOS and a chat-template turn-end id this way) -
+            // reading only a scalar silently drops the others. It also more
+            // often lives in `generation_config.json` (the file HF's own
+            // `generate()` actually reads this from) than in `config.json`,
+            // which may omit it or carry a stale/different value - prefer
+            // `generation_config.json` when present, falling back to
+            // `config.json`, in that order, merging whichever of them
+            // actually declares a value (not both unconditionally).
+            fn extract_eos_ids(v: &serde_json::Value) -> Vec<u32> {
+                match v.get("eos_token_id") {
+                    Some(serde_json::Value::Array(arr)) => {
+                        arr.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()
+                    }
+                    Some(id) => id.as_u64().map(|x| x as u32).into_iter().collect(),
+                    None => Vec::new(),
+                }
+            }
+            let eos_token_ids: Vec<u32> = {
+                let mut ids = Vec::new();
+                let gen_config_path = model_dir.join("generation_config.json");
+                if let Ok(contents) = std::fs::read_to_string(&gen_config_path) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&contents) {
+                        ids = extract_eos_ids(&v);
+                    }
+                }
+                if ids.is_empty() {
+                    let mut file = std::fs::File::open(&config_path)?;
+                    let mut contents = String::new();
+                    use std::io::Read;
+                    file.read_to_string(&mut contents)?;
+                    let v: serde_json::Value = serde_json::from_str(&contents)?;
+                    ids = extract_eos_ids(&v);
+                }
+                if ids.is_empty() {
+                    // Do not silently assume Llama's EOS id (2) when neither
+                    // file has an explicit one — try the tokenizer files' own
+                    // special tokens for common EOS strings as a best-effort
+                    // fallback.
+                    ids = find_eos_in_hf_tokenizer_files(
                         model_dir,
                         &["<|im_end|>", "<end_of_turn>", "<|endoftext|>", "</s>"],
-                    ))
+                    ).into_iter().collect();
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                ids
             };
-            if eos_token_id.is_none() {
+            if eos_token_ids.is_empty() {
                 tracing::warn!(
-                    "Could not determine an EOS token id for {:?} from config.json or \
-                     tokenizer files; generation will not stop on EOS (only \
+                    "Could not determine an EOS token id for {:?} from generation_config.json, \
+                     config.json, or tokenizer files; generation will not stop on EOS (only \
                      max_new_tokens bounds it) unless the caller resolves additional \
                      EOS candidates itself.",
                     path
                 );
             }
-            self.eos_token_id = eos_token_id;
+            self.eos_token_ids = eos_token_ids;
 
             let mut sf_files = Vec::new();
             if path.is_file() {
@@ -1815,6 +1854,13 @@ impl LlmBackend for CandleBackend {
         }
         let graph = self.graph.as_ref().ok_or_else(|| anyhow!("Compute graph not built"))?;
         let meta = self.meta.as_ref().ok_or_else(|| anyhow!("Model metadata not loaded"))?;
+        // Computed once per forward_pass (was identically recomputed in 3
+        // separate match arms below - a real, harmless-but-wasteful
+        // duplication, now a single source of truth per call). Gemma's
+        // `(1+weight)` RMSNorm scaling only applies to HF-safetensors-loaded
+        // weights (`!self.weights.is_empty()`): GGUF Gemma weights already
+        // store the `+1` baked in.
+        let is_gemma_hf = meta.is_gemma && !self.weights.is_empty();
         let kv_cache_mutex = self.kv_cache.as_ref().ok_or_else(|| anyhow!("KV Cache not initialized"))?;
         let mut kv_cache = kv_cache_mutex.lock();
 
@@ -2013,8 +2059,6 @@ impl LlmBackend for CandleBackend {
                     // confirmed via LLM_PROFILE_STEP=1 showing `norm` disproportionately
                     // dominating CUDA decode time (~37%, more than matmul).
                     let w_t = self.get_weight(weight, &mut local_cache)?.to_device(in_t.device())?;
-                    let is_gemma = self.meta.as_ref().map(|m| m.is_gemma).unwrap_or(false);
-                    let is_gemma_hf = is_gemma && !self.weights.is_empty();
                     let out = RmsNorm::new(w_t, *eps as f64, is_gemma_hf).forward(&in_t)?;
                     ctx.insert(output.clone(), out);
                 }
@@ -2930,8 +2974,6 @@ impl LlmBackend for CandleBackend {
 
                     // Apply RMSNorm specifically to the context projection
                     let norm_w = self.get_weight(per_layer_proj_norm, &mut local_cache)?.to_device(&self.device)?;
-                    let is_gemma = self.meta.as_ref().map(|m| m.is_gemma).unwrap_or(false);
-                    let is_gemma_hf = is_gemma && !self.weights.is_empty();
                     let context_aware = RmsNorm::new(norm_w, 1e-6, is_gemma_hf).forward(&context_proj_reshaped)?;
 
                     let context_aware_aligned = if context_aware.dtype() != token_identity.dtype() {
@@ -3003,8 +3045,6 @@ impl LlmBackend for CandleBackend {
                     };
 
                     let norm_w = self.get_weight(post_per_layer_input_norm, &mut local_cache)?.to_device(in_t.device())?;
-                    let is_gemma = self.meta.as_ref().map(|m| m.is_gemma).unwrap_or(false);
-                    let is_gemma_hf = is_gemma && !self.weights.is_empty();
                     let proj_normed = RmsNorm::new(norm_w, 1e-6, is_gemma_hf).forward(&proj_out)?;
 
                     let proj_normed_3d = proj_normed.reshape((b_sz, seq_len, hidden_dim))?.contiguous()?;

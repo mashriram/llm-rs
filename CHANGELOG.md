@@ -1,5 +1,44 @@
 # Changelog
 
+## v2026.11.28 (part 19) — Generic multi-EOS resolution from real config files; a real cross-model bug fixed
+
+Started the broader model-agnosticism pass (replacing `is_gemma`-style special-casing with
+generic, config/metadata-driven behavior). First concrete fix, chosen because it was both
+high-value and a REAL, confirmed, previously-silent bug, not just a cosmetic rename:
+
+**`eos_token_id` was read as a scalar only, from `config.json` only.** Real HF checkpoints
+commonly declare it as a LIST (confirmed real and currently in this repo's own test models:
+`models/qwen2-1_5b-plain/generation_config.json` has `[151645, 151643]`, while its
+`config.json` has only the single value `151645`) - a model whose relevant turn ever samples
+the SECOND id would never have stopped on it. Also, `generation_config.json` (the file HF's
+own `generate()` actually reads this from) wasn't read at all.
+
+Added `LlmBackend::eos_token_ids() -> Vec<u32>` (default-implemented as a single-element
+wrap of the existing `eos_token_id()`, so every other current/future backend implementor -
+confirmed: `llm-py`'s two call sites - keeps compiling and working unchanged). `CandleBackend`
+now reads `generation_config.json` first (falling back to `config.json`, then the existing
+tokenizer-file best-effort search), supports both scalar and array `eos_token_id` JSON forms,
+and collects every id found. `Scheduler::step`'s actual stop decision and
+`resolve_eos_token_ids` now check membership in the full set instead of equality against one
+value. Verified on the real local model with the list-valued config: clean, correct stop.
+
+Also consolidated an identical `is_gemma_hf` computation that was independently repeated in 3
+separate `forward_pass` match arms into one, computed once per call.
+
+Full test suite green; real-hardware re-verification on Gemma-4-2B (coherent output,
+unaffected) and Qwen2-1.5B (clean EOS stop on the list-valued config).
+
+### Scoped, not yet done (explicitly queued, not silently dropped)
+The rest of the model-agnosticism pass: reading `tokenizer_config.json`/`chat_template.jinja`
+generically for safetensors models (GGUF already embeds equivalent metadata), real
+`add_bos_token`/`bos_token_id` resolution instead of the hardcoded `GEMMA_BOS_TOKEN_ID=2`,
+and `preprocessor_config.json`/`processor_config.json` reading for vision
+(`image_mean`/`image_std`/`size`) and audio (`feature_size`/`sampling_rate`/`n_fft`) defaults
+instead of hardcoded per-architecture constants. Also still open: the deeper hardware-dispatch
+audit (Metal VRAM-placement gaps, BF16 capability detection), the generalized hybrid-
+recurrent-architecture support (Qwen3.5 Gated-DeltaNet + DEEPA), and the llm-scheduler/
+llm-kernel/llm-cluster/cli separation-of-concerns wiring.
+
 ## v2026.11.28 (part 18) — F16-coherence investigation (resolved, not a bug), vision correctness fixes, flash-attn hardening
 
 ### F16 KV-path "repetition" investigated and resolved: not a bug

@@ -242,11 +242,15 @@ impl Scheduler {
             seq.token_history.push(next_token);
             seq.tokens_generated += 1;
 
-            // `eos_token_id()` is `None` when the backend couldn't determine an
-            // EOS id (see `LlmBackend::eos_token_id`'s doc comment) — in that case
-            // no token can match "the" EOS id, and generation is bounded solely by
-            // `max_new_tokens` below rather than silently assuming Llama's `2`.
-            let is_eos = self.backend.eos_token_id() == Some(next_token);
+            // `eos_token_ids()` is empty when the backend couldn't determine
+            // any EOS id (see `LlmBackend::eos_token_ids`'s doc comment) — in
+            // that case no token can match, and generation is bounded solely
+            // by `max_new_tokens` below rather than silently assuming
+            // Llama's `2`. A real checkpoint can declare MORE than one valid
+            // EOS id (e.g. a pretraining EOS and a separate chat-template
+            // turn-end id) - checking only a single value would miss the
+            // others.
+            let is_eos = self.backend.eos_token_ids().contains(&next_token);
             let reached_max = seq.tokens_generated >= seq.max_new_tokens;
 
             if is_eos || reached_max {
