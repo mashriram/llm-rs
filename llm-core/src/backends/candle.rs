@@ -104,26 +104,34 @@ fn dequantize(u8_tensor: &Tensor, scale: &Tensor, dtype: KvDtype, comp_dtype: DT
 /// vocabulary array, tried only when the explicit `tokenizer.ggml.eos_token_id`
 /// metadata key is absent. GGUF's tokens array is index-addressed by token id,
 /// so a candidate string's array position IS its token id.
+/// Finds EVERY candidate string present in this vocabulary, not just the
+/// first match - a real checkpoint's chat-template turn-end token is often
+/// a SEPARATE valid stop id from its primary EOS (see `eos_token_ids`'s own
+/// doc comment on why checking only one is a real, confirmed bug).
 fn find_eos_in_gguf_tokens(
     metadata: &std::collections::HashMap<String, candle_core::quantized::gguf_file::Value>,
     candidates: &[&str],
-) -> Option<u32> {
+) -> Vec<u32> {
+    let mut found = Vec::new();
     if let Some(candle_core::quantized::gguf_file::Value::Array(arr)) = metadata.get("tokenizer.ggml.tokens") {
         for cand in candidates {
             if let Some(idx) = arr.iter().position(
                 |v| matches!(v, candle_core::quantized::gguf_file::Value::String(s) if s == cand)
             ) {
-                return Some(idx as u32);
+                found.push(idx as u32);
             }
         }
     }
-    None
+    found
 }
 
 /// Best-effort EOS token id resolution from a HF model directory's
 /// `tokenizer_config.json` (`added_tokens_decoder`) or `tokenizer.json`
 /// (`added_tokens`), tried only when `config.json`'s `eos_token_id` is absent.
-fn find_eos_in_hf_tokenizer_files(model_dir: &Path, candidates: &[&str]) -> Option<u32> {
+/// Finds EVERY candidate string present across these files, not just the
+/// first match - see `find_eos_in_gguf_tokens`'s doc comment for why.
+fn find_eos_in_hf_tokenizer_files(model_dir: &Path, candidates: &[&str]) -> Vec<u32> {
+    let mut found = Vec::new();
     for fname in ["tokenizer_config.json", "tokenizer.json"] {
         let Ok(contents) = std::fs::read_to_string(model_dir.join(fname)) else { continue };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&contents) else { continue };
@@ -133,7 +141,7 @@ fn find_eos_in_hf_tokenizer_files(model_dir: &Path, candidates: &[&str]) -> Opti
                 if let Some(content) = tok.get("content").and_then(|c| c.as_str()) {
                     if candidates.contains(&content) {
                         if let Ok(id) = id_str.parse::<u32>() {
-                            return Some(id);
+                            found.push(id);
                         }
                     }
                 }
@@ -144,14 +152,14 @@ fn find_eos_in_hf_tokenizer_files(model_dir: &Path, candidates: &[&str]) -> Opti
                 if let Some(content) = tok.get("content").and_then(|c| c.as_str()) {
                     if candidates.contains(&content) {
                         if let Some(id) = tok.get("id").and_then(|i| i.as_u64()) {
-                            return Some(id as u32);
+                            found.push(id as u32);
                         }
                     }
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// Model-agnostic mmproj (multimodal projector) file discovery for a GGUF base
@@ -882,15 +890,26 @@ impl LlmBackend for CandleBackend {
                 .unwrap_or(1e-6);
 
             // Do not silently assume Llama's EOS id (2) when metadata lacks an
-            // explicit one — try the tokenizer's own vocabulary for common EOS
-            // strings as a best-effort fallback, and if that also fails, leave
-            // it as `None` (loudly logged) rather than guessing wrong.
-            let eos_token_id = meta_u32(&model.metadata, "tokenizer.ggml.eos_token_id")
-                .or_else(|| find_eos_in_gguf_tokens(
-                    &model.metadata,
-                    &["<end_of_turn>", "<|im_end|>", "<|endoftext|>", "</s>"],
-                ));
-            if eos_token_id.is_none() {
+            // explicit one. A real checkpoint's chat-template turn-end token
+            // (e.g. `<end_of_turn>`) can be a SEPARATE valid stop id from its
+            // primary metadata EOS, not just a fallback for when that's
+            // absent - checking vocab candidates only when the primary is
+            // missing silently missed a real stop condition whenever both
+            // exist (the same class of bug `eos_token_ids` was introduced to
+            // fix for the HF/safetensors path - this closes it for GGUF too).
+            let mut eos_token_ids: Vec<u32> = meta_u32(&model.metadata, "tokenizer.ggml.eos_token_id")
+                .into_iter().collect();
+            eos_token_ids.extend(find_eos_in_gguf_tokens(
+                &model.metadata,
+                &["<end_of_turn>", "<turn|>", "<|im_end|>", "<|endoftext|>", "</s>"],
+            ));
+            // Order-preserving dedup (NOT sort+dedup): `eos_token_id()`'s
+            // single-value getter takes `.first()`, which must stay the real
+            // primary metadata EOS id, not whichever value happens to sort
+            // smallest.
+            let mut seen = std::collections::HashSet::new();
+            eos_token_ids.retain(|id| seen.insert(*id));
+            if eos_token_ids.is_empty() {
                 tracing::warn!(
                     "Could not determine an EOS token id for {:?} from GGUF metadata or \
                      common tokenizer vocab entries; generation will not stop on EOS \
@@ -899,7 +918,7 @@ impl LlmBackend for CandleBackend {
                     path
                 );
             }
-            self.eos_token_ids = eos_token_id.into_iter().collect();
+            self.eos_token_ids = eos_token_ids;
 
             tracing::info!("Loading {} GGUF tensors as QTensor", model.tensor_infos.len());
 
@@ -1089,11 +1108,47 @@ impl LlmBackend for CandleBackend {
                 None
             };
 
-            // Model-agnostic chat template - loaded directly from GGUF metadata
-            let chat_template = match model.metadata.get("tokenizer.chat_template") {
-                Some(candle_core::quantized::gguf_file::Value::String(s)) => Some(s.clone()),
+            // Model-agnostic chat template - loaded directly from GGUF metadata,
+            // falling back to sibling HF sidecar files (`tokenizer_config.json`,
+            // `chat_template.jinja`) when the GGUF omits `tokenizer.chat_template`.
+            let mut chat_template = match model.metadata.get("tokenizer.chat_template") {
+                Some(candle_core::quantized::gguf_file::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
                 _ => None,
             };
+            if chat_template.is_none() {
+                if let Some(model_dir) = path.parent() {
+                    if let Ok(tc_str) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
+                        if let Ok(tc_val) = serde_json::from_str::<serde_json::Value>(&tc_str) {
+                            if let Some(tmpl) = tc_val.get("chat_template").and_then(|v| v.as_str()) {
+                                if !tmpl.trim().is_empty() {
+                                    chat_template = Some(tmpl.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if chat_template.is_none() {
+                        if let Ok(tmpl) = std::fs::read_to_string(model_dir.join("chat_template.jinja")) {
+                            if !tmpl.trim().is_empty() {
+                                chat_template = Some(tmpl);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Real, generic BOS-prepending signal, read directly from this
+            // checkpoint's own GGUF metadata - not an `is_gemma` special
+            // case (see `ModelMeta::add_bos_token`'s doc comment). Confirmed
+            // real: Gemma-4's own GGUF declares both of these explicitly
+            // (`tokenizer.ggml.add_bos_token=true`,
+            // `tokenizer.ggml.bos_token_id=2`) - this reads that real
+            // declaration directly instead of hardcoding the specific value
+            // it happens to resolve to for this one architecture family.
+            let add_bos_token = matches!(
+                model.metadata.get("tokenizer.ggml.add_bos_token"),
+                Some(candle_core::quantized::gguf_file::Value::Bool(true))
+            );
+            let bos_token_id = meta_u32(&model.metadata, "tokenizer.ggml.bos_token_id");
 
             // EOS token string for chat formatting (e.g. "<|im_end|>" or "<end_of_turn>")
             let eos_token_str = if is_gemma {
@@ -1154,6 +1209,8 @@ impl LlmBackend for CandleBackend {
                 arch: arch.to_string(),
                 chat_template,
                 eos_token_str,
+                add_bos_token,
+                bos_token_id,
             }
         } else {
             let model_dir = if path.is_file() {
@@ -1175,14 +1232,26 @@ impl LlmBackend for CandleBackend {
             // `generation_config.json` when present, falling back to
             // `config.json`, in that order, merging whichever of them
             // actually declares a value (not both unconditionally).
+            // Checks `text_config.eos_token_id` too: real multimodal HF
+            // configs (Gemma-4, Qwen-VL, ...) commonly nest the text
+            // decoder's own fields there (same convention `parse_config`'s
+            // own `lookup` already handles for every OTHER field) - a
+            // top-level-only check silently missed it for any such config.
             fn extract_eos_ids(v: &serde_json::Value) -> Vec<u32> {
-                match v.get("eos_token_id") {
-                    Some(serde_json::Value::Array(arr)) => {
-                        arr.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()
+                fn from_field(v: &serde_json::Value) -> Vec<u32> {
+                    match v.get("eos_token_id") {
+                        Some(serde_json::Value::Array(arr)) => {
+                            arr.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()
+                        }
+                        Some(id) => id.as_u64().map(|x| x as u32).into_iter().collect(),
+                        None => Vec::new(),
                     }
-                    Some(id) => id.as_u64().map(|x| x as u32).into_iter().collect(),
-                    None => Vec::new(),
                 }
+                let top = from_field(v);
+                if !top.is_empty() {
+                    return top;
+                }
+                v.get("text_config").map(from_field).unwrap_or_default()
             }
             let eos_token_ids: Vec<u32> = {
                 let mut ids = Vec::new();
@@ -1200,18 +1269,21 @@ impl LlmBackend for CandleBackend {
                     let v: serde_json::Value = serde_json::from_str(&contents)?;
                     ids = extract_eos_ids(&v);
                 }
-                if ids.is_empty() {
-                    // Do not silently assume Llama's EOS id (2) when neither
-                    // file has an explicit one — try the tokenizer files' own
-                    // special tokens for common EOS strings as a best-effort
-                    // fallback.
-                    ids = find_eos_in_hf_tokenizer_files(
-                        model_dir,
-                        &["<|im_end|>", "<end_of_turn>", "<|endoftext|>", "</s>"],
-                    ).into_iter().collect();
-                }
-                ids.sort_unstable();
-                ids.dedup();
+                // Additive, not just a fallback for when the above is empty:
+                // a real checkpoint's chat-template turn-end token can be a
+                // SEPARATE valid stop id from its primary config-declared
+                // EOS (same reasoning as the GGUF path's identical fix just
+                // above - see that comment).
+                ids.extend(find_eos_in_hf_tokenizer_files(
+                    model_dir,
+                    &["<|im_end|>", "<end_of_turn>", "<turn|>", "<|endoftext|>", "</s>"],
+                ));
+                // Order-preserving dedup (NOT sort+dedup): `eos_token_id()`'s
+                // single-value getter takes `.first()`, which must stay the
+                // real primary EOS id from config, not whichever value
+                // happens to sort smallest.
+                let mut seen = std::collections::HashSet::new();
+                ids.retain(|id| seen.insert(*id));
                 ids
             };
             if eos_token_ids.is_empty() {
@@ -1507,6 +1579,22 @@ impl LlmBackend for CandleBackend {
                         if let Some(tmpl) = tc_json.get("chat_template").and_then(|v| v.as_str()) {
                             meta.chat_template = Some(tmpl.to_string());
                         }
+                    }
+                }
+            }
+            if meta.chat_template.is_none() {
+                // Newer HF repos increasingly ship the template as its own
+                // standalone `chat_template.jinja` file instead of nesting it
+                // inside `tokenizer_config.json` (confirmed real: e.g. a real
+                // `Qwen3.5-4B` checkpoint ships exactly this file). Reading
+                // only the nested form silently lost the real template for
+                // any such repo, falling all the way back to this codebase's
+                // generic/manual chat format instead of the model's own.
+                let jinja_path = model_dir.join("chat_template.jinja");
+                if let Ok(tmpl) = std::fs::read_to_string(&jinja_path) {
+                    if !tmpl.trim().is_empty() {
+                        tracing::info!("Loaded standalone chat_template.jinja ({} bytes)", tmpl.len());
+                        meta.chat_template = Some(tmpl);
                     }
                 }
             }
@@ -1914,6 +2002,8 @@ impl LlmBackend for CandleBackend {
         // Feed pixel_values if vision encoder is present
         if meta.has_vision_encoder {
             let img_size = self.vision_encoder.as_ref().map(|e| e.image_size).unwrap_or(768);
+            let img_mean = self.vision_encoder.as_ref().map(|e| e.image_mean).unwrap_or([0.5; 3]);
+            let img_std = self.vision_encoder.as_ref().map(|e| e.image_std).unwrap_or([0.5; 3]);
             let active_path = crate::backends::ACTIVE_IMAGE_PATH.lock().clone();
             let mut cache = self.last_pixel_values.lock();
             let mut last_path = self.last_image_path.lock();
@@ -1924,7 +2014,7 @@ impl LlmBackend for CandleBackend {
             let pixel_val = if needs_load {
                 let vision_dtype = self.compute_dtype;
                 let loaded = if let Some(ref path_str) = active_path {
-                    match crate::backends::vision::load_image(Path::new(path_str), img_size, &dev) {
+                    match crate::backends::vision::load_image_with_norm(Path::new(path_str), img_size, img_mean, img_std, &dev) {
                         Ok(t) => t.to_dtype(vision_dtype)?,
                         Err(e) => {
                             tracing::warn!("Failed to load image from {path_str}: {e}, using zeros");

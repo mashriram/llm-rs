@@ -47,7 +47,9 @@ pub(crate) fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> b
     // Cached (not re-read every layer/step): `std::env::var` is a real
     // syscall-adjacent cost paid on this backend's hottest path otherwise.
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| std::env::var("LLM_DISABLE_FLASH_PAGED").is_ok()) {
+    if *DISABLED.get_or_init(|| {
+        !matches!(std::env::var("LLM_DISABLE_FLASH_PAGED").as_deref(), Err(_) | Ok("0") | Ok("false"))
+    }) {
         return false;
     }
     matches!(device, Device::Cuda(_))

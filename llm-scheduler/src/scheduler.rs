@@ -25,6 +25,10 @@ pub struct Scheduler {
     waiting_queue: VecDeque<InferRequest>,
     running_queue: Vec<ActiveSequence>,
     block_size: usize,
+    /// Cached once at construction (doesn't change afterward) - avoids a
+    /// `Vec<u32>` allocation/clone via `backend.eos_token_ids()` on every
+    /// single decode step for every sequence.
+    eos_token_ids: Vec<u32>,
 }
 
 impl Scheduler {
@@ -43,6 +47,7 @@ impl Scheduler {
             ));
         }
 
+        let eos_token_ids = backend.eos_token_ids();
         Ok(Self {
             backend,
             block_allocator: BlockAllocator::new(block_pool_size),
@@ -50,6 +55,7 @@ impl Scheduler {
             waiting_queue: VecDeque::new(),
             running_queue: Vec::new(),
             block_size,
+            eos_token_ids,
         })
     }
 
@@ -250,7 +256,7 @@ impl Scheduler {
             // EOS id (e.g. a pretraining EOS and a separate chat-template
             // turn-end id) - checking only a single value would miss the
             // others.
-            let is_eos = self.backend.eos_token_ids().contains(&next_token);
+            let is_eos = self.eos_token_ids.contains(&next_token);
             let reached_max = seq.tokens_generated >= seq.max_new_tokens;
 
             if is_eos || reached_max {

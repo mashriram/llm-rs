@@ -125,6 +125,8 @@ impl DummyBackend {
                 arch: "dummy".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                add_bos_token: false,
+                bos_token_id: None,
             },
             call_count: std::sync::atomic::AtomicU32::new(0),
         }
@@ -522,6 +524,8 @@ fn test_weight_dtype_q4k_matches_variant() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::Q4_K));
     // Must NOT match F16
@@ -567,6 +571,8 @@ fn test_weight_dtype_f16_matches_variant() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::F16));
     assert!(!matches!(meta.weight_dtype, WeightDtype::Q8_0));

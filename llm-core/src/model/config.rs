@@ -328,6 +328,19 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     let is_gemma = crate::types::is_gemma_arch(model_type, &architectures);
 
     let ple_dim = lookup("hidden_size_per_layer_input").and_then(|v| v.as_u64()).map(|v| v as usize);
+
+    // Real, generic BOS-prepending signal (not an `is_gemma` special case -
+    // see `ModelMeta::add_bos_token`'s own doc comment): `bos_token_id` is
+    // sometimes present directly in `config.json`; `add_bos_token` (whether
+    // the tokenizer's own convention is to prepend it) lives in
+    // `tokenizer_config.json`, a sibling file this function doesn't
+    // otherwise read.
+    let bos_token_id = lookup("bos_token_id").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let add_bos_token = path.parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("tokenizer_config.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("add_bos_token").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
     let embed_scale = if is_gemma {
         Some((hidden_size as f32).sqrt())
     } else {
@@ -377,6 +390,8 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         arch: model_type.to_string(),
         chat_template: None,  // Will be populated from tokenizer_config.json in candle.rs
         eos_token_str: if is_gemma { Some("<end_of_turn>".to_string()) } else { None },
+        add_bos_token,
+        bos_token_id,
     })
 }
 

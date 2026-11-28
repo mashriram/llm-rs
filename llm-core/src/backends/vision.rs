@@ -13,6 +13,11 @@ pub struct VisionEncoder {
     pub projection_dim: usize,
     pub spatial_merge_size: usize,
     pub is_deepstack_layers: Vec<bool>,
+    /// Per-channel RGB normalization mean/std read from GGUF
+    /// `clip.vision.image_mean`/`image_std` or HF `preprocessor_config.json` /
+    /// `processor_config.json` (defaults to `[0.5; 3]` when absent).
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
     /// Resolved once at load time from an unambiguous (non-square) weight -
     /// see `load`'s own doc comment on why a square weight's orientation
     /// can't be determined from its shape alone.
@@ -57,6 +62,9 @@ impl VisionEncoder {
         //   default when metadata absent: 1 (safe: produces MORE tokens than needed, never fewer)
         let mut spatial_merge_size = 1;
         let mut is_deepstack_layers = vec![false; 24];
+        let mut image_mean = [0.5f32; 3];
+        let mut image_std = [0.5f32; 3];
+        let mut has_gguf_norm = false;
 
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
@@ -87,6 +95,31 @@ impl VisionEncoder {
             if let Some(v) = get_metadata_u32("clip.vision.attention.head_count") { num_heads = v as usize; }
             if let Some(v) = get_metadata_u32("clip.vision.projection_dim") { projection_dim = v as usize; }
             if let Some(v) = get_metadata_u32("clip.vision.spatial_merge_size") { spatial_merge_size = v as usize; }
+
+            let get_metadata_f32_3 = |key: &str| -> Option<[f32; 3]> {
+                match model.metadata.get(key) {
+                    Some(candle_core::quantized::gguf_file::Value::Array(arr)) if arr.len() >= 3 => {
+                        let mut out = [0.0f32; 3];
+                        for (dst, val) in out.iter_mut().zip(arr.iter().take(3)) {
+                            *dst = match val {
+                                candle_core::quantized::gguf_file::Value::F32(f) => *f,
+                                candle_core::quantized::gguf_file::Value::F64(f) => *f as f32,
+                                _ => return None,
+                            };
+                        }
+                        Some(out)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(m) = get_metadata_f32_3("clip.vision.image_mean") {
+                image_mean = m;
+                has_gguf_norm = true;
+            }
+            if let Some(s) = get_metadata_f32_3("clip.vision.image_std") {
+                image_std = s;
+                has_gguf_norm = true;
+            }
 
             is_deepstack_layers = match model.metadata.get("clip.vision.is_deepstack_layers") {
                 Some(candle_core::quantized::gguf_file::Value::Array(arr)) => {
@@ -164,7 +197,50 @@ impl VisionEncoder {
             }
         }
 
-        let weights = normalize_vision_tensors(raw_weights, num_layers, device)?;
+        // Read HF `preprocessor_config.json` / `processor_config.json` sidecars
+        // when present in the model directory so image normalization (`image_mean`,
+        // `image_std`) and processor defaults (`size`, `patch_size`, `merge_size`)
+        // come from the checkpoint itself instead of hardcoded defaults.
+        let model_dir = if path.is_dir() { Some(path) } else { path.parent() };
+        if let Some(dir) = model_dir {
+            for fname in ["preprocessor_config.json", "processor_config.json"] {
+                let Ok(contents) = std::fs::read_to_string(dir.join(fname)) else { continue };
+                let Ok(root) = serde_json::from_str::<serde_json::Value>(&contents) else { continue };
+                let cfg = root.get("image_processor").unwrap_or(&root);
+
+                let parse_f32_3 = |key: &str| -> Option<[f32; 3]> {
+                    let arr = cfg.get(key)?.as_array()?;
+                    if arr.len() < 3 { return None; }
+                    Some([
+                        arr[0].as_f64()? as f32,
+                        arr[1].as_f64()? as f32,
+                        arr[2].as_f64()? as f32,
+                    ])
+                };
+                if !has_gguf_norm {
+                    if let Some(m) = parse_f32_3("image_mean") { image_mean = m; }
+                    if let Some(s) = parse_f32_3("image_std") { image_std = s; }
+                }
+                if !is_gguf {
+                    if let Some(sz) = cfg.get("size") {
+                        let parsed = sz.as_u64()
+                            .or_else(|| sz.get("height").and_then(|v| v.as_u64()))
+                            .or_else(|| sz.get("shortest_edge").and_then(|v| v.as_u64()))
+                            .or_else(|| sz.get("longest_edge").and_then(|v| v.as_u64()));
+                        if let Some(v) = parsed { image_size = v as usize; }
+                    }
+                    if let Some(v) = cfg.get("patch_size").and_then(|v| v.as_u64()) {
+                        patch_size = v as usize;
+                    }
+                    if let Some(v) = cfg.get("merge_size").and_then(|v| v.as_u64()) {
+                        spatial_merge_size = v as usize;
+                    }
+                }
+                break;
+            }
+        }
+
+        let mut weights = normalize_vision_tensors(raw_weights, num_layers, device)?;
 
         // Prefer deriving spatial_merge_size from the projector's own input
         // dimension over trusting a GGUF metadata key. Confirmed via a real
@@ -224,6 +300,45 @@ impl VisionEncoder {
             // weights (transpose-first), no worse than before this fix.
             .unwrap_or(true);
 
+        // Fuse separate Q/K/V projection weights into one `attn_qkv.weight`
+        // now that this file's real orientation is known - see
+        // `normalize_vision_tensors`'s own doc comment for why this can't
+        // happen there (it doesn't know `hidden_dim`, needed to disambiguate
+        // a square Q/K/V weight) and for the real bug this fixes (a
+        // hardcoded dim-1 concat silently produced garbage for any file
+        // using the `[out,in]` convention).
+        let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
+        for layer_idx in 0..num_layers {
+            let q_key = format!("vision.layers.{}.attn_q.weight", layer_idx);
+            let k_key = format!("vision.layers.{}.attn_k.weight", layer_idx);
+            let v_key = format!("vision.layers.{}.attn_v.weight", layer_idx);
+            if let (Some(q), Some(k), Some(v)) = (weights.get(&q_key), weights.get(&k_key), weights.get(&v_key)) {
+                // `transpose_square_weights=true` means this file's
+                // convention is `[out, in]` (output axis = dim 0);
+                // `false` means `[in, out]` (output axis = dim 1). Stacking
+                // three independent output projections that share the same
+                // input must concatenate along whichever axis is REALLY the
+                // output axis for this file, not a hardcoded one.
+                let concat_axis = if transpose_square_weights { 0 } else { 1 };
+                let qkv = Tensor::cat(&[q, k, v], concat_axis)?;
+                weights.insert(format!("vision.layers.{}.attn_qkv.weight", layer_idx), qkv);
+                weights.remove(&q_key);
+                weights.remove(&k_key);
+                weights.remove(&v_key);
+
+                // A missing fused bias (not every checkpoint has one) needs
+                // a correctly-shaped zero vector - `out_dim` is on whichever
+                // axis is the output axis, same logic as the weight merge.
+                let bias_key = format!("vision.layers.{}.attn_qkv.bias", layer_idx);
+                if !weights.contains_key(&bias_key) {
+                    let qkv_w = weights.get(&format!("vision.layers.{}.attn_qkv.weight", layer_idx))
+                        .ok_or_else(|| anyhow!("attn_qkv.weight for layer {} was just inserted but is missing", layer_idx))?;
+                    let out_dim = qkv_w.dim(concat_axis)?;
+                    weights.insert(bias_key, Tensor::zeros(out_dim, vision_dtype, device)?);
+                }
+            }
+        }
+
         Ok(Self {
             weights,
             image_size,
@@ -234,6 +349,8 @@ impl VisionEncoder {
             projection_dim,
             spatial_merge_size,
             is_deepstack_layers,
+            image_mean,
+            image_std,
             transpose_square_weights,
         })
     }
@@ -516,7 +633,7 @@ fn spatial_merge(x: &Tensor, merge_size: usize) -> Result<Tensor> {
 fn normalize_vision_tensors(
     raw: HashMap<String, Tensor>,
     num_layers: usize,
-    device: &Device,
+    _device: &Device,
 ) -> Result<HashMap<String, Tensor>> {
     let mut normalized = HashMap::new();
 
@@ -669,14 +786,30 @@ fn normalize_vision_tensors(
         }
     }
 
-    // Shared post-processing to group and concatenate separate Q, K, V projections
-    let mut q_weights = HashMap::new();
-    let mut k_weights = HashMap::new();
-    let mut v_weights = HashMap::new();
+    // Q/K/V weights are deliberately NOT merged into one fused `attn_qkv.weight`
+    // here (separate `attn_q.weight`/`attn_k.weight`/`attn_v.weight` entries
+    // are left in `normalized` as-is - both branches above already produce
+    // them under these exact names). Merging requires knowing which axis is
+    // "output" for THIS file's convention, which is ambiguous for a SQUARE
+    // weight (every Q/K/V weight checked so far is square: embed_dim ==
+    // embed_dim) from shape alone - this function has no access to the
+    // known `hidden_dim` needed to disambiguate (see `linear`'s and
+    // `VisionEncoder::load`'s own doc comments on why `ffn_up.weight`,
+    // compared against `hidden_dim`, is what resolves this). A real,
+    // confirmed bug used to live here: concatenating along a hardcoded
+    // dim 1 is only correct for the `[in,out]` convention - for a file using
+    // `[out,in]` (confirmed real: this exact codebase's own `linear()` doc
+    // comment already documented a BF16 Gemma-4-E2B mmproj export using
+    // `[out,in]`), it silently produced a `[out, 3*in]` garbage tensor
+    // instead of the correct `[3*out, in]`. `VisionEncoder::load` now does
+    // this merge itself, once orientation is actually known.
+    //
+    // Biases ARE merged here unconditionally: a 1D bias vector has no
+    // orientation to get wrong, so simple concatenation along its only axis
+    // is correct regardless of the weight convention.
     let mut q_biases = HashMap::new();
     let mut k_biases = HashMap::new();
     let mut v_biases = HashMap::new();
-
     let keys: Vec<String> = normalized.keys().cloned().collect();
     for k in keys {
         if k.starts_with("vision.layers.") {
@@ -685,19 +818,7 @@ fn normalize_vision_tensors(
                 if let Ok(layer_idx) = parts[2].parse::<usize>() {
                     let component = parts[3];
                     let param = parts[4];
-                    if component == "attn_q" && param == "weight" {
-                        if let Some(v) = normalized.remove(&k) {
-                            q_weights.insert(layer_idx, v);
-                        }
-                    } else if component == "attn_k" && param == "weight" {
-                        if let Some(v) = normalized.remove(&k) {
-                            k_weights.insert(layer_idx, v);
-                        }
-                    } else if component == "attn_v" && param == "weight" {
-                        if let Some(v) = normalized.remove(&k) {
-                            v_weights.insert(layer_idx, v);
-                        }
-                    } else if component == "attn_q" && param == "bias" {
+                    if component == "attn_q" && param == "bias" {
                         if let Some(v) = normalized.remove(&k) {
                             q_biases.insert(layer_idx, v);
                         }
@@ -714,68 +835,36 @@ fn normalize_vision_tensors(
             }
         }
     }
-
-    let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
     for layer_idx in 0..num_layers {
-        let q_w = q_weights.remove(&layer_idx);
-        let k_w = k_weights.remove(&layer_idx);
-        let v_w = v_weights.remove(&layer_idx);
-        // Remember each projection's actual output dimension (from its weight)
-        // before the weights are consumed below, so a missing bias for one of
-        // Q/K/V can be zero-filled at the CORRECT shape instead of a bogus
-        // length-1 placeholder that would break `broadcast_add` downstream.
-        //
-        // These GGUF vision weights load with dims() = [in_features,
-        // out_features] (confirmed empirically against a real Qwen2-VL-2B
-        // mmproj file: `ffn_up.weight` loads as [1280, 5120] = [in, out], not
-        // PyTorch's usual [out, in] — candle's GGUF loader for this tensor
-        // family does not reverse GGUF's native axis order the way it does
-        // for e.g. conv weights). So the output axis is dim 1, and matmul
-        // call sites use these weights directly with no `.t()` — see
-        // `matmul_3d_2d`, which expects rhs already as [in, out].
-        let q_out_dim = q_w.as_ref().map(|t| t.dim(1)).transpose()?;
-        let k_out_dim = k_w.as_ref().map(|t| t.dim(1)).transpose()?;
-        let v_out_dim = v_w.as_ref().map(|t| t.dim(1)).transpose()?;
-        if let (Some(q), Some(k), Some(v)) = (&q_w, &k_w, &v_w) {
-            // Concatenate along the OUTPUT axis (dim 1, not dim 0 — dim 0 is
-            // the shared input/hidden dimension, which must stay intact for
-            // the fused [in, 3*out] projection to be meaningful).
-            let qkv = Tensor::cat(&[q, k, v], 1)?;
-            normalized.insert(format!("vision.layers.{}.attn_qkv.weight", layer_idx), qkv);
-        }
         let q_b = q_biases.remove(&layer_idx);
         let k_b = k_biases.remove(&layer_idx);
         let v_b = v_biases.remove(&layer_idx);
-        if q_b.is_some() || k_b.is_some() || v_b.is_some() {
-            let q_b = match q_b {
-                Some(t) => t,
-                None => Tensor::zeros(q_out_dim.unwrap_or(1), vision_dtype, device)?,
-            };
-            let k_b = match k_b {
-                Some(t) => t,
-                None => Tensor::zeros(k_out_dim.unwrap_or(1), vision_dtype, device)?,
-            };
-            let v_b = match v_b {
-                Some(t) => t,
-                None => Tensor::zeros(v_out_dim.unwrap_or(1), vision_dtype, device)?,
-            };
+        if let (Some(q_b), Some(k_b), Some(v_b)) = (q_b, k_b, v_b) {
             let qkv_b = Tensor::cat(&[&q_b, &k_b, &v_b], 0)?;
             normalized.insert(format!("vision.layers.{}.attn_qkv.bias", layer_idx), qkv_b);
-        } else if !normalized.contains_key(&format!("vision.layers.{}.attn_qkv.bias", layer_idx)) {
-            // Generate zero bias if the weight was successfully created/found
-            if let Some(qkv_w) = normalized.get(&format!("vision.layers.{}.attn_qkv.weight", layer_idx)) {
-                let out_dim = qkv_w.dim(1)?;
-                let zeros = Tensor::zeros(out_dim, vision_dtype, device)?;
-                normalized.insert(format!("vision.layers.{}.attn_qkv.bias", layer_idx), zeros);
-            }
         }
+        // A missing bias is handled generically once the fused weight's real
+        // shape is known - see `VisionEncoder::load`'s own merge step.
     }
 
     Ok(normalized)
 }
 
 pub fn load_image(path: &Path, image_size: usize, device: &Device) -> Result<Tensor> {
-    tracing::info!("Loading image from {:?} resized to {}", path, image_size);
+    load_image_with_norm(path, image_size, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], device)
+}
+
+pub fn load_image_with_norm(
+    path: &Path,
+    image_size: usize,
+    image_mean: [f32; 3],
+    image_std: [f32; 3],
+    device: &Device,
+) -> Result<Tensor> {
+    tracing::info!(
+        "Loading image from {:?} resized to {} (mean={:?}, std={:?})",
+        path, image_size, image_mean, image_std
+    );
 
     let img = image::ImageReader::open(path)?
         .decode()
@@ -784,15 +873,19 @@ pub fn load_image(path: &Path, image_size: usize, device: &Device) -> Result<Ten
 
     let rgb = img.to_rgb8();
     let mut data = vec![0.0f32; 3 * image_size * image_size];
+    let safe_std = [
+        if image_std[0].abs() > 1e-12 { image_std[0] } else { 1.0 },
+        if image_std[1].abs() > 1e-12 { image_std[1] } else { 1.0 },
+        if image_std[2].abs() > 1e-12 { image_std[2] } else { 1.0 },
+    ];
 
-    // Standard Normalization: mean = [0.5, 0.5, 0.5], std = [0.5, 0.5, 0.5]
     for y in 0..image_size {
         for x in 0..image_size {
             let pixel = rgb.get_pixel(x as u32, y as u32);
             let plane = image_size * image_size;
-            data[y * image_size + x] = ((pixel[0] as f32 / 255.0) - 0.5) / 0.5;
-            data[plane + y * image_size + x] = ((pixel[1] as f32 / 255.0) - 0.5) / 0.5;
-            data[2 * plane + y * image_size + x] = ((pixel[2] as f32 / 255.0) - 0.5) / 0.5;
+            data[y * image_size + x] = ((pixel[0] as f32 / 255.0) - image_mean[0]) / safe_std[0];
+            data[plane + y * image_size + x] = ((pixel[1] as f32 / 255.0) - image_mean[1]) / safe_std[1];
+            data[2 * plane + y * image_size + x] = ((pixel[2] as f32 / 255.0) - image_mean[2]) / safe_std[2];
         }
     }
 
@@ -829,6 +922,14 @@ fn linear(x: &Tensor, weight: &Tensor, transpose_square_weights: bool) -> Result
         anyhow::bail!("linear: expected a 2D weight tensor, got shape {:?}", dims);
     }
     if dims[0] == dims[1] {
+        if dims[0] != in_dim {
+            anyhow::bail!(
+                "linear: square weight shape {:?} does not match input feature dim {} on \
+                 either axis - this tensor doesn't belong with this input at all (a real \
+                 shape mismatch, not an orientation ambiguity)",
+                dims, in_dim
+            );
+        }
         return if transpose_square_weights {
             matmul_3d_2d(x, &weight.t()?)
         } else {

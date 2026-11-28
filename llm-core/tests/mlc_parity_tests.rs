@@ -72,6 +72,8 @@ fn test_loader_parity() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
 
     assert_eq!(meta.vocab_size, 32000);

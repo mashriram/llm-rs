@@ -74,6 +74,8 @@ impl DummyBackend {
                 arch: "dummy".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                add_bos_token: false,
+                bos_token_id: None,
             }
         }
     }
@@ -317,6 +319,8 @@ fn test_graph_builder_softcap() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
 
     let group = TensorGroupMap {
@@ -403,6 +407,8 @@ fn test_graph_builder_gemma4_ple() {
         arch: "gemma4".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
 
     let layers = vec![
@@ -590,6 +596,8 @@ fn test_llama2_group_quantization() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::Q4_K));
 }
@@ -639,6 +647,8 @@ fn test_llama2_no_quantization() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::F16));
 }

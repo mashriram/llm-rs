@@ -94,6 +94,16 @@ pub struct ModelMeta {
     pub chat_template: Option<String>,
     /// EOS token string (e.g. "<|im_end|>", "<end_of_turn>")
     pub eos_token_str: Option<String>,
+    /// Whether this tokenizer's own convention is to prepend a BOS token to
+    /// every prompt (GGUF's real `tokenizer.ggml.add_bos_token` / HF's real
+    /// `tokenizer_config.json`'s `add_bos_token`) - a real, generic signal,
+    /// not an `is_gemma` special case (Gemma just happens to be the family
+    /// whose GGUF exports declare this `true` in every checkpoint checked so
+    /// far; any other architecture that declares it the same way gets the
+    /// same correct behavior for free).
+    pub add_bos_token: bool,
+    /// The real BOS token id this tokenizer declares, when known.
+    pub bos_token_id: Option<u32>,
 }
 
 impl ModelMeta {

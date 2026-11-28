@@ -449,13 +449,19 @@ pub fn manual_format(messages: &[ChatMessage], meta: &ModelMeta) -> String {
     result
 }
 
-/// Insert BOS token for Gemma if needed. The single canonical copy of this
-/// logic (previously duplicated independently in `chat.rs` and
-/// `run_model.rs`, with `benchmark_speed.rs` silently missing it).
+/// Insert a BOS token if this model's own tokenizer convention calls for
+/// one (`meta.add_bos_token`/`meta.bos_token_id`, read directly from real
+/// GGUF/HF metadata - see `ModelMeta::add_bos_token`'s doc comment). Not an
+/// `is_gemma` special case: any architecture whose checkpoint declares this
+/// convention gets the same correct behavior, not just Gemma. The single
+/// canonical copy of this logic (previously duplicated independently in
+/// `chat.rs` and `run_model.rs`, with `benchmark_speed.rs` silently missing
+/// it).
 pub fn maybe_prepend_bos(tokens: &mut Vec<u32>, meta: &ModelMeta) {
-    const GEMMA_BOS_TOKEN_ID: u32 = 2;
-    if meta.is_gemma && (tokens.is_empty() || tokens[0] != GEMMA_BOS_TOKEN_ID) {
-        tokens.insert(0, GEMMA_BOS_TOKEN_ID);
+    if let (true, Some(bos_id)) = (meta.add_bos_token, meta.bos_token_id) {
+        if tokens.is_empty() || tokens[0] != bos_id {
+            tokens.insert(0, bos_id);
+        }
     }
 }
 

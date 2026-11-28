@@ -64,6 +64,7 @@ pub struct AudioEncoder {
     pub num_layers: usize,
     pub num_heads: usize,
     pub projection_dim: usize,
+    pub num_mel_bins: usize,
 }
 
 impl AudioEncoder {
@@ -75,6 +76,7 @@ impl AudioEncoder {
         let mut num_layers_override: Option<usize> = None;
         let mut num_heads_override: Option<usize> = None;
         let mut projection_dim_override: Option<usize> = None;
+        let mut num_mel_bins_override: Option<usize> = None;
 
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
@@ -96,6 +98,7 @@ impl AudioEncoder {
             if let Some(v) = get_metadata_u32("clip.audio.block_count") { num_layers_override = Some(v as usize); }
             if let Some(v) = get_metadata_u32("clip.audio.attention.head_count") { num_heads_override = Some(v as usize); }
             if let Some(v) = get_metadata_u32("clip.audio.projection_dim") { projection_dim_override = Some(v as usize); }
+            if let Some(v) = get_metadata_u32("clip.audio.num_mel_bins") { num_mel_bins_override = Some(v as usize); }
 
             let cpu = Device::Cpu;
             let audio_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
@@ -128,6 +131,39 @@ impl AudioEncoder {
             for (k, v) in loaded {
                 raw_weights.insert(k, v.to_dtype(audio_dtype)?);
             }
+
+            // Read audio dimensions from HF sidecar files (`config.json`'s
+            // `audio_config`, `preprocessor_config.json`, `processor_config.json`)
+            // so Safetensors audio checkpoints don't silently rely on hardcoded
+            // per-architecture defaults.
+            let model_dir = if path.is_dir() { Some(path) } else { path.parent() };
+            if let Some(dir) = model_dir {
+                if let Ok(contents) = std::fs::read_to_string(dir.join("config.json")) {
+                    if let Ok(root) = serde_json::from_str::<serde_json::Value>(&contents) {
+                        if let Some(ac) = root.get("audio_config") {
+                            let get_u = |keys: &[&str]| -> Option<usize> {
+                                keys.iter().find_map(|k| ac.get(*k).and_then(|v| v.as_u64())).map(|v| v as usize)
+                            };
+                            if let Some(v) = get_u(&["hidden_size", "d_model"]) { hidden_dim_override = Some(v); }
+                            if let Some(v) = get_u(&["num_hidden_layers", "encoder_layers"]) { num_layers_override = Some(v); }
+                            if let Some(v) = get_u(&["num_attention_heads", "encoder_attention_heads"]) { num_heads_override = Some(v); }
+                            if let Some(v) = get_u(&["output_proj_dims", "projection_dim"]) { projection_dim_override = Some(v); }
+                            if let Some(v) = get_u(&["num_mel_bins", "input_feat_size"]) { num_mel_bins_override = Some(v); }
+                        }
+                    }
+                }
+                for fname in ["preprocessor_config.json", "processor_config.json"] {
+                    let Ok(contents) = std::fs::read_to_string(dir.join(fname)) else { continue };
+                    let Ok(root) = serde_json::from_str::<serde_json::Value>(&contents) else { continue };
+                    let fe = root.get("feature_extractor").unwrap_or(&root);
+                    if num_mel_bins_override.is_none() {
+                        if let Some(v) = fe.get("feature_size").and_then(|v| v.as_u64()) {
+                            num_mel_bins_override = Some(v as usize);
+                        }
+                    }
+                    break;
+                }
+            }
         }
 
         let architecture = detect_architecture(&raw_weights);
@@ -136,10 +172,11 @@ impl AudioEncoder {
         let num_layers = num_layers_override.unwrap_or(default_layers);
         let num_heads = num_heads_override.unwrap_or(default_heads);
         let projection_dim = projection_dim_override.unwrap_or(default_proj);
+        let num_mel_bins = num_mel_bins_override.unwrap_or_else(|| architecture.num_mel_bins());
 
         tracing::info!(
-            "Detected audio encoder architecture: {:?} (hidden_dim={}, num_layers={}, num_heads={})",
-            architecture, hidden_dim, num_layers, num_heads
+            "Detected audio encoder architecture: {:?} (hidden_dim={}, num_layers={}, num_heads={}, mel_bins={})",
+            architecture, hidden_dim, num_layers, num_heads, num_mel_bins
         );
 
         let weights = match architecture {
@@ -154,6 +191,7 @@ impl AudioEncoder {
             num_layers,
             num_heads,
             projection_dim,
+            num_mel_bins,
         })
     }
 

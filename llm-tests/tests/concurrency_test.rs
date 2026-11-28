@@ -81,6 +81,8 @@ impl LlmBackend for DummyConcurrencyBackend {
             arch: "test".to_string(),
             chat_template: None,
             eos_token_str: None,
+            add_bos_token: false,
+            bos_token_id: None,
         })
     }
 

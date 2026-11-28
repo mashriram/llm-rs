@@ -56,6 +56,8 @@ fn mock_meta(arch: &str) -> ModelMeta {
         arch: arch.to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     }
 }
 
