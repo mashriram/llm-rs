@@ -314,6 +314,13 @@ pub struct BatchInput {
     /// (CPU-side sampling)? Rows that don't are reduced to their argmax on
     /// the device and never copied back. Empty = every row is needed.
     pub need_logits: Vec<bool>,
+    /// Per-sequence on-device sampling: `Some(params)` -> the backend draws
+    /// the next token itself (no logits transfer); `None` -> argmax (or the
+    /// raw row when `need_logits` asks for it). Empty = argmax for all.
+    pub sampling: Vec<Option<SampleParams>>,
+    /// Token history per sequence, filled only for rows whose repetition
+    /// penalty is active (empty otherwise).
+    pub penalty_tokens: Vec<Vec<TokenId>>,
 }
 
 /// Output from a single forward pass.

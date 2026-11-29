@@ -244,7 +244,18 @@ impl Scheduler {
             block_tables,
             is_prefill,
             media,
-            need_logits: self.running_queue.iter().map(|s| !is_greedy(&s.sample_params)).collect(),
+            // Every sequence is decided on the device: greedy -> argmax,
+            // otherwise the backend's batched sampler. No logits cross over.
+            need_logits: vec![false; self.running_queue.len()],
+            sampling: self.running_queue.iter()
+                .map(|s| (!is_greedy(&s.sample_params)).then(|| s.sample_params.clone()))
+                .collect(),
+            penalty_tokens: self.running_queue.iter()
+                .map(|s| {
+                    let p = s.sample_params.repetition_penalty;
+                    if p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
+                })
+                .collect(),
         };
 
         // 3. Execute Forward Pass

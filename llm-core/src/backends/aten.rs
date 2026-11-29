@@ -1045,7 +1045,7 @@ impl AtenGraph {
         let name = json_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let stem = name.strip_suffix(".json").unwrap_or(name);
         let wpath = json_path.with_file_name(format!("{stem}.safetensors"));
-        let weights = candle_core::safetensors::load(&wpath, device)
+        let weights = crate::loader::safetensors::load_filtered(&wpath, device, |_| true)
             .map_err(|e| anyhow!("loading graph weights {}: {e}", wpath.display()))?;
         Ok(Self { ir, weights, device: device.clone() })
     }

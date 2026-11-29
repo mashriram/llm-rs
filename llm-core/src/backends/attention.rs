@@ -367,6 +367,8 @@ mod tests {
             is_prefill: vec![true, true],
             media: Vec::new(),
             need_logits: Vec::new(),
+            sampling: Vec::new(),
+            penalty_tokens: Vec::new(),
         };
 
         let mut kv_cache = RawKvCache::new();
@@ -416,6 +418,8 @@ mod tests {
             is_prefill: vec![true],
             media: Vec::new(),
             need_logits: Vec::new(),
+            sampling: Vec::new(),
+            penalty_tokens: Vec::new(),
         };
         let kv_cache = RawKvCache::new();
         let head_dim = 4;

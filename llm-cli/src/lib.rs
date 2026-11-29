@@ -1224,6 +1224,9 @@ pub fn load_candle_backend(
             e
         )
     })?;
+    if std::env::var_os("LLM_DUMP_META").is_some() {
+        eprintln!("[LLM_DUMP_META] {}", serde_json::to_string(&meta).unwrap_or_default());
+    }
     Ok((backend, meta))
 }
 

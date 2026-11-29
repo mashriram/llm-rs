@@ -104,3 +104,56 @@ pub fn load_safetensors(path: &Path) -> Result<SafeTensorsFile> {
         tensor_meta,
     })
 }
+
+/// Load only the tensors whose names pass `keep`, one at a time, from a
+/// memory-mapped `.safetensors` file (or every `.safetensors` file in a
+/// directory).
+///
+/// `candle_core::safetensors::load` reads the WHOLE file into a buffer and
+/// then copies every tensor out of it (peak ~2x the file) - for a 10 GB
+/// checkpoint that is 20 GB of host RAM, three times over when the text,
+/// vision and audio loaders each scan the same file. Here pages are mapped,
+/// each kept tensor is copied once, and nothing else is ever materialized.
+pub fn load_filtered(
+    path: &Path,
+    device: &candle_core::Device,
+    keep: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, candle_core::Tensor>> {
+    let files: Vec<std::path::PathBuf> = if path.is_dir() {
+        let mut v: Vec<_> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+            .collect();
+        v.sort();
+        v
+    } else {
+        vec![path.to_path_buf()]
+    };
+    let mut out = HashMap::new();
+    for f in files {
+        // SAFETY: the file is mapped read-only and not modified while mapped;
+        // every tensor is copied out (`load`) before the mapping is dropped.
+        let st = unsafe { candle_core::safetensors::MmapedSafetensors::new(&f) }
+            .map_err(|e| anyhow!("mmap {}: {e}", f.display()))?;
+        for (name, _) in st.tensors() {
+            if keep(&name) {
+                let t = st.load(&name, device).map_err(|e| anyhow!("{}: tensor {name}: {e}", f.display()))?;
+                out.insert(name, t);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Tensors that belong to a separately loaded multimodal tower/projector
+/// (loaded by `VisionEncoder` / `AudioEncoder` / an exported graph), so the
+/// text-model loader skips them.
+pub fn is_media_tower_tensor(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "vision_tower.", "audio_tower.", "vision_model.", "embed_vision.", "embed_audio.",
+        "multi_modal_projector.", "audio_projector.",
+    ];
+    PARTS.iter().any(|p| name.starts_with(p) || name.contains(&format!(".{p}")))
+        || name.starts_with("visual.")
+}

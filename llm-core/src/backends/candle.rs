@@ -629,7 +629,7 @@ impl CandleBackend {
         self.compute_dtype = DType::F32;
         self.weights.clear();
         for sf in sf_files {
-            let loaded = candle_core::safetensors::load(&sf, &dev)?;
+            let loaded = crate::loader::safetensors::load_filtered(&sf, &dev, |_| true)?;
             self.weights.extend(loaded);
         }
         Ok(dev)
@@ -1651,7 +1651,11 @@ impl LlmBackend for CandleBackend {
                 let loaded = if ct_quant.is_some() || ms_quant.is_some() {
                     crate::loader::compressed_tensors::load_safetensors_supporting_fp8(&sf_file)?
                 } else {
-                    candle_core::safetensors::load(&sf_file, &Device::Cpu)?
+                    // Text model only: multimodal towers are loaded by their
+                    // own encoders, so never materialize them here.
+                    crate::loader::safetensors::load_filtered(&sf_file, &Device::Cpu, |n| {
+                        !crate::loader::safetensors::is_media_tower_tensor(n)
+                    })?
                 };
                 for (name, tensor) in loaded {
                     raw_tensors.insert(name, tensor);
@@ -2122,8 +2126,11 @@ impl LlmBackend for CandleBackend {
                                 simulated_used += tensor_bytes;
                                 self.gpu_cache_bytes.fetch_add(tensor_bytes, std::sync::atomic::Ordering::Relaxed);
                             }
-                            Err(_) => {
-                                // Fallback to CPU if GPU transfer fails
+                            Err(e) => {
+                                // Not silent: a failed upload (usually VRAM
+                                // exhaustion) leaves this tensor host-resident,
+                                // which is correct but slow - say so.
+                                tracing::warn!("weight {name}: GPU upload failed ({e}); keeping it in host RAM (slow path)");
                                 weights.insert(name.clone(), t);
                             }
                         }
@@ -4169,7 +4176,19 @@ impl LlmBackend for CandleBackend {
         };
         // Argmax on the device for every row (NaN-free rows; NaN logits are a
         // model bug surfaced elsewhere); only `num_seqs` ids cross to the host.
-        let next_tokens: Vec<TokenId> = rows.to_dtype(DType::F32)?.argmax(candle_core::D::Minus1)?.to_dtype(DType::U32)?.to_vec1::<u32>()?;
+        let mut next_tokens: Vec<TokenId> = rows.to_dtype(DType::F32)?.argmax(candle_core::D::Minus1)?.to_dtype(DType::U32)?.to_vec1::<u32>()?;
+        // Rows with sampling params are drawn on the device in one batch.
+        let sampled_rows: Vec<usize> = (0..num_seqs).filter(|&i| matches!(batch.sampling.get(i), Some(Some(_)))).collect();
+        if !sampled_rows.is_empty() {
+            let idx = Tensor::from_vec(sampled_rows.iter().map(|&i| i as u32).collect::<Vec<_>>(), sampled_rows.len(), rows.device())?;
+            let sub = rows.index_select(&idx, 0)?;
+            let params: Vec<SampleParams> = sampled_rows.iter().filter_map(|&i| batch.sampling[i].clone()).collect();
+            let hist: Vec<Vec<TokenId>> = sampled_rows.iter().map(|&i| batch.penalty_tokens.get(i).cloned().unwrap_or_default()).collect();
+            let drawn = crate::backends::gpu_sampler::sample_rows(&sub, &params, &hist)?;
+            for (k, &i) in sampled_rows.iter().enumerate() {
+                next_tokens[i] = drawn[k];
+            }
+        }
         // Full rows only for sequences that sample on the host.
         let wanted: Vec<u32> = (0..num_seqs as u32)
             .filter(|&i| batch.need_logits.is_empty() || batch.need_logits.get(i as usize).copied().unwrap_or(true))
@@ -4328,6 +4347,8 @@ mod tests {
             is_prefill: vec![true, true],
             media: Vec::new(),
             need_logits: Vec::new(),
+            sampling: Vec::new(),
+            penalty_tokens: Vec::new(),
         };
 
         let err = backend.forward_pass(&batch).expect_err(
@@ -4350,6 +4371,8 @@ mod tests {
             is_prefill: vec![true, true],
             media: Vec::new(),
             need_logits: Vec::new(),
+            sampling: Vec::new(),
+            penalty_tokens: Vec::new(),
         };
         let err = backend.forward_pass(&batch).expect_err(
             "cu_seqlens with the wrong number of entries must be a hard error"

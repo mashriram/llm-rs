@@ -122,29 +122,13 @@ impl AudioEncoder {
             // Safetensors: load on CPU first and upload ONLY audio tensors to `device`
             // so we never duplicate the full LLM/vision weights in GPU VRAM.
             let cpu = Device::Cpu;
-            let loaded = if path.is_dir() {
-                let mut sfs = HashMap::new();
-                for entry in std::fs::read_dir(path)?.flatten() {
-                    let p = entry.path();
-                    if p.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
-                        let chunk = candle_core::safetensors::load(&p, &cpu)?;
-                        sfs.extend(chunk);
-                    }
-                }
-                sfs
-            } else {
-                candle_core::safetensors::load(path, &cpu)?
+            let is_audio_key = |k: &str| {
+                k.starts_with("a.") || k.contains("audio") || k.contains("conformer") || k.contains("whisper")
             };
+            let loaded = crate::loader::safetensors::load_filtered(path, &cpu, is_audio_key)?;
 
             let audio_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             for (k, v) in loaded {
-                let is_audio_key = k.starts_with("a.")
-                    || k.contains("audio")
-                    || k.contains("conformer")
-                    || k.contains("whisper");
-                if !is_audio_key {
-                    continue;
-                }
                 raw_weights.insert(k, v.to_dtype(audio_dtype)?.to_device(device)?);
             }
 

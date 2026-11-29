@@ -281,30 +281,17 @@ impl VisionEncoder {
             // Load from Safetensors onto CPU first, then upload ONLY vision/projector
             // tensors to `device` so we never duplicate the entire LLM in GPU VRAM.
             let cpu = Device::Cpu;
-            let loaded = if path.is_dir() {
-                let mut sfs = HashMap::new();
-                for entry in std::fs::read_dir(path)?.flatten() {
-                    let p = entry.path();
-                    if p.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
-                        let chunk = candle_core::safetensors::load(&p, &cpu)?;
-                        sfs.extend(chunk);
-                    }
-                }
-                sfs
-            } else {
-                candle_core::safetensors::load(path, &cpu)?
-            };
-
-            let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
-            for (k, v) in loaded {
-                let is_vision_key = k.contains("vision")
+            let is_vision_key = |k: &str| {
+                k.contains("vision")
                     || k.contains("visual")
                     || k.contains("patch_embedding")
                     || k.contains("position_embedding")
-                    || k.contains("multi_modal_projector");
-                if !is_vision_key {
-                    continue;
-                }
+                    || k.contains("multi_modal_projector")
+            };
+            let loaded = crate::loader::safetensors::load_filtered(path, &cpu, is_vision_key)?;
+
+            let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
+            for (k, v) in loaded {
                 raw_weights.insert(k, v.to_dtype(vision_dtype)?.to_device(device)?);
             }
 

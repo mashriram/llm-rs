@@ -42,6 +42,16 @@ struct Args {
     #[arg(long)]
     model_path: String,
 
+    /// Sampling: 0 = greedy. Server-like settings exercise the on-device sampler.
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f32,
+    #[arg(long, default_value_t = 1.0)]
+    top_p: f32,
+    #[arg(long, default_value_t = 0)]
+    top_k: usize,
+    #[arg(long, default_value_t = 1.0)]
+    repetition_penalty: f32,
+
     #[arg(long)]
     tokenizer_path: String,
 
@@ -142,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
             let tokens = prompt_tokens.clone();
             let eos_ids = eos_token_ids.clone();
             let max_new = args.max_new_tokens;
+            let sampling = (args.temperature, args.top_p, args.top_k, args.repetition_penalty);
             let seq_id = next_seq_id;
             next_seq_id += 1;
 
@@ -153,10 +164,10 @@ async fn main() -> anyhow::Result<()> {
                     prompt_tokens: tokens,
                     max_new_tokens: max_new,
                     sample_params: SampleParams {
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        top_k: 0,
-                        repetition_penalty: 1.0,
+                        temperature: sampling.0,
+                        top_p: sampling.1,
+                        top_k: sampling.2,
+                        repetition_penalty: sampling.3,
                         max_new_tokens: max_new,
                     },
                     media: Default::default(),
