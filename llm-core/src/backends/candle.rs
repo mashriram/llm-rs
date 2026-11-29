@@ -1955,19 +1955,28 @@ impl LlmBackend for CandleBackend {
             }
 
             // Weight-driven zero-centered RMSNorm detection (model-agnostic: works
-            // for Gemma 2/3/4, Qwen 3.5, and any future HF architecture that stores
-            // `weight - 1` without checking `is_gemma` or model family names).
-            // Standard 1-centered RMSNorm weights have mean ~1.0; zero-centered
-            // RMSNorm weights have mean near 0.0 (< 0.5). Excludes `linear_attn.norm`
-            // which is always 1-centered.
+            // for Gemma 2/3, Qwen 3.5, and any future HF architecture that stores
+            // `weight - 1` without checking model family names).
+            // Standard 1-centered RMSNorm weights (even small ones like Qwen2-1.5B
+            // with mean ~0.35) are strictly non-negative, whereas zero-centered
+            // `(w - 1)` weights have mean < 0.5 AND negative entries (< -0.05) in
+            // layer 0 or final norm. Excludes `linear_attn.norm` (always 1-centered).
             self.use_neox_rope = true;
-            let zero_centered_norms = cpu_tensors
+            let tensor_min = |key: &str| -> Option<f32> {
+                cpu_tensors
+                    .get(key)
+                    .and_then(|t| t.to_dtype(DType::F32).ok())
+                    .and_then(|t| t.min_all().ok())
+                    .and_then(|t| t.to_scalar::<f32>().ok())
+            };
+            let l0_mean = cpu_tensors
                 .get("model.layers.0.input_layernorm.weight")
                 .and_then(|t| t.to_dtype(DType::F32).ok())
                 .and_then(|t| t.mean_all().ok())
                 .and_then(|t| t.to_scalar::<f32>().ok())
-                .map(|m| m < 0.5)
-                .unwrap_or(false);
+                .unwrap_or(1.0);
+            let has_neg_norm = tensor_min("model.norm.weight").map(|v| v < -0.05).unwrap_or(false);
+            let zero_centered_norms = l0_mean < 0.5 && has_neg_norm;
             if zero_centered_norms {
                 tracing::info!("Detected zero-centered RMSNorm weights from layer 0 stats; baking +1.0 offset once at load time.");
                 for (name, tensor) in cpu_tensors.iter_mut() {
@@ -3356,9 +3365,8 @@ impl LlmBackend for CandleBackend {
                     let out = if active_path.is_none() {
                         // Dummy: (1, 1, embed_dim) so downstream SpliceTensors/
                         // DeepStackFuse are guaranteed no-ops for this request.
-                        let t_emb = ctx.get("text_embeddings")?;
-                        let embed_dim = t_emb.dim(2)?;
-                        Tensor::zeros((1, 1, embed_dim), t_emb.dtype(), t_emb.device())?
+                        let embed_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
+                        Tensor::zeros((1, 1, embed_dim), self.compute_dtype, &self.device)?
                     } else if let Some(ref enc) = self.vision_encoder {
                         let mut cache = self.visual_embeddings.lock();
                         let mut last_path = self.last_image_path.lock();
@@ -3435,9 +3443,8 @@ impl LlmBackend for CandleBackend {
                     // This avoids running the conformer on zero tensors when the prompt is text-only.
                     let out = if active_path.is_none() {
                         // Dummy: (1, 1, embed_dim) so downstream SpliceAudioTensors is a no-op
-                        let t_emb = ctx.get("text_embeddings").or_else(|_| ctx.get("spliced_visual_embeddings"))?;
-                        let embed_dim = t_emb.dim(2)?;
-                        Tensor::zeros((1, 1, embed_dim), t_emb.dtype(), t_emb.device())?
+                        let embed_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
+                        Tensor::zeros((1, 1, embed_dim), self.compute_dtype, &self.device)?
                     } else if let Some(ref enc) = self.audio_encoder {
                         let mut cache = self.audio_embeddings.lock();
                         let mut last_path = self.last_audio_path.lock();
@@ -3462,9 +3469,8 @@ impl LlmBackend for CandleBackend {
                         preloaded.clone()
                     } else {
                         // No encoder and no preloaded — dummy passthrough
-                        let t_emb = ctx.get("text_embeddings").or_else(|_| ctx.get("spliced_visual_embeddings"))?;
-                        let embed_dim = t_emb.dim(2)?;
-                        Tensor::zeros((1, 1, embed_dim), t_emb.dtype(), t_emb.device())?
+                        let embed_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
+                        Tensor::zeros((1, 1, embed_dim), self.compute_dtype, &self.device)?
                     };
                     ctx.insert(output.clone(), out);
                 }
@@ -3660,7 +3666,9 @@ impl LlmBackend for CandleBackend {
                         let out_f32 = qmatmul.forward(&in_flat_f32)?;
                         out_f32.to_dtype(in_flat.dtype())?
                     } else {
-                        let gate_w = self.get_weight(per_layer_input_gate, &mut local_cache)?.to_device(in_t.device())?;
+                        let gate_w = self.get_weight(per_layer_input_gate, &mut local_cache)?
+                            .to_device(in_t.device())?
+                            .to_dtype(in_flat.dtype())?;
                         in_flat.matmul(&gate_w.t()?)?
                     };
 
@@ -3670,7 +3678,12 @@ impl LlmBackend for CandleBackend {
                         HiddenAct::GeLU => gate_input.gelu()?,
                     };
 
-                    let gated = gate_active.broadcast_mul(&ple_slice)?;
+                    let ple_slice_aligned = if ple_slice.dtype() != gate_active.dtype() {
+                        ple_slice.to_dtype(gate_active.dtype())?
+                    } else {
+                        ple_slice
+                    };
+                    let gated = gate_active.broadcast_mul(&ple_slice_aligned)?;
 
                     let qmatmul_proj_opt = if self.explicit_dequantize {
                         None
@@ -3684,7 +3697,9 @@ impl LlmBackend for CandleBackend {
                         let out_f32 = qmatmul.forward(&gated_f32)?;
                         out_f32.to_dtype(gated.dtype())?
                     } else {
-                        let proj_w = self.get_weight(per_layer_projection, &mut local_cache)?.to_device(in_t.device())?;
+                        let proj_w = self.get_weight(per_layer_projection, &mut local_cache)?
+                            .to_device(in_t.device())?
+                            .to_dtype(gated.dtype())?;
                         gated.matmul(&proj_w.t()?)?
                     };
 
