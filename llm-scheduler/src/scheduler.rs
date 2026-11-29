@@ -34,6 +34,18 @@ pub struct ActiveSequence {
     /// Images/audio for the prompt; handed to the backend on the prefill
     /// step only, then dropped (decode never re-splices).
     pub media: std::sync::Arc<MediaInputs>,
+    /// Prompt tokens already prefilled (chunked prefill progress).
+    pub prefill_pos: usize,
+}
+
+/// Prefill tokens processed per step across all prefilling sequences
+/// (chunked prefill), so a long prompt never stalls decoding sequences for
+/// more than one bounded step. `LLM_MAX_PREFILL_TOKENS` overrides.
+fn max_prefill_tokens() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LLM_MAX_PREFILL_TOKENS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(512)
+    })
 }
 
 pub struct Scheduler {
@@ -189,6 +201,7 @@ impl Scheduler {
                     tokens_generated: 0,
                     is_prefill: true,
                     media: std::sync::Arc::new(req.media),
+                    prefill_pos: 0,
                 };
                 self.running_queue.push(active_seq);
             } else {
@@ -215,27 +228,41 @@ impl Scheduler {
         let any_media = self.running_queue.iter().any(|s| s.is_prefill && !s.media.is_empty());
         let no_media = std::sync::Arc::new(MediaInputs::default());
 
+        // Which sequences run this step, and how many tokens each.
+        // (running_queue index, first token, token count, completes prompt)
+        let mut budget = max_prefill_tokens();
+        let mut parts: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(self.running_queue.len());
+        for (qi, seq) in self.running_queue.iter().enumerate() {
+            if !seq.is_prefill {
+                parts.push((qi, seq.token_history.len() - 1, 1, true));
+                continue;
+            }
+            let remaining = seq.token_history.len() - seq.prefill_pos;
+            // Media placeholder runs must not be split across chunks.
+            let take = if !seq.media.is_empty() { remaining } else { remaining.min(budget) };
+            if take == 0 {
+                continue;
+            }
+            budget = budget.saturating_sub(take);
+            parts.push((qi, seq.prefill_pos, take, seq.prefill_pos + take == seq.token_history.len()));
+        }
+
         let mut curr_offset = 0;
-        for seq in &self.running_queue {
+        for &(qi, start, len, _) in &parts {
+            let seq = &self.running_queue[qi];
             seq_ids.push(seq.seq_id);
             block_tables.push(seq.block_table.clone());
             is_prefill.push(seq.is_prefill);
             if any_media {
                 media.push(if seq.is_prefill { seq.media.clone() } else { no_media.clone() });
             }
-
-            if seq.is_prefill {
-                // Prefill: process all prompt tokens
-                token_ids.extend_from_slice(&seq.token_history);
-                curr_offset += seq.token_history.len() as u32;
-            } else {
-                // Decode: process only the last generated token
-                let last_token = *seq.token_history.last().ok_or_else(|| anyhow!("Empty token history"))?;
-                token_ids.push(last_token);
-                curr_offset += 1;
-            }
+            token_ids.extend_from_slice(&seq.token_history[start..start + len]);
+            curr_offset += len as u32;
             cu_seqlens.push(curr_offset);
         }
+        let in_batch: Vec<&ActiveSequence> = parts.iter().map(|p| &self.running_queue[p.0]).collect();
+        let chunk_state: HashMap<SeqId, (usize, bool)> =
+            parts.iter().map(|&(qi, _, len, done)| (self.running_queue[qi].seq_id, (len, done))).collect();
 
         let batch_input = BatchInput {
             seq_ids,
@@ -246,11 +273,11 @@ impl Scheduler {
             media,
             // Every sequence is decided on the device: greedy -> argmax,
             // otherwise the backend's batched sampler. No logits cross over.
-            need_logits: vec![false; self.running_queue.len()],
-            sampling: self.running_queue.iter()
+            need_logits: vec![false; in_batch.len()],
+            sampling: in_batch.iter()
                 .map(|s| (!is_greedy(&s.sample_params)).then(|| s.sample_params.clone()))
                 .collect(),
-            penalty_tokens: self.running_queue.iter()
+            penalty_tokens: in_batch.iter()
                 .map(|s| {
                     let p = s.sample_params.repetition_penalty;
                     if p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
@@ -278,6 +305,14 @@ impl Scheduler {
             // Find the active sequence in our running queue
             let Some(&pos) = index.get(seq_id) else { continue };
             let seq = &mut self.running_queue[pos];
+            // Mid-prompt chunk: KV for these tokens is now cached; nothing
+            // to sample until the prompt's last chunk has run.
+            if let Some(&(len, done)) = chunk_state.get(seq_id) {
+                if !done {
+                    seq.prefill_pos += len;
+                    continue;
+                }
+            }
 
             // Sampling (or any other per-sequence post-processing) failing
             // for ONE sequence must never take down every other concurrent
