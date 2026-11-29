@@ -333,11 +333,31 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // `tokenizer_config.json`, a sibling file this function doesn't
     // otherwise read.
     let bos_token_id = lookup("bos_token_id").and_then(|v| v.as_u64()).map(|v| v as u32);
-    let add_bos_token = path.parent()
+    let tokenizer_config = path.parent()
         .and_then(|dir| std::fs::read_to_string(dir.join("tokenizer_config.json")).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    // The model's own chat template: `tokenizer_config.json` `chat_template`
+    // (string, or HF's list of `{name, template}` - "default" preferred), else
+    // the `chat_template.jinja` sidecar newer checkpoints ship.
+    let chat_template = tokenizer_config.as_ref()
+        .and_then(|tc| tc.get("chat_template"))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(items) => {
+                let pick = items.iter().find(|i| i.get("name").and_then(|n| n.as_str()) == Some("default"))
+                    .or_else(|| items.first());
+                pick.and_then(|i| i.get("template")).and_then(|t| t.as_str()).map(str::to_string)
+            }
+            _ => None,
+        })
+        .or_else(|| path.parent().and_then(|d| std::fs::read_to_string(d.join("chat_template.jinja")).ok()))
+        .filter(|t| !t.trim().is_empty());
+    // Prepend BOS when the tokenizer says so, or - when it says nothing - when
+    // the model's own chat template opens with `bos_token` (HF renders it as
+    // text; our renderer leaves it empty and prepends the id instead).
+    let add_bos_token = tokenizer_config.as_ref()
         .and_then(|v| v.get("add_bos_token").and_then(|b| b.as_bool()))
-        .unwrap_or(false);
+        .unwrap_or_else(|| chat_template.as_deref().map(|t| t.contains("bos_token")).unwrap_or(false));
     let embed_scale = lookup("embedding_multiplier")
         .and_then(|v| v.as_f64())
         .map(|v| v as f32)
@@ -424,7 +444,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         num_experts_per_tok,
         norm_topk_prob,
         arch: model_type.to_string(),
-        chat_template: None,  // Will be populated from tokenizer_config.json in candle.rs
+        chat_template,
         eos_token_str: if is_gemma { Some("<end_of_turn>".to_string()) } else { None },
         add_bos_token,
         bos_token_id,

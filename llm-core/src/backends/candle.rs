@@ -2500,21 +2500,44 @@ impl LlmBackend for CandleBackend {
         // placeholder runs from these numbers, so they can never drift from
         // what the encoder actually emits (projector merges, pooling,
         // multi-layer concat, conv subsampling - whatever the model does).
+        //
+        // An encoder that cannot run its probe is DISABLED, not fatal: the
+        // text model still serves, `*_token_count` stays None, and any request
+        // that attaches that media type gets an explicit "this model does not
+        // accept image/audio input" error (see `media::check_placeholders`).
         if let Some(enc) = self.vision_encoder.as_ref() {
-            let px = Tensor::zeros((1, 3, enc.image_size, enc.image_size), self.compute_dtype, &dev)?;
-            let n = enc.encode(&px).context("vision encoder failed on a probe image")?.dim(1)?;
-            println!("  [mmproj] one image = {n} embeddings");
-            meta.image_token_count = Some(n);
+            let probe = Tensor::zeros((1, 3, enc.image_size, enc.image_size), self.compute_dtype, &dev)
+                .map_err(anyhow::Error::from)
+                .and_then(|px| enc.encode(&px))
+                .and_then(|t| Ok(t.dim(1)?));
+            match probe {
+                Ok(n) => {
+                    println!("  [mmproj] one image = {n} embeddings");
+                    meta.image_token_count = Some(n);
+                }
+                Err(e) => {
+                    tracing::warn!("vision encoder failed its load-time probe; image input DISABLED: {e:#}");
+                    println!("  [mmproj] vision encoder DISABLED (probe failed: {e:#})");
+                    self.vision_encoder = None;
+                }
+            }
         }
         if let Some(enc) = self.audio_encoder.as_ref() {
             let wav = crate::types::MediaSource::Bytes(silent_wav_16k(16_000).into());
-            let (mel, valid) = crate::backends::audio::load_audio(&wav, &dev, enc.architecture)
-                .context("audio front-end failed on a probe clip")?;
-            let n = enc.encode(&mel.to_dtype(self.compute_dtype)?, valid)
-                .context("audio encoder failed on a probe clip")?
-                .dim(1)?;
-            println!("  [mmproj] one audio clip = {n} embeddings");
-            meta.audio_token_count = Some(n);
+            let probe = crate::backends::audio::load_audio(&wav, &dev, enc.architecture)
+                .and_then(|(mel, valid)| enc.encode(&mel.to_dtype(self.compute_dtype)?, valid))
+                .and_then(|t| Ok(t.dim(1)?));
+            match probe {
+                Ok(n) => {
+                    println!("  [mmproj] one audio clip = {n} embeddings");
+                    meta.audio_token_count = Some(n);
+                }
+                Err(e) => {
+                    tracing::warn!("audio encoder failed its load-time probe; audio input DISABLED: {e:#}");
+                    println!("  [mmproj] audio encoder DISABLED (probe failed: {e:#})");
+                    self.audio_encoder = None;
+                }
+            }
         }
         if meta.image_token_count.is_some() || meta.audio_token_count.is_some() {
             self.meta = Some(meta.clone());
