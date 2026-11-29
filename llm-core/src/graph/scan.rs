@@ -39,10 +39,16 @@ pub struct LayerTensors {
     pub ssm_beta: Option<String>,
     pub ssm_norm: Option<String>,
     pub ssm_out: Option<String>,
+    // Mamba-2 SSM layer weights (e.g. Nemotron-3-Nano / Nemotron-H)
+    pub ssm_in: Option<String>,
+    pub ssm_d: Option<String>,
+    pub ssm_conv1d_bias: Option<String>,
     // Sparse Mixture-of-Experts weights (Mixtral, Qwen2/3-MoE, DeepSeek, Llama-4, Gemma-4 MoE)
     pub moe_router: Option<String>,
     pub moe_experts: std::collections::BTreeMap<usize, (Option<String>, Option<String>, Option<String>)>,
+    pub moe_packed_experts: (Option<String>, Option<String>, Option<String>),
     pub moe_shared_expert: (Option<String>, Option<String>, Option<String>),
+    pub moe_shared_expert_gate: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,9 +206,14 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         ssm_beta: None,
                         ssm_norm: None,
                         ssm_out: None,
+                        ssm_in: None,
+                        ssm_d: None,
+                        ssm_conv1d_bias: None,
                         moe_router: None,
                         moe_experts: std::collections::BTreeMap::new(),
+                        moe_packed_experts: (None, None, None),
                         moe_shared_expert: (None, None, None),
+                        moe_shared_expert_gate: None,
                     });
                     
                     match suffix {
@@ -268,19 +279,26 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         "layer_output_scale.weight" => layer.layer_output_scale = Some(name.clone()),
                         "attn_qkv.weight" | "linear_attn.in_proj_qkv.weight" => layer.attn_qkv = Some(name.clone()),
                         "attn_gate.weight" | "linear_attn.in_proj_z.weight" => layer.attn_gate = Some(name.clone()),
-                        "ssm_conv1d.weight" | "linear_attn.conv1d.weight" => layer.ssm_conv1d = Some(name.clone()),
-                        "ssm_a" | "linear_attn.A_log" => layer.ssm_a = Some(name.clone()),
-                        "ssm_dt.bias" | "linear_attn.dt_bias" => layer.ssm_dt_bias = Some(name.clone()),
+                        "ssm_conv1d.weight" | "linear_attn.conv1d.weight" | "mixer.conv1d.weight" => layer.ssm_conv1d = Some(name.clone()),
+                        "ssm_conv1d.bias" | "mixer.conv1d.bias" => layer.ssm_conv1d_bias = Some(name.clone()),
+                        "ssm_a" | "linear_attn.A_log" | "mixer.A_log" => layer.ssm_a = Some(name.clone()),
+                        "ssm_d" | "mixer.D" => layer.ssm_d = Some(name.clone()),
+                        "ssm_dt.bias" | "linear_attn.dt_bias" | "mixer.dt_bias" => layer.ssm_dt_bias = Some(name.clone()),
+                        "ssm_in.weight" | "mixer.in_proj.weight" => layer.ssm_in = Some(name.clone()),
                         "ssm_alpha.weight" | "linear_attn.in_proj_a.weight" => layer.ssm_alpha = Some(name.clone()),
                         "ssm_beta.weight" | "linear_attn.in_proj_b.weight" => layer.ssm_beta = Some(name.clone()),
-                        "ssm_norm.weight" | "linear_attn.norm.weight" => layer.ssm_norm = Some(name.clone()),
-                        "ssm_out.weight" | "linear_attn.out_proj.weight" => layer.ssm_out = Some(name.clone()),
+                        "ssm_norm.weight" | "linear_attn.norm.weight" | "mixer.norm.weight" => layer.ssm_norm = Some(name.clone()),
+                        "ssm_out.weight" | "linear_attn.out_proj.weight" | "mixer.out_proj.weight" => layer.ssm_out = Some(name.clone()),
                         "mlp.gate.weight" | "block_sparse_moe.gate.weight" | "ffn_gate_inp.weight" => {
                             layer.moe_router = Some(name.clone());
                         }
-                        "mlp.shared_expert.gate_proj.weight" => layer.moe_shared_expert.0 = Some(name.clone()),
-                        "mlp.shared_expert.up_proj.weight" => layer.moe_shared_expert.1 = Some(name.clone()),
-                        "mlp.shared_expert.down_proj.weight" => layer.moe_shared_expert.2 = Some(name.clone()),
+                        "ffn_gate_exps.weight" => layer.moe_packed_experts.0 = Some(name.clone()),
+                        "ffn_up_exps.weight" => layer.moe_packed_experts.1 = Some(name.clone()),
+                        "ffn_down_exps.weight" => layer.moe_packed_experts.2 = Some(name.clone()),
+                        "mlp.shared_expert.gate_proj.weight" | "ffn_gate_shexp.weight" => layer.moe_shared_expert.0 = Some(name.clone()),
+                        "mlp.shared_expert.up_proj.weight" | "ffn_up_shexp.weight" => layer.moe_shared_expert.1 = Some(name.clone()),
+                        "mlp.shared_expert.down_proj.weight" | "ffn_down_shexp.weight" => layer.moe_shared_expert.2 = Some(name.clone()),
+                        "mlp.shared_expert_gate.weight" | "ffn_gate_inp_shexp.weight" => layer.moe_shared_expert_gate = Some(name.clone()),
                         _ => {
                             // Parse per-expert MoE weights:
                             //   mlp.experts.<id>.{gate_proj,up_proj,down_proj}.weight

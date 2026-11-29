@@ -462,9 +462,14 @@ fn test_graph_builder_gemma4_ple() {
             ssm_beta: None,
             ssm_norm: None,
             ssm_out: None,
+            ssm_in: None,
+            ssm_d: None,
+            ssm_conv1d_bias: None,
             moe_router: None,
             moe_experts: std::collections::BTreeMap::new(),
+            moe_packed_experts: (None, None, None),
             moe_shared_expert: (None, None, None),
+            moe_shared_expert_gate: None,
         }
     ];
 

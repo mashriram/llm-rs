@@ -145,11 +145,28 @@ pub enum Operator {
         eps: f32,
         output: String,
     },
+    /// Mamba-2 State Space Duality (SSD) recurrent mixer (e.g. Nemotron-3-Nano / Nemotron-H).
+    Mamba2 {
+        input: String,
+        ssm_in_weight: String,
+        conv1d_weight: String,
+        conv1d_bias: Option<String>,
+        ssm_a: String,
+        ssm_d: String,
+        dt_bias: Option<String>,
+        norm_weight: String,
+        out_weight: String,
+        layer_idx: usize,
+        eps: f32,
+        output: String,
+    },
     /// Sparse Mixture-of-Experts block (Mixtral, Qwen2/3-MoE, DeepSeek, Llama-4, Gemma-4 MoE).
     MoE {
         input: String,
         router_weight: String,
         experts: Vec<crate::backends::moe::MoeExpertWeights>,
+        #[serde(default)]
+        packed_experts: Option<crate::backends::moe::PackedMoeExperts>,
         shared_expert: Option<crate::backends::moe::MoeExpertWeights>,
         top_k: usize,
         norm_topk_prob: bool,
@@ -270,6 +287,7 @@ impl Operator {
             | Operator::TensorScale { input, .. }
             | Operator::ExtractQGate { input, .. }
             | Operator::GatedDeltaNet { input, .. }
+            | Operator::Mamba2 { input, .. }
             | Operator::MoE { input, .. }
             | Operator::LayerNorm { input, .. }
             | Operator::GroupNorm { input, .. }
@@ -329,6 +347,7 @@ impl Operator {
             | Operator::PleInput { output, .. }
             | Operator::PleLayer { output, .. }
             | Operator::GatedDeltaNet { output, .. }
+            | Operator::Mamba2 { output, .. }
             | Operator::MoE { output, .. }
             | Operator::LayerNorm { output, .. }
             | Operator::GroupNorm { output, .. }

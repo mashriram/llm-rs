@@ -281,26 +281,140 @@ def inspect_safetensors_headers(model_dir: Path) -> List[str]:
     return names
 
 
+def build_timesfm_ir(cfg: Dict[str, Any], tensor_names: List[str], num_patches: int = 4) -> Dict[str, Any]:
+    """Emit a validated llm-rs Graph IR (`graph.ir.json`) for TimesFM 2.0/2.5
+    directly from `config.json` + SafeTensors keys (zero PyTorch dependency).
+
+    Input tensor: `patches` of shape `[1, num_patches, 2 * patch_length]`
+      (concatenated normalized values and binary mask per patch).
+    Output tensors:
+      - `point_forecast`: `[1, num_patches, horizon_length * (1 + len(quantiles))]`
+      - `quantile_forecast`: `[1, num_patches, quantile_horizon_length * len(quantiles)]`
+    """
+    n_layers = int(cfg.get("num_hidden_layers", 20))
+    hidden = int(cfg.get("hidden_size", 1280))
+    n_heads = int(cfg.get("num_attention_heads", 16))
+    head_dim = int(cfg.get("head_dim", hidden // n_heads))
+    eps = float(cfg.get("rms_norm_eps", 1e-6))
+    tset = set(tensor_names)
+
+    ops: List[Dict[str, Any]] = []
+
+    def add_resblock(prefix: str, inp: str, out: str) -> None:
+        h_bias = f"{prefix}.hidden_layer.bias" if f"{prefix}.hidden_layer.bias" in tset else None
+        o_bias = f"{prefix}.output_layer.bias" if f"{prefix}.output_layer.bias" in tset else None
+        r_bias = f"{prefix}.residual_layer.bias" if f"{prefix}.residual_layer.bias" in tset else None
+        ops.append({"op": "MatMul", "input": inp, "weight": f"{prefix}.hidden_layer.weight", "bias": h_bias, "output": f"{prefix}_h"})
+        ops.append({"op": "Activation", "input": f"{prefix}_h", "output": f"{prefix}_act", "act": "SiLU"})
+        ops.append({"op": "MatMul", "input": f"{prefix}_act", "weight": f"{prefix}.output_layer.weight", "bias": o_bias, "output": f"{prefix}_main"})
+        ops.append({"op": "MatMul", "input": inp, "weight": f"{prefix}.residual_layer.weight", "bias": r_bias, "output": f"{prefix}_res"})
+        ops.append({"op": "Add", "lhs": f"{prefix}_main", "rhs": f"{prefix}_res", "output": out})
+
+    # 1. Patch input residual block
+    add_resblock("tokenizer", "patches", "h_0")
+    cur = "h_0"
+
+    # 2. Stacked causal Transformer layers
+    for i in range(n_layers):
+        p = f"stacked_xf.{i}"
+        ops.append({"op": "RMSNorm", "input": cur, "weight": f"{p}.pre_attn_ln.scale", "output": f"l{i}_anorm", "eps": eps})
+        ops.append({"op": "MatMul", "input": f"l{i}_anorm", "weight": f"{p}.attn.qkv_proj.weight", "bias": None, "output": f"l{i}_qkv"})
+        ops.append({"op": "Slice", "input": f"l{i}_qkv", "dim": 2, "start": 0, "len": hidden, "output": f"l{i}_q_flat"})
+        ops.append({"op": "Slice", "input": f"l{i}_qkv", "dim": 2, "start": hidden, "len": hidden, "output": f"l{i}_k_flat"})
+        ops.append({"op": "Slice", "input": f"l{i}_qkv", "dim": 2, "start": 2 * hidden, "len": hidden, "output": f"l{i}_v_flat"})
+        for tag in ("q", "k", "v"):
+            ops.append({"op": "Reshape", "input": f"l{i}_{tag}_flat", "shape": [1, num_patches, n_heads, head_dim], "output": f"l{i}_{tag}_4d"})
+        if f"{p}.attn.query_ln.scale" in tset:
+            ops.append({"op": "RMSNorm", "input": f"l{i}_q_4d", "weight": f"{p}.attn.query_ln.scale", "output": f"l{i}_q_ln", "eps": eps})
+            q_ref = f"l{i}_q_ln"
+        else:
+            q_ref = f"l{i}_q_4d"
+        if f"{p}.attn.key_ln.scale" in tset:
+            ops.append({"op": "RMSNorm", "input": f"l{i}_k_4d", "weight": f"{p}.attn.key_ln.scale", "output": f"l{i}_k_ln", "eps": eps})
+            k_ref = f"l{i}_k_ln"
+        else:
+            k_ref = f"l{i}_k_4d"
+        ops.append({"op": "Permute", "input": q_ref, "dims": [0, 2, 1, 3], "output": f"l{i}_q_h"})
+        ops.append({"op": "Permute", "input": k_ref, "dims": [0, 2, 1, 3], "output": f"l{i}_k_h"})
+        ops.append({"op": "Permute", "input": f"l{i}_v_4d", "dims": [0, 2, 1, 3], "output": f"l{i}_v_h"})
+        ops.append({
+            "op": "ScaledDotProductAttention",
+            "q": f"l{i}_q_h",
+            "k": f"l{i}_k_h",
+            "v": f"l{i}_v_h",
+            "scale": None,
+            "is_causal": True,
+            "output": f"l{i}_attn_h",
+        })
+        ops.append({"op": "Permute", "input": f"l{i}_attn_h", "dims": [0, 2, 1, 3], "output": f"l{i}_attn_4d"})
+        ops.append({"op": "Reshape", "input": f"l{i}_attn_4d", "shape": [1, num_patches, hidden], "output": f"l{i}_attn_flat"})
+        ops.append({"op": "MatMul", "input": f"l{i}_attn_flat", "weight": f"{p}.attn.out.weight", "bias": None, "output": f"l{i}_o"})
+        if f"{p}.post_attn_ln.scale" in tset:
+            ops.append({"op": "RMSNorm", "input": f"l{i}_o", "weight": f"{p}.post_attn_ln.scale", "output": f"l{i}_o_n", "eps": eps})
+            o_ref = f"l{i}_o_n"
+        else:
+            o_ref = f"l{i}_o"
+        ops.append({"op": "Add", "lhs": cur, "rhs": o_ref, "output": f"l{i}_post_attn"})
+        ops.append({"op": "RMSNorm", "input": f"l{i}_post_attn", "weight": f"{p}.pre_ff_ln.scale", "output": f"l{i}_fnorm", "eps": eps})
+        ops.append({"op": "MatMul", "input": f"l{i}_fnorm", "weight": f"{p}.ff0.weight", "bias": None, "output": f"l{i}_ff0"})
+        ops.append({"op": "Relu", "input": f"l{i}_ff0", "output": f"l{i}_ff_act"})
+        ops.append({"op": "MatMul", "input": f"l{i}_ff_act", "weight": f"{p}.ff1.weight", "bias": None, "output": f"l{i}_ff1"})
+        if f"{p}.post_ff_ln.scale" in tset:
+            ops.append({"op": "RMSNorm", "input": f"l{i}_ff1", "weight": f"{p}.post_ff_ln.scale", "output": f"l{i}_ff_n", "eps": eps})
+            ff_ref = f"l{i}_ff_n"
+        else:
+            ff_ref = f"l{i}_ff1"
+        ops.append({"op": "Add", "lhs": f"l{i}_post_attn", "rhs": ff_ref, "output": f"h_{i + 1}"})
+        cur = f"h_{i + 1}"
+
+    # 3. Output projection residual blocks (point + quantiles)
+    add_resblock("output_projection_point", cur, "point_forecast")
+    outputs = ["point_forecast"]
+    if "output_projection_quantiles.hidden_layer.weight" in tset:
+        add_resblock("output_projection_quantiles", cur, "quantile_forecast")
+        outputs.append("quantile_forecast")
+
+    return {
+        "version": GRAPH_IR_VERSION,
+        "model_type": "timesfm",
+        "task": "forecast",
+        "inputs": ["patches"],
+        "outputs": outputs,
+        "graph": {"ops": ops},
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Export HF/PyTorch model to llm-rs graph.ir.json")
     ap.add_argument("--model", required=True, help="Local HF model directory or Hugging Face repo ID")
     ap.add_argument("--output", help="Output path (default: <model>/graph.ir.json)")
     ap.add_argument("--task", default="causal_lm", choices=["causal_lm", "encoder", "forecast", "diffusion"])
     ap.add_argument("--inspect-only", action="store_true", help="Inspect SafeTensors & config.json without PyTorch")
+    ap.add_argument("--from-safetensors", action="store_true", help="Emit graph.ir.json directly from config.json + SafeTensors without PyTorch")
+    ap.add_argument("--num-patches", type=int, default=4, help="Patch count for TimesFM IR export (default: 4)")
     args = ap.parse_args()
 
     model_path = Path(args.model)
     out_path = Path(args.output) if args.output else (model_path / "graph.ir.json" if model_path.is_dir() else Path("graph.ir.json"))
 
-    if args.inspect_only:
+    if args.inspect_only or args.from_safetensors:
         if not model_path.is_dir():
             print(f"Error: {model_path} is not a local directory", file=sys.stderr)
             return 1
         names = inspect_safetensors_headers(model_path)
         cfg_path = model_path / "config.json"
         cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-        print(f"Model type: {cfg.get('model_type', 'unknown')} | SafeTensors keys: {len(names)}")
-        return 0
+        mtype = cfg.get("model_type", "unknown")
+        if args.inspect_only:
+            print(f"Model type: {mtype} | SafeTensors keys: {len(names)}")
+            return 0
+        if mtype == "timesfm":
+            ir = build_timesfm_ir(cfg, names, num_patches=args.num_patches)
+            out_path.write_text(json.dumps(ir, indent=2))
+            print(f"Wrote TimesFM Graph IR to {out_path} ({len(ir['graph']['ops'])} operators)")
+            return 0
+        print(f"Zero-dependency SafeTensors IR emission not yet implemented for model_type='{mtype}'; use FX trace with PyTorch.", file=sys.stderr)
+        return 1
 
     try:
         import torch

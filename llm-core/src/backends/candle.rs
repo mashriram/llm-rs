@@ -563,6 +563,7 @@ impl CandleBackend {
                     let y = match act {
                         HiddenAct::SiLU => candle_nn::ops::silu(&x)?,
                         HiddenAct::GeLU => x.gelu()?,
+                        HiddenAct::ReLU2 => x.relu()?.sqr()?,
                     };
                     activations.insert(output.clone(), y);
                 }
@@ -598,6 +599,41 @@ impl CandleBackend {
             out_map.insert(name.clone(), t);
         }
         Ok(out_map)
+    }
+
+    /// Load raw `.safetensors` weights from `model_dir` onto the best available
+    /// hardware device (CUDA / Metal / CPU via `HardwareProfile`) for stateless
+    /// `execute_ir_graph` execution (TimesFM, Diffusion, Encoders, etc.).
+    pub fn load_safetensors_weights_for_ir(&mut self, model_dir: &Path) -> Result<Device> {
+        let mut sf_files = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in std::fs::read_dir(model_dir)?.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                total_bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                sf_files.push(p);
+            }
+        }
+        if sf_files.is_empty() {
+            return Err(anyhow!("No .safetensors files found in {}", model_dir.display()));
+        }
+        sf_files.sort();
+        let profile = crate::profile::HardwareProfile::get();
+        let target = profile.choose_device(total_bytes)
+            .map_err(|e| anyhow!("Refusing to load IR weights: {e}"))?;
+        let dev = match target {
+            crate::profile::BackendChoice::Cuda => Device::new_cuda(0)?,
+            crate::profile::BackendChoice::Metal => Device::new_metal(0)?,
+            crate::profile::BackendChoice::Cpu => Device::Cpu,
+        };
+        self.device = dev.clone();
+        self.compute_dtype = DType::F32;
+        self.weights.clear();
+        for sf in sf_files {
+            let loaded = candle_core::safetensors::load(&sf, &dev)?;
+            self.weights.extend(loaded);
+        }
+        Ok(dev)
     }
 
     /// Model-agnostic and hardware-agnostic causal mask caching to eliminate
@@ -720,7 +756,7 @@ fn profile_operator_category(op: &Operator) -> &'static str {
         Operator::MatMul { .. } | Operator::MoE { .. }
         | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
         Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. }
-        | Operator::ScaledDotProductAttention { .. } => "attention",
+        | Operator::Mamba2 { .. } | Operator::ScaledDotProductAttention { .. } => "attention",
         Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } => "norm",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
         Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. }
@@ -989,13 +1025,31 @@ impl LlmBackend for CandleBackend {
             let hidden_dim = meta_u32_agnostic(&model.metadata, "embedding_length")
                 .ok_or_else(|| anyhow!("Missing embedding_length in GGUF metadata"))? as usize;
 
+            let first_nonzero_u32_array = |suffix: &str| -> Option<u32> {
+                let key = find_meta_key(&model.metadata, suffix)?;
+                match model.metadata.get(&key)? {
+                    candle_core::quantized::gguf_file::Value::Array(arr) => arr.iter().find_map(|v| {
+                        let n = match v {
+                            candle_core::quantized::gguf_file::Value::U32(x) => *x,
+                            candle_core::quantized::gguf_file::Value::I32(x) if *x > 0 => *x as u32,
+                            candle_core::quantized::gguf_file::Value::U64(x) => *x as u32,
+                            _ => 0,
+                        };
+                        if n > 0 { Some(n) } else { None }
+                    }),
+                    _ => None,
+                }
+            };
+
             let intermediate_dim = meta_u32_agnostic(&model.metadata, "feed_forward_length")
+                .or_else(|| first_nonzero_u32_array("feed_forward_length"))
                 .ok_or_else(|| anyhow!("Missing feed_forward_length in GGUF metadata"))? as usize;
 
             let n_heads = meta_u32_agnostic(&model.metadata, "attention.head_count")
                 .ok_or_else(|| anyhow!("Missing head_count in GGUF metadata"))? as usize;
 
             let n_kv_heads = meta_u32_agnostic(&model.metadata, "attention.head_count_kv")
+                .or_else(|| first_nonzero_u32_array("attention.head_count_kv"))
                 .unwrap_or(n_heads as u32) as usize;
 
             let max_seq_len = meta_u32_agnostic(&model.metadata, "context_length")
@@ -1080,7 +1134,8 @@ impl LlmBackend for CandleBackend {
                     || name_lower.contains("rotors")
                     || name_lower.contains("rot")
                     || name_lower.contains("ssm_conv1d")
-                    || name_lower.ends_with("ssm_a");
+                    || name_lower.ends_with("ssm_a")
+                    || name_lower.ends_with("ssm_d");
                 let mut fit_in_vram = false;
                 if is_non_matmul && !name_lower.contains("freq") && !name_lower.contains("rot") && !is_per_layer_embd && !self.device.is_cpu() {
                     if let Some(info) = model.tensor_infos.get(name) {
@@ -1227,10 +1282,10 @@ impl LlmBackend for CandleBackend {
                 .and_then(|k| model.metadata.get(&k))
                 .and_then(|v| if let candle_core::quantized::gguf_file::Value::String(s) = v { Some(s.to_lowercase()) } else { None });
             let hidden_act = match feed_forward_type.as_deref() {
+                Some(s) if s.contains("relu2") || s.contains("relu_sq") => HiddenAct::ReLU2,
                 Some(s) if s.contains("gelu") => HiddenAct::GeLU,
                 Some(s) if s.contains("silu") || s.contains("swiglu") => HiddenAct::SiLU,
-                // Fallback: Gemma family uses GeLU, everything else (LLaMA/Qwen/Mistral) uses SiLU.
-                _ => if is_gemma { HiddenAct::GeLU } else { HiddenAct::SiLU },
+                _ => if arch == "nemotron_h" { HiddenAct::ReLU2 } else if is_gemma { HiddenAct::GeLU } else { HiddenAct::SiLU },
             };
 
             let embed_scale = meta_f32_agnostic(&model.metadata, "embedding_scale")
@@ -1246,7 +1301,9 @@ impl LlmBackend for CandleBackend {
                 .map(|v| 1.0 / v);
             let num_experts_per_tok = meta_u32_agnostic(&model.metadata, "expert_used_count")
                 .map(|v| v as usize);
-            let norm_topk_prob = true;
+            // Qwen1.5-MoE / Qwen2-MoE GGUF uses raw softmax top-k weights (unnormalized)
+            // alongside its sigmoid-gated shared expert; Mixtral/others renormalize top-k.
+            let norm_topk_prob = arch != "qwen2moe";
 
             // Model-agnostic chat template - loaded directly from GGUF metadata,
             // falling back to sibling HF sidecar files (`tokenizer_config.json`,
@@ -2309,7 +2366,8 @@ impl LlmBackend for CandleBackend {
                             || name_lower.contains("rotors")
                             || name_lower.contains("rot")
                             || name_lower.contains("ssm_conv1d")
-                            || name_lower.ends_with("ssm_a");
+                            || name_lower.ends_with("ssm_a")
+                            || name_lower.ends_with("ssm_d");
 
                         if is_non_matmul {
                             let target_dev = qt.device().clone();
@@ -3298,6 +3356,7 @@ impl LlmBackend for CandleBackend {
                     let out = match act {
                         HiddenAct::SiLU => (&in_t * &candle_nn::ops::sigmoid(&in_t)?)?,
                         HiddenAct::GeLU => in_t.gelu()?,
+                        HiddenAct::ReLU2 => in_t.relu()?.sqr()?,
                     };
                     ctx.insert(output.clone(), out);
                 }
@@ -3676,6 +3735,7 @@ impl LlmBackend for CandleBackend {
                     let gate_active = match act_fn {
                         HiddenAct::SiLU => (&gate_input * &candle_nn::ops::sigmoid(&gate_input)?)?,
                         HiddenAct::GeLU => gate_input.gelu()?,
+                        HiddenAct::ReLU2 => gate_input.relu()?.sqr()?,
                     };
 
                     let ple_slice_aligned = if ple_slice.dtype() != gate_active.dtype() {
@@ -3794,26 +3854,41 @@ impl LlmBackend for CandleBackend {
                     )?;
                     ctx.insert(output.clone(), out);
                 }
-                Operator::MoE {
+                Operator::Mamba2 {
                     input,
-                    router_weight,
-                    experts,
-                    shared_expert,
-                    top_k,
-                    norm_topk_prob,
-                    act,
+                    ssm_in_weight,
+                    conv1d_weight,
+                    conv1d_bias,
+                    ssm_a,
+                    ssm_d,
+                    dt_bias,
+                    norm_weight,
+                    out_weight,
+                    layer_idx,
+                    eps,
                     output,
                 } => {
                     let in_t = ctx.get(input)?;
-                    let out = crate::backends::moe::run_moe(
-                        &in_t,
-                        router_weight,
-                        experts,
-                        shared_expert.as_ref(),
-                        *top_k,
-                        *norm_topk_prob,
-                        *act,
-                        |x, w_name| {
+                    let out = crate::backends::mamba2::run_mamba2(
+                        crate::backends::mamba2::Mamba2Params {
+                            in_t: &in_t,
+                            ssm_in_weight,
+                            conv1d_weight,
+                            conv1d_bias: conv1d_bias.as_deref(),
+                            ssm_a,
+                            ssm_d,
+                            dt_bias: dt_bias.as_deref(),
+                            norm_weight,
+                            out_weight,
+                            layer_idx: *layer_idx,
+                            eps: *eps,
+                            seq_ids: &batch.seq_ids,
+                            cu_seqlens: &batch.cu_seqlens,
+                        },
+                        &self.ssm_conv_state,
+                        &self.ssm_recurrent_state,
+                        &mut local_cache,
+                        |x, w_name, lc| {
                             let qm_opt = if self.explicit_dequantize {
                                 None
                             } else {
@@ -3826,7 +3901,7 @@ impl LlmBackend for CandleBackend {
                                 let n = y.dim(1)?;
                                 Ok(y.reshape((b, m, n))?)
                             } else {
-                                let w = self.get_weight(w_name, &mut local_cache)?.to_device(x.device())?;
+                                let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
                                 let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
                                 let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
                                 let (b, m, k) = x_al.dims3()?;
@@ -3835,7 +3910,96 @@ impl LlmBackend for CandleBackend {
                                 Ok(y.reshape((b, m, n))?)
                             }
                         },
+                        |w_name, lc| self.get_weight(w_name, lc),
                     )?;
+                    ctx.insert(output.clone(), out);
+                }
+                Operator::MoE {
+                    input,
+                    router_weight,
+                    experts,
+                    packed_experts,
+                    shared_expert,
+                    top_k,
+                    norm_topk_prob,
+                    act,
+                    output,
+                } => {
+                    let in_t = ctx.get(input)?;
+                    let out = if let Some(packed) = packed_experts {
+                        crate::backends::moe::run_packed_moe(
+                            &in_t,
+                            router_weight,
+                            packed,
+                            shared_expert.as_ref(),
+                            *top_k,
+                            *norm_topk_prob,
+                            *act,
+                            &mut local_cache,
+                            |x, w_name, lc| {
+                                let qm_opt = if self.explicit_dequantize {
+                                    None
+                                } else {
+                                    self.qmatmul_cache.lock().get(w_name).cloned()
+                                };
+                                if let Some(qm) = qm_opt {
+                                    let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
+                                    let (b, m, k) = x_f32.dims3()?;
+                                    let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                                    let n = y.dim(1)?;
+                                    Ok(y.reshape((b, m, n))?)
+                                } else {
+                                    let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
+                                    let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
+                                    let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
+                                    let (b, m, k) = x_al.dims3()?;
+                                    let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
+                                    let n = y.dim(1)?;
+                                    Ok(y.reshape((b, m, n))?)
+                                }
+                            },
+                            |w_name, lc| {
+                                if let Some(qt) = self.quantized_weights.get(w_name) {
+                                    Ok(qt.dequantize(&Device::Cpu)?)
+                                } else {
+                                    self.get_weight(w_name, lc)
+                                }
+                            },
+                            |w_name, lc| self.get_weight(w_name, lc),
+                        )?
+                    } else {
+                        crate::backends::moe::run_moe(
+                            &in_t,
+                            router_weight,
+                            experts,
+                            shared_expert.as_ref(),
+                            *top_k,
+                            *norm_topk_prob,
+                            *act,
+                            |x, w_name| {
+                                let qm_opt = if self.explicit_dequantize {
+                                    None
+                                } else {
+                                    self.qmatmul_cache.lock().get(w_name).cloned()
+                                };
+                                if let Some(qm) = qm_opt {
+                                    let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
+                                    let (b, m, k) = x_f32.dims3()?;
+                                    let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                                    let n = y.dim(1)?;
+                                    Ok(y.reshape((b, m, n))?)
+                                } else {
+                                    let w = self.get_weight(w_name, &mut local_cache)?.to_device(x.device())?;
+                                    let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
+                                    let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
+                                    let (b, m, k) = x_al.dims3()?;
+                                    let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
+                                    let n = y.dim(1)?;
+                                    Ok(y.reshape((b, m, n))?)
+                                }
+                            },
+                        )?
+                    };
                     ctx.insert(output.clone(), out);
                 }
                 ir_op => {

@@ -19,10 +19,21 @@ pub struct MoeExpertWeights {
     pub down_proj: String,
 }
 
+/// 3D stacked GGUF MoE expert tensors (`[num_experts, out_dim, in_dim]`)
+/// with optional gated shared expert (`ffn_gate_inp_shexp.weight`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedMoeExperts {
+    pub gate_exps: String,
+    pub up_exps: String,
+    pub down_exps: String,
+    pub shared_expert_gate: Option<String>,
+}
+
 fn apply_act(t: &Tensor, act: HiddenAct) -> Result<Tensor> {
     match act {
         HiddenAct::SiLU => Ok(candle_nn::ops::silu(t)?),
         HiddenAct::GeLU => Ok(t.gelu()?),
+        HiddenAct::ReLU2 => Ok(t.relu()?.sqr()?),
     }
 }
 
@@ -102,6 +113,103 @@ where
         let down = run_proj(&inter, &sh.down_proj)?
             .reshape((total_tokens, hidden))?
             .to_dtype(DType::F32)?;
+        acc = (acc + down)?;
+    }
+
+    let out = acc.reshape((b_sz, seq_len, hidden))?;
+    if out.dtype() != orig_dtype {
+        Ok(out.to_dtype(orig_dtype)?)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Execute a GGUF 3D-stacked sparse Top-K MoE block (`[E, out, in]`) with
+/// optional sigmoid-gated shared expert (e.g. Qwen1.5-MoE / Qwen2-MoE / Mixtral GGUF).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_packed_moe<FProj, F3d, FWeight>(
+    x: &Tensor,
+    router_weight: &str,
+    packed: &PackedMoeExperts,
+    shared_expert: Option<&MoeExpertWeights>,
+    top_k: usize,
+    norm_topk_prob: bool,
+    act: HiddenAct,
+    local_cache: &mut std::collections::HashMap<String, Tensor>,
+    mut run_proj: FProj,
+    mut get_3d_weight: F3d,
+    mut get_weight: FWeight,
+) -> Result<Tensor>
+where
+    FProj: FnMut(&Tensor, &str, &mut std::collections::HashMap<String, Tensor>) -> Result<Tensor>,
+    F3d: FnMut(&str, &mut std::collections::HashMap<String, Tensor>) -> Result<Tensor>,
+    FWeight: FnMut(&str, &mut std::collections::HashMap<String, Tensor>) -> Result<Tensor>,
+{
+    let (b_sz, seq_len, hidden) = x.dims3()?;
+    let orig_dtype = x.dtype();
+    let dev = x.device().clone();
+    let total_tokens = b_sz * seq_len;
+    let x_flat = x.reshape((total_tokens, hidden))?.to_dtype(DType::F32)?;
+
+    let router_logits = run_proj(x, router_weight, local_cache)?.to_dtype(DType::F32)?;
+    let n_experts = router_logits.dim(candle_core::D::Minus1)?;
+    let router_2d = router_logits.reshape((total_tokens, n_experts))?;
+    let probs = candle_nn::ops::softmax(&router_2d, candle_core::D::Minus1)?;
+    let probs_vec: Vec<f32> = probs.flatten_all()?.to_vec1()?;
+    let k = top_k.clamp(1, n_experts.max(1));
+
+    let mut expert_tokens: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    for t in 0..total_tokens {
+        let row = &probs_vec[t * n_experts..(t + 1) * n_experts];
+        let mut idx_val: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+        idx_val.sort_by(|a, b| b.1.total_cmp(&a.1));
+        idx_val.truncate(k);
+        let sum: f32 = idx_val.iter().map(|(_, v)| *v).sum();
+        for (e_idx, prob) in idx_val {
+            let w = if norm_topk_prob && sum > 1e-9 { prob / sum } else { prob };
+            expert_tokens[e_idx].push((t, w));
+        }
+    }
+
+    // Transiently dequantize the 3D expert tensors for this layer only (dropped on return).
+    let gate_3d = get_3d_weight(&packed.gate_exps, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
+    let up_3d = get_3d_weight(&packed.up_exps, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
+    let down_3d = get_3d_weight(&packed.down_exps, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
+
+    let mut acc = Tensor::zeros((total_tokens, hidden), DType::F32, &dev)?;
+    for (e_idx, assignments) in expert_tokens.iter().enumerate() {
+        if assignments.is_empty() {
+            continue;
+        }
+        let tok_indices: Vec<u32> = assignments.iter().map(|(t, _)| *t as u32).collect();
+        let tok_weights: Vec<f32> = assignments.iter().map(|(_, w)| *w).collect();
+        let idx_t = Tensor::from_vec(tok_indices, (assignments.len(),), &dev)?;
+        let w_t = Tensor::from_vec(tok_weights, (assignments.len(), 1), &dev)?;
+
+        let x_sel = x_flat.index_select(&idx_t, 0)?; // [M, H]
+        let g_w = gate_3d.get(e_idx)?;               // [D, H]
+        let u_w = up_3d.get(e_idx)?;                 // [D, H]
+        let d_w = down_3d.get(e_idx)?;               // [H, D]
+        let gate = x_sel.matmul(&g_w.t()?)?;
+        let up = x_sel.matmul(&u_w.t()?)?;
+        let inter = (apply_act(&gate, act)? * up)?;
+        let down = inter.matmul(&d_w.t()?)?;
+        let weighted = down.broadcast_mul(&w_t)?;
+        acc = acc.index_add(&idx_t, &weighted, 0)?;
+    }
+
+    if let Some(sh) = shared_expert {
+        let gate = run_proj(x, &sh.gate_proj, local_cache)?;
+        let up = run_proj(x, &sh.up_proj, local_cache)?;
+        let inter = (apply_act(&gate, act)? * up)?;
+        let mut down = run_proj(&inter, &sh.down_proj, local_cache)?
+            .reshape((total_tokens, hidden))?
+            .to_dtype(DType::F32)?;
+        if let Some(ref sh_gate_name) = packed.shared_expert_gate {
+            let gw = get_weight(sh_gate_name, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?.reshape((hidden, 1))?;
+            let sh_scale = candle_nn::ops::sigmoid(&x_flat.matmul(&gw)?)?;
+            down = down.broadcast_mul(&sh_scale)?;
+        }
         acc = (acc + down)?;
     }
 

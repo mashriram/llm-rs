@@ -91,8 +91,9 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             eps: meta.rms_norm_eps,
         });
 
-        // Attention or Gated DeltaNet recurrent mixer (purely weight-driven)
-        let o_out = format!("layer_{}_o_proj", l_idx);
+        // Purely weight-driven layer composition: supports standard dual-block
+        // layers (Attention/DeltaNet + MLP/MoE) AND single-block heterogeneous
+        // layers (Mamba-2-only, MLP-only, Attention-only — e.g. Nemotron-H / Jamba).
         let is_gated_deltanet = layer.attn_qkv.is_some()
             && layer.attn_gate.is_some()
             && layer.ssm_conv1d.is_some()
@@ -101,24 +102,53 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             && layer.ssm_beta.is_some()
             && layer.ssm_norm.is_some()
             && layer.ssm_out.is_some();
+        let is_mamba2 = layer.ssm_in.is_some()
+            && layer.ssm_conv1d.is_some()
+            && layer.ssm_a.is_some()
+            && layer.ssm_d.is_some()
+            && layer.ssm_norm.is_some()
+            && layer.ssm_out.is_some();
+        let has_attn = layer.q_proj.is_some();
+        let has_mixer = is_gated_deltanet || is_mamba2 || has_attn;
+        let has_mlp = layer.moe_router.is_some()
+            || layer.gate_proj.is_some()
+            || layer.up_proj.is_some()
+            || layer.down_proj.is_some();
 
-        if is_gated_deltanet {
-            graph.add_op(Operator::GatedDeltaNet {
-                input: pre_norm_out.clone(),
-                qkv_weight: layer.attn_qkv.clone().unwrap(),
-                gate_weight: layer.attn_gate.clone().unwrap(),
-                conv1d_weight: layer.ssm_conv1d.clone().unwrap(),
-                ssm_a: layer.ssm_a.clone().unwrap(),
-                dt_bias: layer.ssm_dt_bias.clone(),
-                alpha_weight: layer.ssm_alpha.clone().unwrap(),
-                beta_weight: layer.ssm_beta.clone().unwrap(),
-                norm_weight: layer.ssm_norm.clone().unwrap(),
-                out_weight: layer.ssm_out.clone().unwrap(),
-                layer_idx: l_idx,
-                eps: meta.rms_norm_eps,
-                output: o_out.clone(),
-            });
-        } else {
+        let post_attn = if has_mixer {
+            let o_out = format!("layer_{}_o_proj", l_idx);
+            if is_gated_deltanet {
+                graph.add_op(Operator::GatedDeltaNet {
+                    input: pre_norm_out.clone(),
+                    qkv_weight: layer.attn_qkv.clone().unwrap(),
+                    gate_weight: layer.attn_gate.clone().unwrap(),
+                    conv1d_weight: layer.ssm_conv1d.clone().unwrap(),
+                    ssm_a: layer.ssm_a.clone().unwrap(),
+                    dt_bias: layer.ssm_dt_bias.clone(),
+                    alpha_weight: layer.ssm_alpha.clone().unwrap(),
+                    beta_weight: layer.ssm_beta.clone().unwrap(),
+                    norm_weight: layer.ssm_norm.clone().unwrap(),
+                    out_weight: layer.ssm_out.clone().unwrap(),
+                    layer_idx: l_idx,
+                    eps: meta.rms_norm_eps,
+                    output: o_out.clone(),
+                });
+            } else if is_mamba2 {
+                graph.add_op(Operator::Mamba2 {
+                    input: pre_norm_out.clone(),
+                    ssm_in_weight: layer.ssm_in.clone().unwrap(),
+                    conv1d_weight: layer.ssm_conv1d.clone().unwrap(),
+                    conv1d_bias: layer.ssm_conv1d_bias.clone(),
+                    ssm_a: layer.ssm_a.clone().unwrap(),
+                    ssm_d: layer.ssm_d.clone().unwrap(),
+                    dt_bias: layer.ssm_dt_bias.clone(),
+                    norm_weight: layer.ssm_norm.clone().unwrap(),
+                    out_weight: layer.ssm_out.clone().unwrap(),
+                    layer_idx: l_idx,
+                    eps: meta.rms_norm_eps,
+                    output: o_out.clone(),
+                });
+            } else {
             // QKV projections
             let is_shared = meta.is_kv_shared(l_idx);
 
@@ -285,31 +315,48 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             o_out_normed
         };
 
-        // Residual Add
-        let post_attn = format!("layer_{}_post_attn", l_idx);
+        // Residual Add (only when this layer actually had a mixer/attention block)
+        let post_attn_name = format!("layer_{}_post_attn", l_idx);
         graph.add_op(Operator::Add {
-            lhs: layer_input,
+            lhs: layer_input.clone(),
             rhs: o_to_add,
-            output: post_attn.clone(),
+            output: post_attn_name.clone(),
         });
+        post_attn_name
+        } else {
+            layer_input.clone()
+        };
 
-        // Post-Attention Norm
-        let post_norm_out = format!("layer_{}_post_norm", l_idx);
-        let post_norm_w = layer.post_attention_layernorm.clone().unwrap_or_else(|| {
-            format!("model.layers.{}.post_attention_layernorm.weight", l_idx)
-        });
-        graph.add_op(Operator::RMSNorm {
-            input: post_attn.clone(),
-            weight: post_norm_w,
-            output: post_norm_out.clone(),
-            eps: meta.rms_norm_eps,
-        });
+        if !has_mlp {
+            current_hidden = post_attn;
+            continue;
+        }
+
+        // Post-Attention Norm (for MLP-only layers without a mixer, reuse `pre_norm_out`!)
+        let post_norm_out = if !has_mixer && layer.post_attention_layernorm.is_none() {
+            pre_norm_out
+        } else {
+            let out = format!("layer_{}_post_norm", l_idx);
+            let post_norm_w = layer.post_attention_layernorm.clone().unwrap_or_else(|| {
+                format!("model.layers.{}.post_attention_layernorm.weight", l_idx)
+            });
+            graph.add_op(Operator::RMSNorm {
+                input: post_attn.clone(),
+                weight: post_norm_w,
+                output: out.clone(),
+                eps: meta.rms_norm_eps,
+            });
+            out
+        };
 
         // MLP Block (Sparse MoE vs Gated MLP vs Non-Gated MLP)
         let mlp_out = format!("layer_{}_mlp_out", l_idx);
         let down_proj_w = layer.down_proj.clone().unwrap_or_else(|| format!("model.layers.{}.mlp.down_proj.weight", l_idx));
 
-        if let (Some(router_w), true) = (&layer.moe_router, !layer.moe_experts.is_empty()) {
+        let has_packed_moe = layer.moe_packed_experts.0.is_some()
+            && layer.moe_packed_experts.1.is_some()
+            && layer.moe_packed_experts.2.is_some();
+        if let (Some(router_w), true) = (&layer.moe_router, !layer.moe_experts.is_empty() || has_packed_moe) {
             let experts: Vec<crate::backends::moe::MoeExpertWeights> = layer
                 .moe_experts
                 .values()
@@ -321,6 +368,16 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                     })
                 })
                 .collect();
+            let packed_experts = if has_packed_moe {
+                Some(crate::backends::moe::PackedMoeExperts {
+                    gate_exps: layer.moe_packed_experts.0.clone().unwrap(),
+                    up_exps: layer.moe_packed_experts.1.clone().unwrap(),
+                    down_exps: layer.moe_packed_experts.2.clone().unwrap(),
+                    shared_expert_gate: layer.moe_shared_expert_gate.clone(),
+                })
+            } else {
+                None
+            };
             let shared_expert = match &layer.moe_shared_expert {
                 (Some(g), Some(u), Some(d)) => Some(crate::backends::moe::MoeExpertWeights {
                     gate_proj: g.clone(),
@@ -331,12 +388,13 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             };
             let top_k = meta
                 .num_experts_per_tok
-                .unwrap_or_else(|| experts.len().min(2))
-                .clamp(1, experts.len().max(1));
+                .unwrap_or_else(|| if !experts.is_empty() { experts.len().min(2) } else { 4 })
+                .max(1);
             graph.add_op(Operator::MoE {
                 input: post_norm_out,
                 router_weight: router_w.clone(),
                 experts,
+                packed_experts,
                 shared_expert,
                 top_k,
                 norm_topk_prob: meta.norm_topk_prob,

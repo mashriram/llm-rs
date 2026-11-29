@@ -19,6 +19,7 @@ pub type GgufMeta = std::collections::HashMap<String, candle_core::quantized::gg
 pub enum HiddenAct {
     SiLU,
     GeLU,
+    ReLU2,
 }
 
 /// Single source of truth for detecting whether a model belongs to the Gemma family.
