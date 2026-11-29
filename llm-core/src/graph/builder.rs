@@ -15,18 +15,21 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
 
     let mut current_hidden = "text_embeddings".to_string();
 
-    // Scale text token embeddings BEFORE splicing multimodal embeddings:
-    // vision/audio projectors already project into the post-scale LLM residual
-    // space, so scaling after splice would over-amplify visual/audio tokens by
-    // sqrt(hidden_dim) (~39x on Gemma-4).
-    if let Some(scale) = meta.embed_scale {
-        let scaled_out = format!("{}_scaled", current_hidden);
-        graph.add_op(Operator::Scale {
-            input: current_hidden,
-            scale,
-            output: scaled_out.clone(),
-        });
-        current_hidden = scaled_out;
+    // Models with per-layer embeddings (Gemma-4) scale text embeddings BEFORE
+    // splicing multimodal embeddings (their projectors output post-scale
+    // embeddings). Models with µP embedding_multiplier (Granite Vision / LLaVA)
+    // scale the full spliced `inputs_embeds` AFTER splicing.
+    let scale_before_splice = meta.ple_dim.is_some();
+    if scale_before_splice {
+        if let Some(scale) = meta.embed_scale {
+            let scaled_out = format!("{}_scaled", current_hidden);
+            graph.add_op(Operator::Scale {
+                input: current_hidden,
+                scale,
+                output: scaled_out.clone(),
+            });
+            current_hidden = scaled_out;
+        }
     }
 
     if meta.has_vision_encoder {
@@ -53,6 +56,18 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             output: "spliced_audio_embeddings".to_string(),
         });
         current_hidden = "spliced_audio_embeddings".to_string();
+    }
+
+    if !scale_before_splice {
+        if let Some(scale) = meta.embed_scale {
+            let scaled_out = format!("{}_scaled", current_hidden);
+            graph.add_op(Operator::Scale {
+                input: current_hidden,
+                scale,
+                output: scaled_out.clone(),
+            });
+            current_hidden = scaled_out;
+        }
     }
 
     let has_ple = meta.ple_dim.is_some()

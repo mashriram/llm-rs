@@ -304,6 +304,51 @@ impl VisionEncoder {
 
         let mut weights = normalize_vision_tensors(raw_weights, num_layers, device)?;
 
+        // Shape-driven CLIP/SigLIP GGUF MLP orientation fix:
+        // `llama.cpp`'s CLIP GGUF converter names `fc1` (hidden -> inter) as
+        // `v.blk.i.ffn_down` (`[inter, hidden]` in Candle) and `fc2` (inter -> hidden)
+        // as `v.blk.i.ffn_up` (`[hidden, inter]` in Candle) — the reverse of
+        // standard `[out, in]` convention. When `ffn_gate` is absent and
+        // `ffn_up.weight` is `[hidden_dim, inter]` while `ffn_down.weight` is
+        // `[inter, hidden_dim]` (consistent with `[out, in]` files where
+        // `ffn_down` is actually `fc1` and `ffn_up` is `fc2`), swap them!
+        if hidden_dim > 0 {
+            let needs_ffn_swap = (
+                weights.get("vision.layers.0.ffn_gate.weight"),
+                weights.get("vision.layers.0.ffn_up.weight"),
+                weights.get("vision.layers.0.ffn_down.weight"),
+                weights.get("vision.layers.0.ffn_down.bias"),
+            );
+            let do_swap = match needs_ffn_swap {
+                (None, Some(up_w), Some(down_w), Some(down_b)) => {
+                    let up_d = up_w.dims();
+                    let dn_d = down_w.dims();
+                    up_d.len() == 2 && dn_d.len() == 2
+                        && up_d[0] == hidden_dim && up_d[1] > hidden_dim
+                        && dn_d[0] == up_d[1] && dn_d[1] == hidden_dim
+                        && down_b.elem_count() == dn_d[0]
+                }
+                _ => false,
+            };
+            if do_swap {
+                tracing::info!("Detected CLIP/SigLIP GGUF swapped ffn_down(fc1)/ffn_up(fc2) weights; swapping to canonical up/down order.");
+                for i in 0..num_layers {
+                    let up_wk = format!("vision.layers.{i}.ffn_up.weight");
+                    let dn_wk = format!("vision.layers.{i}.ffn_down.weight");
+                    if let (Some(u), Some(d)) = (weights.remove(&up_wk), weights.remove(&dn_wk)) {
+                        weights.insert(up_wk, d);
+                        weights.insert(dn_wk, u);
+                    }
+                    let up_bk = format!("vision.layers.{i}.ffn_up.bias");
+                    let dn_bk = format!("vision.layers.{i}.ffn_down.bias");
+                    let ub = weights.remove(&up_bk);
+                    let db = weights.remove(&dn_bk);
+                    if let Some(d) = db { weights.insert(up_bk, d); }
+                    if let Some(u) = ub { weights.insert(dn_bk, u); }
+                }
+            }
+        }
+
         // Prefer deriving spatial_merge_size from the projector's own input
         // dimension over trusting a GGUF metadata key. Confirmed via a real
         // Qwen2-VL-2B-Instruct mmproj file that `clip.vision.spatial_merge_size`
