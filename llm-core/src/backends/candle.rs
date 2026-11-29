@@ -490,6 +490,14 @@ impl CandleBackend {
         let mut local_cache: HashMap<String, Tensor> = HashMap::new();
 
         for op in &ir.graph.ops {
+            if let Operator::Aten { target, args, kwargs, outputs } = op {
+                let dev = self.device.clone();
+                crate::backends::aten::execute(
+                    target, args, kwargs, outputs, &mut activations, &dev,
+                    |w| Ok(self.get_weight(w, &mut local_cache)?.to_device(&dev)?),
+                )?;
+                continue;
+            }
             if crate::backends::ir_ops::try_execute_ir_op(
                 op,
                 &mut activations,
@@ -676,7 +684,17 @@ impl CandleBackend {
             return Ok(cached.clone());
         }
         let half_dim = head_dim / 2;
-        let inv_freq = crate::backends::attention::build_inv_freq(half_dim, head_dim, rope_theta, device)?;
+        let mut inv_freq = crate::backends::attention::build_inv_freq(half_dim, head_dim, rope_theta, device)?;
+        // Apply standard GGUF per-dimension RoPE frequency divisors (`rope_freqs.weight`,
+        // used by Gemma-4 proportional RoPE, Llama-3/YaRN, LongRoPE, etc.) whenever the
+        // tensor length matches this layer's `half_dim`.
+        let mut tmp_cache = HashMap::new();
+        if let Ok(rf) = self.get_weight("rope_freqs.weight", &mut tmp_cache) {
+            if rf.elem_count() == half_dim {
+                let rf_f32 = rf.to_device(device)?.to_dtype(DType::F32)?.reshape((1, half_dim))?;
+                inv_freq = inv_freq.broadcast_div(&rf_f32)?;
+            }
+        }
         self.inv_freq_cache.lock().insert(key, inv_freq.clone());
         Ok(inv_freq)
     }
@@ -733,6 +751,7 @@ fn profile_operator_category(op: &Operator) -> &'static str {
         | Operator::Mamba2 { .. } | Operator::ScaledDotProductAttention { .. } => "attention",
         Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } => "norm",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
+        Operator::Aten { .. } => "aten",
         Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. }
         | Operator::Sub { .. } | Operator::Div { .. }
         | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. }
@@ -1153,7 +1172,10 @@ impl LlmBackend for CandleBackend {
                 }
             }
 
-            let has_vision_encoder = match model.metadata.get("clip.has_vision_encoder")
+            let has_vision_ir = self.custom_mmproj_path.as_ref().is_some_and(|p| {
+                p.to_string_lossy().ends_with(".ir.json") && p.is_file()
+            }) || path.parent().is_some_and(|d| d.join("vision.ir.json").is_file());
+            let has_vision_encoder = has_vision_ir || match model.metadata.get("clip.has_vision_encoder")
                 .or_else(|| mmproj_metadata.get("clip.has_vision_encoder")) {
                 Some(candle_core::quantized::gguf_file::Value::Bool(b)) => *b,
                 _ => false,
@@ -1242,6 +1264,17 @@ impl LlmBackend for CandleBackend {
                 .map(|v| v as usize);
             self.rope_dim = meta_u32_agnostic(&model.metadata, "rope.dimension_count")
                 .map(|v| v as usize);
+            // llama.cpp GGUF convention: only Llama/Mistral/Granite/DeepSeek2 permute
+            // Q/K weights to interleaved (NORM) RoPE; Gemma, Qwen2/3, Phi, StarCoder2,
+            // StableLM, OLMo2, GPT-NeoX, Falcon, Command-R, Nemotron keep half-split
+            // (NEOX) RoPE in GGUF.
+            self.use_neox_rope = matches!(
+                arch,
+                "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4"
+                | "qwen2" | "qwen2moe" | "qwen2vl" | "qwen3" | "qwen3moe" | "qwen35"
+                | "phi3" | "phi2" | "starcoder2" | "stablelm" | "olmo2"
+                | "gptneox" | "falcon" | "command-r" | "nemotron" | "nemotron_h"
+            );
 
             let rope_theta_swa = meta_f32_agnostic(&model.metadata, "rope.freq_base_swa");
 
@@ -2638,6 +2671,7 @@ impl LlmBackend for CandleBackend {
         };
         let mut visual_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
         let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
+        let mut media_spans: Vec<(usize, usize)> = Vec::new();
 
         // Compute last use index for each activation tensor to free VRAM immediately
         let mut last_use: HashMap<String, usize> = HashMap::new();
@@ -3405,9 +3439,10 @@ impl LlmBackend for CandleBackend {
                 Operator::SpliceTensors { text_embeds, visual_embeds: _, output } => {
                     let t_emb = ctx.get(text_embeds)?;
                     // See `media_pre_divide` above for when embed_scale is cancelled.
-                    let out = crate::backends::multimodal::splice_media(
+                    let (out, spans) = crate::backends::multimodal::splice_media(
                         &t_emb, &batch.token_ids, &batch.cu_seqlens, &visual_segs, "image", media_pre_divide,
                     )?;
+                    media_spans.extend(spans);
                     ctx.insert(output.clone(), out);
                 }
                 Operator::AudioEmbed { audio_values: _, output } => {
@@ -3433,9 +3468,10 @@ impl LlmBackend for CandleBackend {
                 }
                 Operator::SpliceAudioTensors { text_embeds, audio_embeds: _, output } => {
                     let t_emb = ctx.get(text_embeds)?;
-                    let out = crate::backends::multimodal::splice_media(
+                    let (out, spans) = crate::backends::multimodal::splice_media(
                         &t_emb, &batch.token_ids, &batch.cu_seqlens, &audio_segs, "audio", media_pre_divide,
                     )?;
+                    media_spans.extend(spans);
                     ctx.insert(output.clone(), out);
                 }
                 Operator::DeepStackFuse { input, layer_idx, output } => {
@@ -3464,7 +3500,7 @@ impl LlmBackend for CandleBackend {
                                 .collect::<Result<_>>()?;
                             crate::backends::multimodal::splice_media(
                                 &in_t, &batch.token_ids, &batch.cu_seqlens, &feats, "image", None,
-                            )?
+                            )?.0
                         }
                         _ => in_t.clone(),
                     };
@@ -3502,10 +3538,26 @@ impl LlmBackend for CandleBackend {
                     per_layer_proj_norm,
                     output,
                 } => {
-                    let ids = ctx.get(input_ids)?;
+                    let ids_raw = ctx.get(input_ids)?;
                     let table = self.get_weight(per_layer_token_embd, &mut local_cache)?;
-                    let (b_sz, seq_len) = ids.dims2()?;
+                    let (b_sz, seq_len) = ids_raw.dims2()?;
                     let num_tokens = b_sz * seq_len;
+
+                    // HF Gemma4Model.forward replaces multimodal placeholder positions
+                    // with pad_token_id (0) and pad_embedding (0) BEFORE computing
+                    // per-layer inputs so image/audio soft tokens do not corrupt PLE.
+                    let ids = if !media_spans.is_empty() {
+                        let mut id_vec: Vec<u32> = ids_raw.flatten_all()?.to_vec1()?;
+                        for &(start, len) in &media_spans {
+                            let end = (start + len).min(id_vec.len());
+                            for slot in &mut id_vec[start..end] {
+                                *slot = 0;
+                            }
+                        }
+                        Tensor::from_vec(id_vec, (b_sz, seq_len), ids_raw.device())?
+                    } else {
+                        ids_raw.clone()
+                    };
                     
                     let n_layers = self.meta.as_ref().map(|m| m.n_layers).unwrap_or(35);
                     let ple_dim = self.meta.as_ref().and_then(|m| m.ple_dim).unwrap_or(256);
@@ -3533,7 +3585,8 @@ impl LlmBackend for CandleBackend {
                     let token_identity = lookup_out.reshape((num_tokens, n_layers, ple_dim))?.contiguous()?;
                     let token_identity = (token_identity * ((ple_dim as f64).sqrt()))?;
 
-                    // Context-aware projection:
+                    // Context-aware projection: HF `Gemma4TextModel.project_per_layer_inputs`
+                    // projects the post-splice `inputs_embeds` (including image/audio features).
                     let text_emb = ctx.get(text_embeddings)?;
                     let text_emb_flat = text_emb.reshape((num_tokens, hidden_dim))?.contiguous()?;
                     let qmatmul_opt = if self.explicit_dequantize {
@@ -4229,6 +4282,7 @@ mod tests {
             task: "encoder".into(),
             inputs: vec!["x".into()],
             outputs: vec!["y".into()],
+            meta: Default::default(),
             graph: g,
         };
         // Round-trip through JSON to verify full serialization bridge

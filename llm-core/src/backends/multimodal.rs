@@ -90,9 +90,9 @@ pub(crate) fn splice_media(
     per_seq: &[SeqMedia],
     kind: &str,
     pre_divide: Option<f32>,
-) -> Result<Tensor> {
+) -> Result<(Tensor, Vec<(usize, usize)>)> {
     if per_seq.is_empty() {
-        return Ok(hidden.clone());
+        return Ok((hidden.clone(), Vec::new()));
     }
     let (b, total, d) = hidden.dims3()?;
     if b != 1 || total != token_ids.len() {
@@ -138,7 +138,7 @@ pub(crate) fn splice_media(
     if pos < total {
         parts.push(hidden.narrow(1, pos, total - pos)?);
     }
-    Ok(Tensor::cat(&parts, 1)?)
+    Ok((Tensor::cat(&parts, 1)?, spans))
 }
 
 #[cfg(test)]
@@ -175,7 +175,8 @@ mod tests {
         let dev = candle_core::Device::Cpu;
         let hidden = Tensor::zeros((1, 6, 2), DType::F32, &dev)?;
         let img = Tensor::ones((1, 4, 3), DType::F32, &dev)?; // wider than D: narrowed
-        let out = splice_media(&hidden, &[1, 9, 9, 9, 9, 2], &[0, 6], &[(0, vec![img])], "image", None)?;
+        let (out, spans) = splice_media(&hidden, &[1, 9, 9, 9, 9, 2], &[0, 6], &[(0, vec![img])], "image", None)?;
+        assert_eq!(spans, vec![(1, 4)]);
         let v: Vec<Vec<f32>> = out.squeeze(0)?.to_vec2()?;
         assert_eq!(v[0], vec![0.0, 0.0]);
         assert_eq!(v[1], vec![1.0, 1.0]);

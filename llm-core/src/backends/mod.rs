@@ -12,3 +12,4 @@ pub(crate) mod moe;
 pub(crate) mod multimodal;
 pub(crate) mod weights;
 pub(crate) mod flash_paged;
+pub mod aten;

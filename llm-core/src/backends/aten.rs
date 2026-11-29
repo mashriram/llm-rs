@@ -1,0 +1,1096 @@
+//! Executor for PyTorch core-ATen operations (`Operator::Aten`).
+//!
+//! Graphs come from `scripts/export_aten_ir.py`, which traces the ORIGINAL
+//! Hugging Face implementation with `torch.export` and decomposes it to the
+//! core ATen opset. Implementing that opset once on candle makes any exported
+//! architecture run on CUDA / Metal / CPU with no per-model code.
+//!
+//! Semantics follow PyTorch: negative dims, implicit type promotion in
+//! binary ops, `[start, end)` slicing with clamped bounds. An op that is not
+//! implemented is a hard error naming the op - never a silent skip.
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::{anyhow, bail, Result};
+use candle_core::{DType, Device, Tensor, D};
+
+use crate::graph::ops::AtenArg;
+
+/// A resolved argument value.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+enum V {
+    T(Tensor),
+    Ts(Vec<Tensor>),
+    OptTs(Vec<Option<Tensor>>),
+    I(i64),
+    Is(Vec<i64>),
+    F(f64),
+    Fs(Vec<f64>),
+    B(bool),
+    Bs(Vec<bool>),
+    Dt(DType),
+    S(String),
+    N,
+}
+
+fn dtype_from(s: &str) -> Result<DType> {
+    Ok(match s {
+        "float32" | "float" => DType::F32,
+        "float16" | "half" => DType::F16,
+        "bfloat16" => DType::BF16,
+        "float64" | "double" => DType::F64,
+        "int64" | "long" | "int32" | "int" | "int16" | "int8" => DType::I64,
+        "uint8" | "bool" => DType::U8,
+        other => bail!("aten: unsupported dtype `{other}`"),
+    })
+}
+
+struct Call<'a> {
+    target: &'a str,
+    args: Vec<V>,
+    kwargs: HashMap<&'a str, V>,
+}
+
+impl<'a> Call<'a> {
+    fn get(&self, i: usize, name: &str) -> Option<&V> {
+        self.args.get(i).or_else(|| self.kwargs.get(name)).filter(|v| !matches!(v, V::N))
+    }
+    fn t(&self, i: usize, name: &str) -> Result<Tensor> {
+        match self.get(i, name) {
+            Some(V::T(t)) => Ok(t.clone()),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected tensor, got {other:?}", self.target)),
+        }
+    }
+    fn opt_t(&self, i: usize, name: &str) -> Result<Option<Tensor>> {
+        match self.get(i, name) {
+            None => Ok(None),
+            Some(V::T(t)) => Ok(Some(t.clone())),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected tensor, got {other:?}", self.target)),
+        }
+    }
+    fn i(&self, i: usize, name: &str, default: Option<i64>) -> Result<i64> {
+        match self.get(i, name) {
+            Some(V::I(v)) => Ok(*v),
+            Some(V::B(b)) => Ok(*b as i64),
+            Some(V::T(t)) if t.elem_count() == 1 => {
+                Ok(t.to_dtype(DType::I64)?.flatten_all()?.to_vec1::<i64>()?[0])
+            }
+            None => default.ok_or_else(|| anyhow!("{}: missing int arg {i} `{name}`", self.target)),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected int, got {other:?}", self.target)),
+        }
+    }
+    fn opt_i(&self, i: usize, name: &str) -> Result<Option<i64>> {
+        match self.get(i, name) {
+            None => Ok(None),
+            _ => Ok(Some(self.i(i, name, None)?)),
+        }
+    }
+    fn f(&self, i: usize, name: &str, default: Option<f64>) -> Result<f64> {
+        match self.get(i, name) {
+            Some(V::F(v)) => Ok(*v),
+            Some(V::I(v)) => Ok(*v as f64),
+            Some(V::B(b)) => Ok(*b as i64 as f64),
+            None => default.ok_or_else(|| anyhow!("{}: missing float arg {i} `{name}`", self.target)),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected number, got {other:?}", self.target)),
+        }
+    }
+    fn b(&self, i: usize, name: &str, default: bool) -> Result<bool> {
+        match self.get(i, name) {
+            Some(V::B(b)) => Ok(*b),
+            Some(V::I(v)) => Ok(*v != 0),
+            None => Ok(default),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected bool, got {other:?}", self.target)),
+        }
+    }
+    fn is(&self, i: usize, name: &str) -> Result<Vec<i64>> {
+        match self.get(i, name) {
+            Some(V::Is(v)) => Ok(v.clone()),
+            Some(V::I(v)) => Ok(vec![*v]),
+            Some(V::Ts(ts)) => ts
+                .iter()
+                .map(|t| {
+                    if t.elem_count() != 1 {
+                        bail!("{}: arg {i} `{name}` expected scalar tensor, got {:?}", self.target, t.dims());
+                    }
+                    Ok(t.to_dtype(DType::I64)?.flatten_all()?.to_vec1::<i64>()?[0])
+                })
+                .collect(),
+            None => Ok(Vec::new()),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected int list, got {other:?}", self.target)),
+        }
+    }
+    fn ts(&self, i: usize, name: &str) -> Result<Vec<Tensor>> {
+        match self.get(i, name) {
+            Some(V::Ts(v)) => Ok(v.clone()),
+            Some(V::T(t)) => Ok(vec![t.clone()]),
+            other => Err(anyhow!("{}: arg {i} `{name}` expected tensor list, got {other:?}", self.target)),
+        }
+    }
+    fn dtype(&self, name: &str) -> Option<DType> {
+        match self.kwargs.get(name) {
+            Some(V::Dt(d)) => Some(*d),
+            _ => None,
+        }
+    }
+    /// A tensor or scalar operand (binary ops accept either).
+    fn operand(&self, i: usize, name: &str) -> Result<V> {
+        self.get(i, name).cloned().ok_or_else(|| anyhow!("{}: missing operand {i}", self.target))
+    }
+}
+
+fn norm_dim(d: i64, rank: usize) -> Result<usize> {
+    let r = rank.max(1) as i64;
+    let d = if d < 0 { d + r } else { d };
+    if d < 0 || d >= r {
+        bail!("aten: dim {d} out of range for rank {rank}");
+    }
+    Ok(d as usize)
+}
+
+fn is_float(d: DType) -> bool {
+    matches!(d, DType::F16 | DType::BF16 | DType::F32 | DType::F64)
+}
+
+/// PyTorch result dtype for a binary op between two tensors.
+fn promote(a: DType, b: DType) -> DType {
+    if a == b {
+        return a;
+    }
+    match (is_float(a), is_float(b)) {
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => DType::I64,
+        (true, true) => {
+            if a == DType::F64 || b == DType::F64 {
+                DType::F64
+            } else {
+                DType::F32
+            }
+        }
+    }
+}
+
+fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    let n = a.len().max(b.len());
+    let mut out = vec![0usize; n];
+    for i in 0..n {
+        let da = if i < n - a.len() { 1 } else { a[i - (n - a.len())] };
+        let db = if i < n - b.len() { 1 } else { b[i - (n - b.len())] };
+        if da == db {
+            out[i] = da;
+        } else if da == 1 {
+            out[i] = db;
+        } else if db == 1 {
+            out[i] = da;
+        } else {
+            bail!("aten: cannot broadcast shapes {a:?} and {b:?}");
+        }
+    }
+    Ok(out)
+}
+
+fn scalar_like(v: f64, like: &Tensor) -> Result<Tensor> {
+    Ok(Tensor::new(&[v], &Device::Cpu)?.to_dtype(like.dtype())?.to_device(like.device())?.reshape(())?)
+}
+
+/// Binary op with PyTorch broadcasting + promotion. Scalars adopt the tensor's
+/// dtype unless the tensor is integral and the scalar fractional.
+fn binary(a: V, b: V, f: impl Fn(&Tensor, &Tensor) -> candle_core::Result<Tensor>) -> Result<Tensor> {
+    let (x, y) = match (a, b) {
+        (V::T(x), V::T(y)) => {
+            let dt = promote(x.dtype(), y.dtype());
+            let x = if x.dtype() == dt { x } else { x.to_dtype(dt)? };
+            let y = if y.dtype() == dt { y } else { y.to_dtype(dt)? };
+            (x, y)
+        }
+        (V::T(x), s) => {
+            let v = scalar_val(&s)?;
+            let x = if !is_float(x.dtype()) && v.fract() != 0.0 { x.to_dtype(DType::F32)? } else { x };
+            let y = scalar_like(v, &x)?;
+            (x, y)
+        }
+        (s, V::T(y)) => {
+            let v = scalar_val(&s)?;
+            let y = if !is_float(y.dtype()) && v.fract() != 0.0 { y.to_dtype(DType::F32)? } else { y };
+            let x = scalar_like(v, &y)?;
+            (x, y)
+        }
+        (a, b) => bail!("aten: binary op on two scalars {a:?} {b:?}"),
+    };
+    Ok(f(&x, &y)?)
+}
+
+fn scalar_val(v: &V) -> Result<f64> {
+    match v {
+        V::I(i) => Ok(*i as f64),
+        V::F(f) => Ok(*f),
+        V::B(b) => Ok(*b as i64 as f64),
+        other => bail!("aten: expected scalar, got {other:?}"),
+    }
+}
+
+fn shape_from(sizes: &[i64], numel: usize) -> Result<Vec<usize>> {
+    let known: i64 = sizes.iter().filter(|&&s| s != -1).product();
+    let mut out = Vec::with_capacity(sizes.len());
+    for &s in sizes {
+        if s == -1 {
+            if known == 0 {
+                bail!("aten: cannot infer -1 dim with zero-sized shape");
+            }
+            out.push(numel / known as usize);
+        } else {
+            out.push(s as usize);
+        }
+    }
+    Ok(out)
+}
+
+fn compare(c: &Call, f: impl Fn(&Tensor, &Tensor) -> candle_core::Result<Tensor>) -> Result<Tensor> {
+    binary(c.operand(0, "self")?, c.operand(1, "other")?, f)
+}
+
+fn reduce_dims(x: &Tensor, dims: &[i64]) -> Result<Vec<usize>> {
+    if dims.is_empty() {
+        return Ok((0..x.rank()).collect());
+    }
+    dims.iter().map(|&d| norm_dim(d, x.rank())).collect()
+}
+
+fn slice(x: &Tensor, dim: usize, start: Option<i64>, end: Option<i64>, step: i64) -> Result<Tensor> {
+    let n = x.dim(dim)? as i64;
+    let fix = |v: i64| if v < 0 { (v + n).max(0) } else { v.min(n) };
+    let s = fix(start.unwrap_or(0));
+    let e = fix(end.unwrap_or(n)).max(s);
+    if step == 1 {
+        return Ok(x.narrow(dim, s as usize, (e - s) as usize)?);
+    }
+    let idx: Vec<i64> = (s..e).step_by(step as usize).collect();
+    let idx = Tensor::new(idx.as_slice(), x.device())?;
+    Ok(x.index_select(&idx, dim)?)
+}
+
+fn full(shape: &[usize], v: f64, dtype: DType, dev: &Device) -> Result<Tensor> {
+    Ok((Tensor::ones(shape, DType::F64, dev)? * v)?.to_dtype(dtype)?)
+}
+
+fn as_u8(x: Tensor) -> Result<Tensor> {
+    Ok(if x.dtype() == DType::U8 { x } else { x.ne(0.0)? })
+}
+
+/// Execute one ATen op, writing its result(s) into `tensors`.
+pub(crate) fn execute<FW>(
+    target: &str,
+    args: &[AtenArg],
+    kwargs: &BTreeMap<String, AtenArg>,
+    outputs: &[String],
+    tensors: &mut HashMap<String, Tensor>,
+    device: &Device,
+    mut get_weight: FW,
+) -> Result<()>
+where
+    FW: FnMut(&str) -> Result<Tensor>,
+{
+    fn resolve<FW: FnMut(&str) -> Result<Tensor>>(
+        a: &AtenArg,
+        tensors: &HashMap<String, Tensor>,
+        gw: &mut FW,
+    ) -> Result<V> {
+        Ok(match a {
+            AtenArg::Act(n) => V::T(tensors.get(n).cloned().ok_or_else(|| anyhow!("aten: activation `{n}` not found"))?),
+            AtenArg::Weight(n) => V::T(gw(n)?),
+            AtenArg::Acts(v) => V::Ts(
+                v.iter()
+                    .map(|x| match resolve(x, tensors, gw)? {
+                        V::T(t) => Ok(t),
+                        o => Err(anyhow!("aten: tensor list holds {o:?}")),
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            AtenArg::OptActs(v) => V::OptTs(
+                v.iter()
+                    .map(|x| match x {
+                        None => Ok(None),
+                        Some(x) => match resolve(x, tensors, gw)? {
+                            V::T(t) => Ok(Some(t)),
+                            o => Err(anyhow!("aten: tensor list holds {o:?}")),
+                        },
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            AtenArg::Int(i) => V::I(*i),
+            AtenArg::Ints(v) => V::Is(v.clone()),
+            AtenArg::Float(f) => V::F(*f),
+            AtenArg::Floats(v) => V::Fs(v.clone()),
+            AtenArg::Bool(b) => V::B(*b),
+            AtenArg::Bools(v) => V::Bs(v.clone()),
+            AtenArg::Dtype(s) => V::Dt(dtype_from(s)?),
+            AtenArg::Str(s) => V::S(s.clone()),
+            AtenArg::None => V::N,
+        })
+    }
+    let c = Call {
+        target,
+        args: args.iter().map(|a| resolve(a, tensors, &mut get_weight)).collect::<Result<_>>()?,
+        kwargs: kwargs
+            .iter()
+            .map(|(k, a)| Ok((k.as_str(), resolve(a, tensors, &mut get_weight)?)))
+            .collect::<Result<_>>()?,
+    };
+    let op = target.strip_prefix("aten.").unwrap_or(target);
+    let (name, overload) = op.split_once('.').unwrap_or((op, "default"));
+
+    let single = |t: Tensor| -> Vec<Tensor> { vec![t] };
+    let res: Vec<Tensor> = match name {
+        // ---- views / shape ------------------------------------------------
+        "view" | "_unsafe_view" | "reshape" | "view_copy" => {
+            let x = c.t(0, "self")?;
+            let shape = shape_from(&c.is(1, "size")?, x.elem_count())?;
+            single(x.contiguous()?.reshape(shape)?)
+        }
+        "permute" | "permute_copy" => {
+            let x = c.t(0, "self")?;
+            let dims = c.is(1, "dims")?.iter().map(|&d| norm_dim(d, x.rank())).collect::<Result<Vec<_>>>()?;
+            single(x.permute(dims)?)
+        }
+        "transpose" => {
+            let x = c.t(0, "self")?;
+            let (a, b) = (norm_dim(c.i(1, "dim0", None)?, x.rank())?, norm_dim(c.i(2, "dim1", None)?, x.rank())?);
+            single(x.transpose(a, b)?)
+        }
+        "t" => single(c.t(0, "self")?.t()?),
+        "expand" | "expand_copy" => {
+            let x = c.t(0, "self")?;
+            let sizes = c.is(1, "size")?;
+            let off = sizes.len() - x.rank();
+            let shape: Vec<usize> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| if s == -1 { x.dims()[i - off] } else { s as usize })
+                .collect();
+            single(x.broadcast_as(shape)?)
+        }
+        "clone" | "alias" | "lift_fresh_copy" | "detach" | "contiguous" | "alias_copy" => single(c.t(0, "self")?.contiguous()?),
+        "_to_copy" | "to" => {
+            let x = c.t(0, "self")?;
+            match c.dtype("dtype") {
+                Some(dt) if dt != x.dtype() => single(x.to_dtype(dt)?),
+                _ => single(x.copy()?),
+            }
+        }
+        "unsqueeze" | "unsqueeze_copy" => {
+            let x = c.t(0, "self")?;
+            let d = c.i(1, "dim", None)?;
+            let d = if d < 0 { (d + x.rank() as i64 + 1) as usize } else { d as usize };
+            single(x.unsqueeze(d)?)
+        }
+        "squeeze" | "squeeze_copy" => {
+            let x = c.t(0, "self")?;
+            let dims: Vec<usize> = match overload {
+                "default" => (0..x.rank()).filter(|&d| x.dims()[d] == 1).collect(),
+                _ => c.is(1, "dim")?.iter().map(|&d| norm_dim(d, x.rank())).collect::<Result<_>>()?,
+            };
+            let shape: Vec<usize> = x
+                .dims()
+                .iter()
+                .enumerate()
+                .filter(|(i, &s)| !(dims.contains(i) && s == 1))
+                .map(|(_, &s)| s)
+                .collect();
+            single(x.reshape(shape)?)
+        }
+        "slice" | "slice_copy" => {
+            let x = c.t(0, "self")?;
+            let dim = norm_dim(c.i(1, "dim", Some(0))?, x.rank())?;
+            single(slice(&x, dim, c.opt_i(2, "start")?, c.opt_i(3, "end")?, c.i(4, "step", Some(1))?)?)
+        }
+        "select" | "select_copy" => {
+            let x = c.t(0, "self")?;
+            let dim = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            let n = x.dim(dim)? as i64;
+            let i = c.i(2, "index", None)?;
+            let i = if i < 0 { i + n } else { i };
+            single(x.narrow(dim, i as usize, 1)?.squeeze(dim)?)
+        }
+        "cat" | "concat" => {
+            let xs = c.ts(0, "tensors")?;
+            let rank = xs.iter().map(|t| t.rank()).max().unwrap_or(1);
+            let dim = norm_dim(c.i(1, "dim", Some(0))?, rank)?;
+            let dt = xs.iter().fold(xs[0].dtype(), |a, t| promote(a, t.dtype()));
+            let xs: Vec<Tensor> = xs.into_iter().filter(|t| t.elem_count() > 0 || t.rank() == rank).map(|t| t.to_dtype(dt)).collect::<candle_core::Result<_>>()?;
+            single(Tensor::cat(&xs, dim)?)
+        }
+        "stack" => {
+            let xs = c.ts(0, "tensors")?;
+            let dim = c.i(1, "dim", Some(0))?;
+            let dim = if dim < 0 { (dim + xs[0].rank() as i64 + 1) as usize } else { dim as usize };
+            single(Tensor::stack(&xs, dim)?)
+        }
+        "split_with_sizes" | "split_with_sizes_copy" | "split" => {
+            let x = c.t(0, "self")?;
+            let dim = norm_dim(c.i(2, "dim", Some(0))?, x.rank())?;
+            let n = x.dim(dim)?;
+            let sizes: Vec<usize> = match c.get(1, "split_sizes").or_else(|| c.get(1, "split_size")) {
+                Some(V::Is(v)) => v.iter().map(|&s| s as usize).collect(),
+                Some(V::Ts(ts)) => ts
+                    .iter()
+                    .map(|t| {
+                        let v = t.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?[0];
+                        Ok(v.round() as usize)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(V::I(s)) => {
+                    let s = *s as usize;
+                    (0..n).step_by(s).map(|o| s.min(n - o)).collect()
+                }
+                other => bail!("{target}: bad split sizes {other:?}"),
+            };
+            let mut off = 0;
+            let mut out = Vec::new();
+            for s in sizes {
+                out.push(x.narrow(dim, off, s)?);
+                off += s;
+            }
+            out
+        }
+        "unbind" => {
+            let x = c.t(0, "self")?;
+            let dim = norm_dim(c.i(1, "dim", Some(0))?, x.rank())?;
+            (0..x.dim(dim)?).map(|i| x.narrow(dim, i, 1)?.squeeze(dim)).collect::<candle_core::Result<_>>()?
+        }
+        "constant_pad_nd" => {
+            let mut x = c.t(0, "self")?;
+            let pad = c.is(1, "pad")?;
+            let v = c.f(2, "value", Some(0.0))?;
+            for (k, pair) in pad.chunks(2).enumerate() {
+                let dim = x.rank() - 1 - k;
+                let (lo, hi) = (pair[0], pair.get(1).copied().unwrap_or(0));
+                if lo < 0 || hi < 0 {
+                    bail!("{target}: negative padding unsupported");
+                }
+                let mut parts = Vec::new();
+                let mut shape = x.dims().to_vec();
+                if lo > 0 {
+                    shape[dim] = lo as usize;
+                    parts.push(full(&shape, v, x.dtype(), x.device())?);
+                }
+                parts.push(x.clone());
+                if hi > 0 {
+                    shape[dim] = hi as usize;
+                    parts.push(full(&shape, v, x.dtype(), x.device())?);
+                }
+                x = Tensor::cat(&parts, dim)?;
+            }
+            single(x)
+        }
+
+        // ---- matmul / conv -------------------------------------------------
+        "mm" | "bmm" | "matmul" => {
+            let (a, b) = (c.t(0, "self")?, c.t(1, "mat2").or_else(|_| c.t(1, "other"))?);
+            let dt = promote(a.dtype(), b.dtype());
+            single(a.to_dtype(dt)?.contiguous()?.broadcast_matmul(&b.to_dtype(dt)?.contiguous()?)?)
+        }
+        "addmm" => {
+            let (bias, a, b) = (c.t(0, "self")?, c.t(1, "mat1")?, c.t(2, "mat2")?);
+            let (beta, alpha) = (c.f(3, "beta", Some(1.0))?, c.f(4, "alpha", Some(1.0))?);
+            let dt = promote(promote(a.dtype(), b.dtype()), bias.dtype());
+            let mut y = a.to_dtype(dt)?.contiguous()?.matmul(&b.to_dtype(dt)?.contiguous()?)?;
+            if alpha != 1.0 {
+                y = (y * alpha)?;
+            }
+            let bias = bias.to_dtype(dt)?;
+            let bias = if beta != 1.0 { (bias * beta)? } else { bias };
+            single(y.broadcast_add(&bias)?)
+        }
+        "convolution" => {
+            let (x, w) = (c.t(0, "input")?, c.t(1, "weight")?);
+            let b = c.opt_t(2, "bias")?;
+            let (stride, padding, dilation) = (c.is(3, "stride")?, c.is(4, "padding")?, c.is(5, "dilation")?);
+            if c.b(6, "transposed", false)? {
+                bail!("{target}: transposed convolution not implemented");
+            }
+            let groups = c.i(8, "groups", Some(1))? as usize;
+            let dt = promote(x.dtype(), w.dtype());
+            let (x, w) = (x.to_dtype(dt)?, w.to_dtype(dt)?);
+            let first = |v: &[i64], d: usize| v.first().map(|&s| s as usize).unwrap_or(d);
+            let y = match x.rank() {
+                4 => {
+                    if stride.windows(2).any(|p| p[0] != p[1]) || padding.windows(2).any(|p| p[0] != p[1]) {
+                        bail!("{target}: anisotropic stride/padding not implemented");
+                    }
+                    x.conv2d(&w, first(&padding, 0), first(&stride, 1), first(&dilation, 1), groups)?
+                }
+                3 => x.conv1d(&w, first(&padding, 0), first(&stride, 1), first(&dilation, 1), groups)?,
+                r => bail!("{target}: rank-{r} convolution not implemented"),
+            };
+            let y = match b {
+                Some(b) => {
+                    let mut shape = vec![1usize; y.rank()];
+                    shape[1] = b.elem_count();
+                    y.broadcast_add(&b.to_dtype(dt)?.reshape(shape)?)?
+                }
+                None => y,
+            };
+            single(y)
+        }
+
+        // ---- elementwise ---------------------------------------------------
+        "add" | "sub" => {
+            let alpha = c.f(2, "alpha", Some(1.0))?;
+            let rhs = match c.operand(1, "other")? {
+                V::T(t) if alpha != 1.0 => V::T((t * alpha)?),
+                V::T(t) => V::T(t),
+                s => V::F(scalar_val(&s)? * alpha),
+            };
+            let lhs = c.operand(0, "self")?;
+            single(if name == "add" { binary(lhs, rhs, |a, b| a.broadcast_add(b))? } else { binary(lhs, rhs, |a, b| a.broadcast_sub(b))? })
+        }
+        "rsub" => {
+            let alpha = c.f(2, "alpha", Some(1.0))?;
+            let x = c.t(0, "self")?;
+            let x = if alpha != 1.0 { (x * alpha)? } else { x };
+            single(binary(c.operand(1, "other")?, V::T(x), |a, b| a.broadcast_sub(b))?)
+        }
+        "mul" => single(binary(c.operand(0, "self")?, c.operand(1, "other")?, |a, b| a.broadcast_mul(b))?),
+        "div" => {
+            let lhs = match c.operand(0, "self")? {
+                V::T(t) if !is_float(t.dtype()) => V::T(t.to_dtype(DType::F32)?),
+                v => v,
+            };
+            let q = binary(lhs, c.operand(1, "other")?, |a, b| a.broadcast_div(b))?;
+            let mode = match c.kwargs.get("rounding_mode").or(c.args.get(2)) {
+                Some(V::S(s)) => Some(s.clone()),
+                _ => None,
+            };
+            single(match mode.as_deref() {
+                Some("floor") => q.floor()?,
+                Some("trunc") => {
+                    let sign = q.sign()?;
+                    (q.abs()?.floor()? * sign)?
+                }
+                _ => q,
+            })
+        }
+        "remainder" | "fmod" => {
+            let a = c.operand(0, "self")?;
+            let b = c.operand(1, "other")?;
+            let q = binary(a.clone(), b.clone(), |x, y| x.broadcast_div(y)?.floor())?;
+            let prod = binary(V::T(q), b, |x, y| x.broadcast_mul(y))?;
+            single(binary(a, V::T(prod), |x, y| x.broadcast_sub(y))?)
+        }
+        "floor_divide" => single(binary(c.operand(0, "self")?, c.operand(1, "other")?, |a, b| a.broadcast_div(b)?.floor())?),
+        "pow" => match (c.operand(0, "self")?, c.operand(1, "exponent")?) {
+            (V::T(x), V::T(e)) => single(binary(V::T(x), V::T(e), |a, b| a.broadcast_pow(b))?),
+            (V::T(x), e) => {
+                let e = scalar_val(&e)?;
+                let x = if is_float(x.dtype()) { x } else { x.to_dtype(DType::F32)? };
+                single(if e == 2.0 { x.sqr()? } else if e == 0.5 { x.sqrt()? } else if e == -0.5 { x.sqrt()?.recip()? } else { x.powf(e)? })
+            }
+            (s, V::T(e)) => single((scalar_like(scalar_val(&s)?, &e)?.broadcast_as(e.shape())?.log()? * &e)?.exp()?),
+            (a, b) => bail!("{target}: scalar ** scalar {a:?} {b:?}"),
+        },
+        "maximum" | "minimum" => {
+            let f = name == "maximum";
+            single(binary(c.operand(0, "self")?, c.operand(1, "other")?, move |a, b| if f { a.broadcast_maximum(b) } else { a.broadcast_minimum(b) })?)
+        }
+        "neg" => single(c.t(0, "self")?.neg()?),
+        "abs" => single(c.t(0, "self")?.abs()?),
+        "exp" => single(c.t(0, "self")?.exp()?),
+        "log" => single(c.t(0, "self")?.log()?),
+        "sqrt" => single(c.t(0, "self")?.sqrt()?),
+        "rsqrt" => single(c.t(0, "self")?.sqrt()?.recip()?),
+        "reciprocal" => single(c.t(0, "self")?.recip()?),
+        "sin" => single(c.t(0, "self")?.sin()?),
+        "cos" => single(c.t(0, "self")?.cos()?),
+        "tanh" => single(c.t(0, "self")?.tanh()?),
+        "erf" => single(c.t(0, "self")?.erf()?),
+        "floor" => single(c.t(0, "self")?.floor()?),
+        "ceil" => single(c.t(0, "self")?.ceil()?),
+        "round" => single(c.t(0, "self")?.round()?),
+        "sign" => single(c.t(0, "self")?.sign()?),
+        "sigmoid" => single(candle_nn::ops::sigmoid(&c.t(0, "self")?)?),
+        "silu" => single(c.t(0, "self")?.silu()?),
+        "relu" => single(c.t(0, "self")?.relu()?),
+        "gelu" => {
+            let x = c.t(0, "self")?;
+            let approx = match c.kwargs.get("approximate").or(c.args.get(1)) {
+                Some(V::S(s)) => s.clone(),
+                _ => "none".into(),
+            };
+            single(if approx == "tanh" { x.gelu()? } else { x.gelu_erf()? })
+        }
+        "clamp" | "clamp_min" | "clamp_max" => {
+            let mut x = c.t(0, "self")?;
+            let (lo, hi) = match name {
+                "clamp_min" => (c.get(1, "min").cloned(), None),
+                "clamp_max" => (None, c.get(1, "max").cloned()),
+                _ => (c.get(1, "min").cloned(), c.get(2, "max").cloned()),
+            };
+            if let Some(lo) = lo {
+                x = binary(V::T(x), lo, |a, b| a.broadcast_maximum(b))?;
+            }
+            if let Some(hi) = hi {
+                x = binary(V::T(x), hi, |a, b| a.broadcast_minimum(b))?;
+            }
+            single(x)
+        }
+        "where" => {
+            let cond = as_u8(c.t(0, "condition")?)?;
+            let a = c.operand(1, "self")?;
+            let b = c.operand(2, "other")?;
+            let like = match (&a, &b) {
+                (V::T(t), _) | (_, V::T(t)) => t.clone(),
+                _ => bail!("{target}: both branches scalar"),
+            };
+            let to_t = |v: V| -> Result<Tensor> {
+                match v {
+                    V::T(t) => Ok(t),
+                    s => scalar_like(scalar_val(&s)?, &like),
+                }
+            };
+            let (a, b) = (to_t(a)?, to_t(b)?);
+            let dt = promote(a.dtype(), b.dtype());
+            let shape = cond.shape().broadcast_shape_binary_op(a.shape(), "where")?;
+            let shape = shape.broadcast_shape_binary_op(b.shape(), "where")?;
+            single(cond.broadcast_as(&shape)?.where_cond(&a.to_dtype(dt)?.broadcast_as(&shape)?, &b.to_dtype(dt)?.broadcast_as(&shape)?)?)
+        }
+        "masked_fill" => {
+            let x = c.t(0, "self")?;
+            let mask = as_u8(c.t(1, "mask")?)?;
+            let v = match c.operand(2, "value")? {
+                V::T(t) => t.to_dtype(x.dtype())?,
+                s => scalar_like(scalar_val(&s)?, &x)?,
+            };
+            let shape = x.shape().broadcast_shape_binary_op(mask.shape(), "masked_fill")?;
+            single(mask.broadcast_as(&shape)?.where_cond(&v.broadcast_as(&shape)?, &x.broadcast_as(&shape)?)?)
+        }
+        "eq" => single(compare(&c, |a, b| a.broadcast_eq(b))?),
+        "ne" => single(compare(&c, |a, b| a.broadcast_ne(b))?),
+        "lt" => single(compare(&c, |a, b| a.broadcast_lt(b))?),
+        "le" => single(compare(&c, |a, b| a.broadcast_le(b))?),
+        "gt" => single(compare(&c, |a, b| a.broadcast_gt(b))?),
+        "ge" => single(compare(&c, |a, b| a.broadcast_ge(b))?),
+        "logical_not" | "bitwise_not" => single(as_u8(c.t(0, "self")?)?.eq(0u8)?),
+        "logical_and" | "bitwise_and" => single((as_u8(c.t(0, "self")?)?.broadcast_mul(&as_u8(c.t(1, "other")?)?))?),
+        "logical_or" | "bitwise_or" => {
+            let s = (as_u8(c.t(0, "self")?)?.to_dtype(DType::F32)?.broadcast_add(&as_u8(c.t(1, "other")?)?.to_dtype(DType::F32)?))?;
+            single(s.ne(0.0)?)
+        }
+
+        // ---- reductions ----------------------------------------------------
+        "mean" | "sum" | "amax" | "amin" | "prod" => {
+            let x = c.t(0, "self")?;
+            let dims = reduce_dims(&x, &c.is(1, "dim")?)?;
+            let keep = c.b(2, "keepdim", false)?;
+            let x = match c.dtype("dtype") {
+                Some(dt) => x.to_dtype(dt)?,
+                None if name == "mean" && !is_float(x.dtype()) => x.to_dtype(DType::F32)?,
+                None if name == "sum" && !is_float(x.dtype()) => x.to_dtype(DType::I64)?,
+                None => x,
+            };
+            let mut y = x.clone();
+            let mut sorted = dims.clone();
+            sorted.sort_unstable();
+            for &d in sorted.iter().rev() {
+                y = match name {
+                    "mean" => y.mean_keepdim(d)?,
+                    "sum" => y.sum_keepdim(d)?,
+                    "amax" => y.max_keepdim(d)?,
+                    "amin" => y.min_keepdim(d)?,
+                    _ => bail!("{target}: prod not implemented"),
+                };
+            }
+            if !keep {
+                let shape: Vec<usize> = y.dims().iter().enumerate().filter(|(i, _)| !sorted.contains(i)).map(|(_, &s)| s).collect();
+                y = y.reshape(shape)?;
+            }
+            single(y)
+        }
+        "var" => {
+            let x = c.t(0, "self")?;
+            let dims = reduce_dims(&x, &c.is(1, "dim")?)?;
+            let correction = c.f(2, "correction", Some(1.0))?;
+            let keep = c.b(3, "keepdim", false)?;
+            let mut mean = x.clone();
+            let mut n = 1usize;
+            for &d in &dims {
+                mean = mean.mean_keepdim(d)?;
+                n *= x.dim(d)?;
+            }
+            let mut sq = x.broadcast_sub(&mean)?.sqr()?;
+            for &d in &dims {
+                sq = sq.sum_keepdim(d)?;
+            }
+            let mut y = (sq / (n as f64 - correction))?;
+            if !keep {
+                let shape: Vec<usize> = y.dims().iter().enumerate().filter(|(i, _)| !dims.contains(i)).map(|(_, &s)| s).collect();
+                y = y.reshape(shape)?;
+            }
+            single(y)
+        }
+        "max" | "min" if overload == "dim" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            let keep = c.b(2, "keepdim", false)?;
+            let (v, i) = if name == "max" { (x.max_keepdim(d)?, x.argmax_keepdim(d)?) } else { (x.min_keepdim(d)?, x.argmin_keepdim(d)?) };
+            let (v, i) = if keep { (v, i) } else { (v.squeeze(d)?, i.squeeze(d)?) };
+            vec![v, i.to_dtype(DType::I64)?]
+        }
+        "argmax" | "argmin" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            let keep = c.b(2, "keepdim", false)?;
+            let i = if name == "argmax" { x.argmax_keepdim(d)? } else { x.argmin_keepdim(d)? };
+            single(if keep { i } else { i.squeeze(d)? }.to_dtype(DType::I64)?)
+        }
+        "cumsum" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            single(x.cumsum(d)?)
+        }
+        "_softmax" | "softmax" | "_log_softmax" | "log_softmax" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            let xf = x.to_dtype(DType::F32)?;
+            let max = xf.max_keepdim(d)?;
+            let e = xf.broadcast_sub(&max)?;
+            let y = if name.contains("log") {
+                let lse = e.exp()?.sum_keepdim(d)?.log()?;
+                e.broadcast_sub(&lse)?
+            } else {
+                let ex = e.exp()?;
+                ex.broadcast_div(&ex.sum_keepdim(d)?)?
+            };
+            single(y.to_dtype(x.dtype())?)
+        }
+        "native_layer_norm" => {
+            let x = c.t(0, "input")?;
+            let nshape = c.is(1, "normalized_shape")?;
+            let (w, b) = (c.opt_t(2, "weight")?, c.opt_t(3, "bias")?);
+            let eps = c.f(4, "eps", Some(1e-5))?;
+            let k = nshape.len();
+            let xf = x.to_dtype(DType::F32)?;
+            let lead: Vec<usize> = x.dims()[..x.rank() - k].to_vec();
+            let flat = xf.reshape((lead.iter().product::<usize>(), ()))?;
+            let mean = flat.mean_keepdim(D::Minus1)?;
+            let cen = flat.broadcast_sub(&mean)?;
+            let rstd = (cen.sqr()?.mean_keepdim(D::Minus1)? + eps)?.sqrt()?.recip()?;
+            let mut y = cen.broadcast_mul(&rstd)?.reshape(x.shape())?;
+            if let Some(w) = w {
+                y = y.broadcast_mul(&w.to_dtype(DType::F32)?)?;
+            }
+            if let Some(b) = b {
+                y = y.broadcast_add(&b.to_dtype(DType::F32)?)?;
+            }
+            let mut stat_shape = lead.clone();
+            stat_shape.extend(std::iter::repeat(1).take(k));
+            vec![y.to_dtype(x.dtype())?, mean.reshape(stat_shape.clone())?, rstd.reshape(stat_shape)?]
+        }
+
+        // ---- indexing ------------------------------------------------------
+        "embedding" => {
+            let (w, idx) = (c.t(0, "weight")?, c.t(1, "indices")?);
+            let flat = idx.flatten_all()?.to_dtype(DType::U32)?;
+            let mut shape = idx.dims().to_vec();
+            shape.push(w.dim(1)?);
+            single(w.index_select(&flat, 0)?.reshape(shape)?)
+        }
+        "index_select" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            single(x.index_select(&c.t(2, "index")?.to_dtype(DType::U32)?, d)?)
+        }
+        "index" => {
+            let x = c.t(0, "self")?;
+            let idx = match c.get(1, "indices") {
+                Some(V::OptTs(v)) => v.clone(),
+                Some(V::Ts(v)) => v.iter().cloned().map(Some).collect(),
+                other => bail!("{target}: bad indices {other:?}"),
+            };
+            let used: Vec<(usize, Tensor)> = idx.into_iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))).collect();
+            if used.is_empty() {
+                single(x)
+            } else if used.len() == 1 && used[0].1.dtype() == DType::U8 {
+                // Boolean mask indexing on dims d .. d + mask.rank()
+                let (d, mask) = &used[0];
+                let m_rank = mask.rank();
+                if *d != 0 {
+                    bail!("{target}: boolean-mask indexing only implemented starting at dim 0 (got dim {d})");
+                }
+                let mask_vals: Vec<u8> = mask.flatten_all()?.to_vec1()?;
+                let nonzero: Vec<u32> = mask_vals
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &v)| if v != 0 { Some(pos as u32) } else { None })
+                    .collect();
+                let n_keep = nonzero.len();
+                let tail = &x.dims()[m_rank..];
+                let mut flat_shape = vec![mask_vals.len()];
+                flat_shape.extend_from_slice(tail);
+                let x_flat = x.reshape(flat_shape)?;
+                let mut out_shape = vec![n_keep];
+                out_shape.extend_from_slice(tail);
+                if n_keep == 0 {
+                    single(full(&out_shape, 0.0, x.dtype(), x.device())?)
+                } else {
+                    let sel = Tensor::from_vec(nonzero, n_keep, x.device())?;
+                    single(x_flat.index_select(&sel, 0)?.reshape(out_shape)?)
+                }
+            } else if used.len() == 1 {
+                let (d, ix) = &used[0];
+                let dim_sz = x.dim(*d)? as i64;
+                let ix_i64 = ix.flatten_all()?.to_dtype(DType::I64)?;
+                let ix_vals: Vec<i64> = ix_i64.to_vec1()?;
+                let flat_u32: Vec<u32> = ix_vals
+                    .into_iter()
+                    .map(|v| (if v < 0 { v + dim_sz } else { v }) as u32)
+                    .collect();
+                let flat = Tensor::from_vec(flat_u32, ix.elem_count(), x.device())?;
+                let picked = x.index_select(&flat, *d)?;
+                let mut shape: Vec<usize> = x.dims()[..*d].to_vec();
+                shape.extend_from_slice(ix.dims());
+                shape.extend_from_slice(&x.dims()[*d + 1..]);
+                single(picked.reshape(shape)?)
+            } else {
+                // Multi-tensor integer advanced indexing: verify contiguous dims starting at 0
+                let k = used.len();
+                if used.iter().enumerate().any(|(i, (d, t))| *d != i || t.dtype() == DType::U8) {
+                    bail!("{target}: multi-tensor indexing requires contiguous integer tensors from dim 0");
+                }
+                // Broadcast all index tensors to common shape
+                let mut bcast_shape: Vec<usize> = Vec::new();
+                for (_, t) in &used {
+                    bcast_shape = broadcast_shape(&bcast_shape, t.dims())?;
+                }
+                let n_elem: usize = bcast_shape.iter().product::<usize>().max(1);
+                let mut linear = vec![0i64; n_elem];
+                let mut stride = 1i64;
+                for dim_idx in (0..k).rev() {
+                    let d_sz = x.dim(dim_idx)? as i64;
+                    let idx_t = used[dim_idx].1.broadcast_as(bcast_shape.as_slice())?.to_dtype(DType::I64)?;
+                    let vals: Vec<i64> = idx_t.flatten_all()?.to_vec1()?;
+                    for (acc, v) in linear.iter_mut().zip(vals) {
+                        let norm_v = if v < 0 { v + d_sz } else { v };
+                        *acc += norm_v * stride;
+                    }
+                    stride *= d_sz;
+                }
+                let flat_u32: Vec<u32> = linear.into_iter().map(|v| v as u32).collect();
+                let flat_idx = Tensor::from_vec(flat_u32, n_elem, x.device())?;
+                let tail = &x.dims()[k..];
+                let mut flat_x_shape = vec![stride as usize];
+                flat_x_shape.extend_from_slice(tail);
+                let picked = x.reshape(flat_x_shape)?.index_select(&flat_idx, 0)?;
+                let mut out_shape = bcast_shape;
+                out_shape.extend_from_slice(tail);
+                single(picked.reshape(out_shape)?)
+            }
+        }
+        "gather" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            single(x.gather(&c.t(2, "index")?.to_dtype(DType::U32)?.contiguous()?, d)?)
+        }
+
+        // ---- factories -----------------------------------------------------
+        "full" | "zeros" | "ones" | "empty" | "new_zeros" | "new_ones" | "new_full" | "new_empty" | "empty_strided" => {
+            let (shape_i, like): (usize, Option<Tensor>) = if name.starts_with("new_") { (1, Some(c.t(0, "self")?)) } else { (0, None) };
+            let shape: Vec<usize> = c.is(shape_i, "size")?.iter().map(|&s| s as usize).collect();
+            let v = match name {
+                "full" | "new_full" => c.f(shape_i + 1, "fill_value", None)?,
+                "ones" | "new_ones" => 1.0,
+                _ => 0.0,
+            };
+            let dt = c.dtype("dtype").or(like.as_ref().map(|t| t.dtype())).unwrap_or(DType::F32);
+            single(full(&shape, v, dt, device)?)
+        }
+        "full_like" | "zeros_like" | "ones_like" | "empty_like" => {
+            let x = c.t(0, "self")?;
+            let v = match name {
+                "full_like" => c.f(1, "fill_value", None)?,
+                "ones_like" => 1.0,
+                _ => 0.0,
+            };
+            single(full(x.dims(), v, c.dtype("dtype").unwrap_or(x.dtype()), x.device())?)
+        }
+        "scalar_tensor" => {
+            let v = c.f(0, "s", None)?;
+            single(full(&[], v, c.dtype("dtype").unwrap_or(DType::F32), device)?)
+        }
+        "arange" => {
+            let (start, end, step) = match overload {
+                "default" => (0.0, c.f(0, "end", None)?, 1.0),
+                "start" => (c.f(0, "start", None)?, c.f(1, "end", None)?, 1.0),
+                _ => (c.f(0, "start", None)?, c.f(1, "end", None)?, c.f(2, "step", Some(1.0))?),
+            };
+            let n = ((end - start) / step).ceil().max(0.0) as usize;
+            let vals: Vec<f64> = (0..n).map(|i| start + i as f64 * step).collect();
+            let dt = c.dtype("dtype").unwrap_or(if [start, end, step].iter().all(|v| v.fract() == 0.0) { DType::I64 } else { DType::F32 });
+            single(Tensor::new(vals.as_slice(), device)?.to_dtype(dt)?)
+        }
+        "copy" => {
+            let (dst, src) = (c.t(0, "self")?, c.t(1, "src")?);
+            single(src.to_dtype(dst.dtype())?.broadcast_as(dst.shape())?.contiguous()?)
+        }
+        "any" => {
+            let x = c.t(0, "self")?;
+            let x_f32 = x.to_dtype(DType::F32)?.abs()?;
+            let dims = c.is(1, "dim")?;
+            let keepdim = c.b(2, "keepdim", false)?;
+            let reduced = if dims.is_empty() {
+                if keepdim {
+                    let all_dims: Vec<usize> = (0..x.rank()).collect();
+                    x_f32.sum_keepdim(all_dims.as_slice())?
+                } else {
+                    x_f32.sum_all()?
+                }
+            } else {
+                let norm: Vec<usize> = dims.iter().map(|&d| norm_dim(d, x.rank())).collect::<Result<_>>()?;
+                if keepdim { x_f32.sum_keepdim(norm.as_slice())? } else { x_f32.sum(norm.as_slice())? }
+            };
+            let zero = full(reduced.dims(), 0.0, DType::F32, x.device())?;
+            single(reduced.gt(&zero)?)
+        }
+        "sym_size" => {
+            let x = c.t(0, "self")?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            let sz = x.dim(d)? as i64;
+            single(Tensor::new(sz, device)?)
+        }
+        "_local_scalar_dense" => {
+            let x = c.t(0, "self")?;
+            single(x)
+        }
+        _ => bail!("aten op `{target}` is not implemented in llm-rs's ATen executor"),
+    };
+
+    if res.len() != outputs.len() {
+        bail!("{target}: produced {} outputs, graph expects {}", res.len(), outputs.len());
+    }
+    for (name, t) in outputs.iter().zip(res) {
+        tensors.insert(name.clone(), t);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(target: &str, args: Vec<AtenArg>, inputs: &[(&str, Tensor)], n_out: usize) -> Result<Vec<Tensor>> {
+        let mut map: HashMap<String, Tensor> = inputs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let outs: Vec<String> = (0..n_out).map(|i| format!("o{i}")).collect();
+        execute(target, &args, &BTreeMap::new(), &outs, &mut map, &Device::Cpu, |w| Err(anyhow!("no weight {w}")))?;
+        Ok(outs.iter().map(|o| map[o].clone()).collect())
+    }
+
+    #[test]
+    fn promotion_and_broadcast() -> Result<()> {
+        let a = Tensor::new(&[[1f32, 2.], [3., 4.]], &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let b = Tensor::new(&[10f32, 20.], &Device::Cpu)?;
+        let o = run("aten.add.Tensor", vec![AtenArg::Act("a".into()), AtenArg::Act("b".into())], &[("a", a), ("b", b)], 1)?;
+        assert_eq!(o[0].dtype(), DType::F32);
+        assert_eq!(o[0].to_vec2::<f32>()?, vec![vec![11., 22.], vec![13., 24.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn slice_with_open_end_and_negative_dim() -> Result<()> {
+        let x = Tensor::arange(0f32, 10., &Device::Cpu)?.reshape((2, 5))?;
+        let o = run(
+            "aten.slice.Tensor",
+            vec![AtenArg::Act("x".into()), AtenArg::Int(-1), AtenArg::Int(1), AtenArg::Int(i64::MAX), AtenArg::Int(2)],
+            &[("x", x)],
+            1,
+        )?;
+        assert_eq!(o[0].to_vec2::<f32>()?, vec![vec![1., 3.], vec![6., 8.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_norm_returns_three_outputs() -> Result<()> {
+        let x = Tensor::new(&[[1f32, 3.]], &Device::Cpu)?;
+        let o = run(
+            "aten.native_layer_norm.default",
+            vec![AtenArg::Act("x".into()), AtenArg::Ints(vec![2]), AtenArg::None, AtenArg::None, AtenArg::Float(0.0)],
+            &[("x", x)],
+            3,
+        )?;
+        assert_eq!(o[0].to_vec2::<f32>()?, vec![vec![-1., 1.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_op_is_an_error() {
+        let err = run("aten.frobnicate.default", vec![], &[], 1).unwrap_err();
+        assert!(err.to_string().contains("not implemented"));
+    }
+}
+
+/// A self-contained exported graph (all-`Aten` ops) with its own weights,
+/// e.g. `vision.ir.json` + `vision.ir.safetensors` from `export_aten_ir.py`.
+pub struct AtenGraph {
+    pub ir: crate::graph::GraphIr,
+    weights: HashMap<String, Tensor>,
+    device: Device,
+}
+
+impl AtenGraph {
+    /// Load `<stem>.ir.json` and its sibling `<stem>.ir.safetensors`.
+    pub fn load(json_path: &std::path::Path, device: &Device) -> Result<Self> {
+        let ir = crate::graph::GraphIr::from_file(json_path)?;
+        if let Some(op) = ir.graph.ops.iter().find(|o| !matches!(o, crate::graph::Operator::Aten { .. })) {
+            bail!("{}: expected an all-ATen graph, found {op:?}", json_path.display());
+        }
+        let name = json_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let stem = name.strip_suffix(".json").unwrap_or(name);
+        let wpath = json_path.with_file_name(format!("{stem}.safetensors"));
+        let weights = candle_core::safetensors::load(&wpath, device)
+            .map_err(|e| anyhow!("loading graph weights {}: {e}", wpath.display()))?;
+        Ok(Self { ir, weights, device: device.clone() })
+    }
+
+    pub fn meta_usize(&self, key: &str) -> Option<usize> {
+        self.ir.meta.get(key).and_then(|v| v.as_u64()).map(|v| v as usize)
+    }
+
+    /// Run with named inputs; returns the declared outputs in order.
+    pub fn run(&self, inputs: HashMap<String, Tensor>) -> Result<Vec<Tensor>> {
+        run_graph(&self.ir, inputs, &self.weights, &self.device)
+    }
+}
+
+/// Execute an all-`Aten` graph, freeing each activation after its last use.
+pub fn run_graph(
+    ir: &crate::graph::GraphIr,
+    inputs: HashMap<String, Tensor>,
+    weights: &HashMap<String, Tensor>,
+    device: &Device,
+) -> Result<Vec<Tensor>> {
+    let mut last_use: HashMap<String, usize> = HashMap::new();
+    for (i, op) in ir.graph.ops.iter().enumerate() {
+        for n in op.input_names() {
+            last_use.insert(n, i);
+        }
+    }
+    let keep: std::collections::HashSet<&String> = ir.outputs.iter().collect();
+    let mut acts = inputs;
+    for (i, op) in ir.graph.ops.iter().enumerate() {
+        let crate::graph::Operator::Aten { target, args, kwargs, outputs } = op else {
+            bail!("run_graph: non-ATen op {op:?}");
+        };
+        execute(target, args, kwargs, outputs, &mut acts, device, |w| {
+            weights.get(w).cloned().ok_or_else(|| anyhow!("graph weight `{w}` missing"))
+        })
+        .map_err(|e| anyhow!("op #{i} {target}: {e}"))?;
+        for n in op.input_names() {
+            if last_use.get(&n) == Some(&i) && !keep.contains(&n) {
+                acts.remove(&n);
+            }
+        }
+    }
+    ir.outputs
+        .iter()
+        .map(|o| acts.remove(o).ok_or_else(|| anyhow!("graph output `{o}` was not produced")))
+        .collect()
+}

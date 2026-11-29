@@ -24,6 +24,15 @@ struct Args {
     #[arg(long)]
     ir_path: Option<PathBuf>,
 
+    /// Optional reference safetensors file (e.g. `vision.ir.check.safetensors`) containing
+    /// input tensors and reference outputs to verify numerical accuracy against HF/PyTorch.
+    #[arg(long)]
+    check: Option<PathBuf>,
+
+    /// Maximum allowed absolute error when `--check` is provided (default: 1e-2).
+    #[arg(long, default_value_t = 1e-2)]
+    check_atol: f32,
+
     /// Number of input patches for TimesFM demo forecast (default: 4).
     #[arg(long, default_value_t = 4)]
     num_patches: usize,
@@ -43,6 +52,84 @@ fn main() -> Result<()> {
         "Loaded Graph IR: model_type='{}', task='{}', ops={}, inputs={:?}, outputs={:?}",
         ir.model_type, ir.task, ir.graph.ops.len(), ir.inputs, ir.outputs
     );
+
+    // Self-contained ATen graph path (e.g. exported by scripts/export_aten_ir.py)
+    let is_all_aten = !ir.graph.ops.is_empty()
+        && ir.graph.ops.iter().all(|o| matches!(o, llm_core::graph::Operator::Aten { .. }));
+    if is_all_aten {
+        let dev = if cfg!(feature = "cuda") {
+            Device::new_cuda(0).unwrap_or(Device::Cpu)
+        } else {
+            Device::Cpu
+        };
+        let t_load = Instant::now();
+        let g = llm_core::backends::aten::AtenGraph::load(&ir_path, &dev)?;
+        println!("Loaded ATen graph weights onto {:?} in {:.2?}", dev, t_load.elapsed());
+
+        let check_path = args.check.ok_or_else(|| {
+            anyhow!("--check <file.safetensors> is required to run an all-ATen graph via run_ir")
+        })?;
+        let check_tensors = candle_core::safetensors::load(&check_path, &dev)?;
+        let mut inputs = HashMap::new();
+        for inp in &ir.inputs {
+            let t = check_tensors
+                .get(inp)
+                .ok_or_else(|| anyhow!("input '{}' missing from {}", inp, check_path.display()))?;
+            inputs.insert(inp.clone(), t.clone());
+        }
+
+        let t_run = Instant::now();
+        let outs = g.run(inputs)?;
+        println!("Executed ATen graph ({} ops) in {:.2?}", ir.graph.ops.len(), t_run.elapsed());
+
+        // Compare first output against reference tensor (by output name or "features")
+        for (i, out_t) in outs.iter().enumerate() {
+            let got: Vec<f32> = out_t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+            let finite = got.iter().all(|v| v.is_finite());
+            println!("  output[{}] shape={:?} finite={}", i, out_t.dims(), finite);
+            if !finite {
+                return Err(anyhow!("ATen output[{}] contains non-finite values!", i));
+            }
+            let ref_t = check_tensors
+                .get(&ir.outputs[i])
+                .or_else(|| if i == 0 { check_tensors.get("features") } else { None });
+            if let Some(ref_t) = ref_t {
+                let want: Vec<f32> = ref_t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                if got.len() != want.len() {
+                    return Err(anyhow!(
+                        "output[{}] len mismatch: got {} ({:?}) vs ref {} ({:?})",
+                        i, got.len(), out_t.dims(), want.len(), ref_t.dims()
+                    ));
+                }
+                let mut max_abs = 0.0f32;
+                let mut sum_abs = 0.0f64;
+                let mut dot = 0.0f64;
+                let mut ng = 0.0f64;
+                let mut nw = 0.0f64;
+                for (&a, &b) in got.iter().zip(want.iter()) {
+                    let d = (a - b).abs();
+                    if d > max_abs { max_abs = d; }
+                    sum_abs += d as f64;
+                    dot += (a as f64) * (b as f64);
+                    ng += (a as f64) * (a as f64);
+                    nw += (b as f64) * (b as f64);
+                }
+                let mean_abs = (sum_abs / got.len() as f64) as f32;
+                let cos = (dot / (ng.sqrt() * nw.sqrt()).max(1e-12)) as f32;
+                println!(
+                    "  vs HF ref: max_abs={:.6} mean_abs={:.6} cosine={:.6}",
+                    max_abs, mean_abs, cos
+                );
+                if max_abs > args.check_atol {
+                    return Err(anyhow!(
+                        "numerical mismatch: max_abs={:.6} > atol={:.6}",
+                        max_abs, args.check_atol
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let t_load = Instant::now();
     let mut backend = CandleBackend::new();

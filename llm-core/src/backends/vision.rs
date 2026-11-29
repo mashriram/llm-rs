@@ -46,6 +46,9 @@ pub struct VisionEncoder {
     /// `clip.use_silu` (llama.cpp's convention: `use_gelu = false` means
     /// QuickGELU, e.g. Granite Vision's SigLIP). Absent keys keep tanh-GELU.
     ffn_act: VisionAct,
+    /// A vision path exported from the original HF implementation
+    /// (`scripts/export_aten_ir.py vision`); when present, `encode` runs it.
+    ir_graph: Option<crate::backends::aten::AtenGraph>,
     /// `clip.vision.feature_layer` (GGUF) / HF config's equivalent - a
     /// LLaVA-NeXT-style "multi-layer feature" convention where the
     /// projector consumes CONCATENATED hidden states from several
@@ -90,9 +93,44 @@ fn rms_norm_no_scale(x: &Tensor, eps: f64) -> Result<Tensor> {
     if orig_dtype == DType::F32 { Ok(x_normed) } else { Ok(x_normed.to_dtype(orig_dtype)?) }
 }
 
+/// An exported vision graph: `path` itself (`*.ir.json`), or `vision.ir.json`
+/// in `path` (a directory) or next to it.
+fn find_vision_ir(path: &Path) -> Option<std::path::PathBuf> {
+    if path.is_file() && path.to_string_lossy().ends_with(".ir.json") {
+        return Some(path.to_path_buf());
+    }
+    let dir = if path.is_dir() { Some(path) } else { path.parent() };
+    dir.map(|d| d.join("vision.ir.json")).filter(|p| p.is_file())
+}
+
 impl VisionEncoder {
     pub fn load(path: &Path, device: &Device) -> Result<Self> {
         tracing::info!("Loading vision encoder mmproj / weights from {:?}", path);
+
+        if let Some(json) = find_vision_ir(path) {
+            let g = crate::backends::aten::AtenGraph::load(&json, device)?;
+            let image_size = g.meta_usize("image_size")
+                .ok_or_else(|| anyhow!("{}: meta.image_size missing", json.display()))?;
+            tracing::info!("Using exported vision graph {} ({} ops, {image_size}px)", json.display(), g.ir.graph.ops.len());
+            return Ok(Self {
+                weights: HashMap::new(),
+                image_size,
+                patch_size: 0,
+                hidden_dim: 0,
+                num_layers: 0,
+                num_heads: 0,
+                projection_dim: 0,
+                spatial_merge_size: 1,
+                is_deepstack_layers: Vec::new(),
+                // The graph takes [0, 1] RGB; normalization is inside it.
+                image_mean: [0.0; 3],
+                image_std: [1.0; 3],
+                transpose_square_weights: false,
+                feature_layers: None,
+                ffn_act: VisionAct::Gelu,
+                ir_graph: Some(g),
+            });
+        }
 
 
         let mut raw_weights = HashMap::new();
@@ -507,10 +545,18 @@ impl VisionEncoder {
             transpose_square_weights,
             feature_layers,
             ffn_act,
+            ir_graph: None,
         })
     }
 
     pub fn encode(&self, pixel_values: &Tensor) -> Result<Tensor> {
+        if let Some(g) = &self.ir_graph {
+            let x = pixel_values.to_dtype(DType::F32)?;
+            let mut out = g.run(HashMap::from([("image".to_string(), x)]))?;
+            let feats = out.remove(0);
+            // Exported features are [tokens, hidden] or [1, tokens, hidden].
+            return Ok(if feats.rank() == 2 { feats.unsqueeze(0)? } else { feats });
+        }
         // Multi-layer feature selection (LLaVA-NeXT `vision_feature_layer`
         // as a list) is a hard requirement of the projector's input width -
         // validate every requested index up front so an out-of-range value

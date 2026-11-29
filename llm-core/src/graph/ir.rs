@@ -30,6 +30,10 @@ pub struct GraphIr {
     pub inputs: Vec<String>,
     /// Ordered output activation names (e.g. `["logits"]` or `["noise_pred"]`).
     pub outputs: Vec<String>,
+    /// Free-form facts recorded by the exporter (e.g. `image_size`,
+    /// `num_tokens` for a vision encoder graph).
+    #[serde(default)]
+    pub meta: serde_json::Map<String, serde_json::Value>,
     pub graph: ComputeGraph,
 }
 
@@ -127,6 +131,7 @@ mod tests {
             task: "diffusion".into(),
             inputs: vec!["x".into()],
             outputs: vec!["y".into()],
+            meta: Default::default(),
             graph: g,
         };
         ir.validate().unwrap();
@@ -150,6 +155,7 @@ mod tests {
             task: "encoder".into(),
             inputs: vec!["x".into()],
             outputs: vec!["y".into()],
+            meta: Default::default(),
             graph: g,
         };
         assert!(ir.validate().is_err());

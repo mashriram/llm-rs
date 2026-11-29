@@ -272,6 +272,83 @@ pub enum Operator {
         input: String,
         output: String,
     },
+    /// One PyTorch core-ATen operation (`aten.<op>.<overload>`), as emitted by
+    /// `scripts/export_aten_ir.py` from the original HF implementation.
+    /// Executed by `backends::aten` - the architecture-independent path.
+    Aten {
+        target: String,
+        #[serde(default)]
+        args: Vec<AtenArg>,
+        #[serde(default)]
+        kwargs: std::collections::BTreeMap<String, AtenArg>,
+        outputs: Vec<String>,
+    },
+}
+
+mod serde_f64_nonfinite {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        if v.is_nan() {
+            s.serialize_str("nan")
+        } else if *v == f64::INFINITY {
+            s.serialize_str("inf")
+        } else if *v == f64::NEG_INFINITY {
+            s.serialize_str("-inf")
+        } else {
+            s.serialize_f64(*v)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum NumOrStr {
+            Num(f64),
+            Str(String),
+        }
+        match NumOrStr::deserialize(d)? {
+            NumOrStr::Num(x) => Ok(x),
+            NumOrStr::Str(s) => match s.as_str() {
+                "inf" | "Infinity" | "+inf" | "+Infinity" => Ok(f64::INFINITY),
+                "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
+                "nan" | "NaN" => Ok(f64::NAN),
+                other => Err(serde::de::Error::custom(format!("invalid float string `{other}`"))),
+            },
+        }
+    }
+}
+
+/// A typed ATen call argument.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", content = "v")]
+pub enum AtenArg {
+    /// An activation produced earlier in the graph (or a graph input).
+    Act(String),
+    /// A parameter/buffer/constant stored with the graph's weights.
+    Weight(String),
+    Acts(Vec<AtenArg>),
+    OptActs(Vec<Option<AtenArg>>),
+    Int(i64),
+    Ints(Vec<i64>),
+    Float(#[serde(with = "serde_f64_nonfinite")] f64),
+    Floats(Vec<f64>),
+    Bool(bool),
+    Bools(Vec<bool>),
+    Dtype(String),
+    Str(String),
+    None,
+}
+
+impl AtenArg {
+    fn collect_acts(&self, out: &mut Vec<String>) {
+        match self {
+            AtenArg::Act(n) => out.push(n.clone()),
+            AtenArg::Acts(v) => v.iter().for_each(|a| a.collect_acts(out)),
+            AtenArg::OptActs(v) => v.iter().flatten().for_each(|a| a.collect_acts(out)),
+            _ => {}
+        }
+    }
 }
 
 impl Operator {
@@ -319,6 +396,11 @@ impl Operator {
             Operator::DeepStackFuse { input, .. } => vec![input.clone(), "visual_embeddings".to_string()],
             Operator::PleInput { input_ids, text_embeddings, .. } => vec![input_ids.clone(), text_embeddings.clone()],
             Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
+            Operator::Aten { args, kwargs, .. } => {
+                let mut v = Vec::new();
+                args.iter().chain(kwargs.values()).for_each(|a| a.collect_acts(&mut v));
+                v
+            }
         }
     }
 
@@ -365,6 +447,7 @@ impl Operator {
             | Operator::Sigmoid { output, .. }
             | Operator::Relu { output, .. }
             | Operator::Exp { output, .. } => vec![output.clone()],
+            Operator::Aten { outputs, .. } => outputs.clone(),
         }
     }
 }

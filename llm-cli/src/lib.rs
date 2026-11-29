@@ -1289,6 +1289,8 @@ pub struct GenLoopResult {
     /// Set if the broadcast receiver fell behind (lagged) — the returned
     /// `tokens` may be an incomplete/truncated view of what was generated.
     pub lagged: bool,
+    /// Non-None if the engine reported a generation/prefill error for this sequence.
+    pub error: Option<String>,
 }
 
 /// Drain generation events for `seq_id` off `rx` until EOS, `max_new_tokens`
@@ -1311,6 +1313,11 @@ pub async fn consume_generation<F: FnMut(u32, &str)>(
     loop {
         match rx.recv().await {
             Ok(event) if event.seq_id == seq_id => {
+                if let Some(err) = event.error {
+                    eprintln!("\n[error] {err}");
+                    result.error = Some(err);
+                    break;
+                }
                 if result.ttft.is_none() {
                     result.ttft = Some(start.elapsed());
                 }
