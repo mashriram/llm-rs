@@ -103,22 +103,11 @@ impl LlmBackend for MockBackend {
     }
 }
 
+/// A tiny committed fixture, so these tests never depend on model files that
+/// exist only on a developer machine (`models/` is gitignored) - they used to
+/// pass locally and fail on every clean CI checkout.
 fn tokenizer_path() -> std::path::PathBuf {
-    let parent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let candidates = [
-        parent.join("qwen2.5-0.5b/tokenizer.json"),
-        parent.join("qwen2.5-1.5b/tokenizer.json"),
-        parent.join("models/qwen2.5-0.5b/tokenizer.json"),
-    ];
-    for p in &candidates {
-        if p.exists() {
-            return p.clone();
-        }
-    }
-    parent.join("qwen2.5-0.5b/tokenizer.json")
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenizer.json")
 }
 
 fn build_state(arch: &str, max_tokens_limit: usize) -> Arc<AppState> {

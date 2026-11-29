@@ -1,0 +1,7 @@
+# gemm-f16 (pulled in by candle-core) emits ARMv8.2 half-precision
+# instructions unconditionally on aarch64. Apple Silicon enables +fp16 by
+# default; generic Linux aarch64 targets do not, so the crate fails to compile
+# ("instruction requires: fullfp16"). Every server-class ARM64 core we target
+# (Graviton2+, Ampere Altra, Grace, Neoverse N1+) implements FEAT_FP16.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+fp16"]

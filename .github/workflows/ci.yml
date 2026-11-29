@@ -30,7 +30,7 @@ jobs:
         run: cargo test -p llm-core -p llm-scheduler -p llm-ffi
 
   macos-metal:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
