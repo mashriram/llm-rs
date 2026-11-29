@@ -37,4 +37,4 @@ jobs:
       - name: Check Metal / Apple Silicon build
         run: cargo check -p llm-cli --features metal
       - name: Core & scheduler tests (macOS ARM64)
-        run: cargo test -p llm-core --lib -p llm-scheduler --lib
+        run: cargo test -p llm-core -p llm-scheduler --lib
