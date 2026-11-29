@@ -310,6 +310,10 @@ pub struct BatchInput {
     /// sequence's prefill step (decode steps never re-splice). May be empty
     /// as a whole, meaning no sequence in this batch carries media.
     pub media: Vec<std::sync::Arc<MediaInputs>>,
+    /// Per-sequence: does the caller need this sequence's full logits row
+    /// (CPU-side sampling)? Rows that don't are reduced to their argmax on
+    /// the device and never copied back. Empty = every row is needed.
+    pub need_logits: Vec<bool>,
 }
 
 /// Output from a single forward pass.

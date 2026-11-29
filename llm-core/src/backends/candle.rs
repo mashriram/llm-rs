@@ -372,6 +372,15 @@ pub struct CandleBackend {
     /// cache stays bit-identical to reading the same chunk back from
     /// `gpu_kv_cache` (see the call site's `is_quantized` branch).
     kv_history_cache: Mutex<HashMap<(SeqId, usize), (usize, Tensor, Tensor)>>,
+    /// Paged KV pools (`[blocks, PAGE, n_kv, head_dim]`) per source layer,
+    /// used when `use_paged_kv` (CUDA, F16/BF16 KV). See `flash_paged`.
+    paged_kv_pools: Mutex<HashMap<usize, (Tensor, Tensor)>>,
+    use_paged_kv: bool,
+    /// Dtype dense (unquantized) matmuls run in: BF16 where the device
+    /// executes BF16 GEMMs correctly (probed at load - same exponent range as
+    /// F32, so no F16-style overflow, half the bandwidth, tensor cores), else
+    /// F32. Results are returned in F32 either way.
+    matmul_dtype: DType,
     explicit_dequantize: bool,
     use_vram_embeddings: bool,
     custom_mmproj_path: Option<std::path::PathBuf>,
@@ -463,6 +472,9 @@ impl CandleBackend {
             gpu_kv_cache: Mutex::new(HashMap::new()),
             seq_blocks: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
+            paged_kv_pools: Mutex::new(HashMap::new()),
+            use_paged_kv: false,
+            matmul_dtype: DType::F32,
             explicit_dequantize,
             use_vram_embeddings,
             custom_mmproj_path: None,
@@ -929,6 +941,9 @@ impl LlmBackend for CandleBackend {
         );
 
         let mut weights: HashMap<String, Tensor> = HashMap::new();
+        // Per-dimension RoPE frequency divisors derived from an HF config
+        // (same semantics as GGUF's `rope_freqs.weight`), installed below.
+        let mut config_rope_freqs: Option<Tensor> = None;
         let mut quantized_weights: HashMap<String, candle_core::quantized::QTensor> = HashMap::new();
         let mut packed_qmatmuls: HashMap<String, candle_core::quantized::QMatMul> = HashMap::new();
 
@@ -1604,13 +1619,29 @@ impl LlmBackend for CandleBackend {
             // Read partial RoPE dimension from HF config.json if declared.
             if let Some(ref cv) = config_value {
                 let tc = cv.get("text_config").unwrap_or(cv);
-                let prf = tc.get("partial_rotary_factor")
-                    .or_else(|| tc.get("rope_parameters").and_then(|rp| rp.get("partial_rotary_factor")))
-                    .or_else(|| tc.get("rope_parameters").and_then(|rp| rp.get("full_attention")).and_then(|fa| fa.get("partial_rotary_factor")))
-                    .and_then(|v| v.as_f64());
-                if let Some(factor) = prf {
-                    if factor > 0.0 && factor < 1.0 {
-                        self.rope_dim = Some(((meta.head_dim as f64) * factor).round() as usize);
+                let full = tc.get("rope_parameters").and_then(|rp| rp.get("full_attention"));
+                let proportional = full.and_then(|f| f.get("rope_type")).and_then(|v| v.as_str()) == Some("proportional");
+                if proportional {
+                    // HF `_compute_proportional_rope_parameters`: over the full
+                    // (global) head_dim, the first `factor * hd / 2` frequency
+                    // pairs rotate at 1/theta^(2i/hd); the rest get inv_freq 0
+                    // (pass through). Expressed as GGUF-style divisors so the
+                    // one existing `rope_freqs` path applies it - only to layers
+                    // whose half_dim matches (sliding layers keep default RoPE).
+                    let hd = tc.get("global_head_dim").or_else(|| tc.get("head_dim"))
+                        .and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(meta.head_dim);
+                    let factor = full.and_then(|f| f.get("partial_rotary_factor")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let angles = ((factor * hd as f64) as usize) / 2;
+                    let divisors: Vec<f32> = (0..hd / 2).map(|i| if i < angles { 1.0 } else { 1e30 }).collect();
+                    config_rope_freqs = Some(Tensor::from_vec(divisors, hd / 2, &Device::Cpu)?);
+                } else {
+                    let prf = tc.get("partial_rotary_factor")
+                        .or_else(|| tc.get("rope_parameters").and_then(|rp| rp.get("partial_rotary_factor")))
+                        .and_then(|v| v.as_f64());
+                    if let Some(factor) = prf {
+                        if factor > 0.0 && factor < 1.0 {
+                            self.rope_dim = Some(((meta.head_dim as f64) * factor).round() as usize);
+                        }
                     }
                 }
             }
@@ -2198,6 +2229,32 @@ impl LlmBackend for CandleBackend {
         // own name is assumed to be this tied-alias case, and gets a
         // SEPARATE transposed entry materialized under the alias name,
         // leaving the original (aliased-to) tensor untouched.
+        if let Some(rf) = config_rope_freqs.take() {
+            weights.entry("rope_freqs.weight".to_string()).or_insert(rf);
+        }
+        self.inv_freq_cache.lock().clear();
+        // Hardware-aware dense matmul dtype (see `matmul_dtype`).
+        self.matmul_dtype = if self.device.is_cpu() { DType::F32 } else { probe_bf16_matmul(&self.device) };
+        if self.matmul_dtype == DType::BF16 {
+            println!("  [matmul] device supports BF16 GEMM: dense weights in BF16 (F32 accumulate/outputs)");
+            // Unquantized GGUF tensors (F32/F16/BF16) arrive as QMatMul::Tensor
+            // in F32; move them to the dense BF16 path instead.
+            let mut cache = self.qmatmul_cache.lock();
+            let dense: Vec<String> = cache
+                .iter()
+                .filter(|(_, q)| !matches!(q, candle_core::quantized::QMatMul::QTensor(_)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in dense {
+                if let Some(q) = cache.remove(&name) {
+                    let t = match q {
+                        candle_core::quantized::QMatMul::Tensor(t) | candle_core::quantized::QMatMul::TensorF16(t) => t,
+                        candle_core::quantized::QMatMul::QTensor(_) => continue,
+                    };
+                    weights.insert(name, t);
+                }
+            }
+        }
         if !weights.is_empty() {
             let matmul_weight_names: std::collections::HashSet<String> = graph
                 .ops
@@ -2224,6 +2281,11 @@ impl LlmBackend for CandleBackend {
                 if let Some(w) = weights.get(name) {
                     if w.rank() == 2 {
                         let prepared = w.transpose(0, 1)?.contiguous()?;
+                        let prepared = if !self.device.is_cpu() && prepared.dtype() != self.matmul_dtype {
+                            prepared.to_dtype(self.matmul_dtype)?
+                        } else {
+                            prepared
+                        };
                         weights.insert(name.clone(), prepared);
                         pretransposed.insert(name.clone());
                     }
@@ -2257,16 +2319,23 @@ impl LlmBackend for CandleBackend {
 
         let kv_cache = RawKvCache::new();
 
+        let kv_dtype = match std::env::var("LLM_KV_DTYPE").as_deref() {
+            Ok("q8") | Ok("Q8") => KvDtype::Q8,
+            Ok("q4") | Ok("Q4") => KvDtype::Q4,
+            _ => KvDtype::F16,
+        };
+        self.use_paged_kv = matches!(self.compute_dtype, DType::F16 | DType::BF16)
+            && flash_paged::paged_eligible(kv_dtype, &self.device, (0..meta.n_layers).map(|l| meta.get_head_dim(l)));
+        self.paged_kv_pools.lock().clear();
+        if self.use_paged_kv {
+            println!("  [kv] paged KV cache: {}-token pages, fused paged flash-attention", flash_paged::PAGED_BLOCK_SIZE);
+        }
         self.kv_config = KvCacheConfig {
             n_layers: meta.n_layers,
             n_kv_heads: meta.n_kv_heads,
             head_dim: meta.head_dim,
-            block_size: 16,
-            dtype: match std::env::var("LLM_KV_DTYPE").as_deref() {
-                Ok("q8") | Ok("Q8") => KvDtype::Q8,
-                Ok("q4") | Ok("Q4") => KvDtype::Q4,
-                _ => KvDtype::F16,
-            },
+            block_size: if self.use_paged_kv { flash_paged::PAGED_BLOCK_SIZE } else { 16 },
+            dtype: kv_dtype,
         };
 
         self.weights = weights;
@@ -2712,6 +2781,13 @@ impl LlmBackend for CandleBackend {
         let profile_t_op_loop_start = Instant::now();
 
         let mut cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)> = HashMap::new();
+        // Paged-KV per-step tables (built once, shared by every layer).
+        let paged_step = if self.use_paged_kv {
+            let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
+            Some(flash_paged::PagedStep::build(&batch.cu_seqlens, &batch.block_tables, &before, &self.device)?)
+        } else {
+            None
+        };
 
         // Execute operators sequentially
         for (idx, op) in graph.ops.iter().enumerate() {
@@ -2814,8 +2890,9 @@ impl LlmBackend for CandleBackend {
                         // 28 layers) that generated correctly once forced to F32 here, and
                         // correctly on the CPU backend (which already used F32 throughout)
                         // the whole time.
-                        let in_t_aligned = if in_t.dtype() != DType::F32 {
-                            in_t.to_dtype(DType::F32)?
+                        let mm_dt = if self.device.is_cpu() { DType::F32 } else { self.matmul_dtype };
+                        let in_t_aligned = if in_t.dtype() != mm_dt {
+                            in_t.to_dtype(mm_dt)?
                         } else {
                             in_t.clone()
                         };
@@ -2832,8 +2909,8 @@ impl LlmBackend for CandleBackend {
                         // once at load, replacing the original entry instead of duplicating
                         // it, avoids that entirely.
                         let w_t_final = self.get_weight(weight, &mut local_cache)?.to_device(in_t.device())?;
-                        let w_t_final = if w_t_final.dtype() != DType::F32 {
-                            w_t_final.to_dtype(DType::F32)?
+                        let w_t_final = if w_t_final.dtype() != mm_dt {
+                            w_t_final.to_dtype(mm_dt)?
                         } else {
                             w_t_final
                         };
@@ -3035,6 +3112,34 @@ impl LlmBackend for CandleBackend {
                         (1.0 / (layer_head_dim as f64).sqrt()) as f32
                     };
 
+                    let att_out_flat = if let Some(ps) = paged_step.as_ref() {
+                        let (k_pool, v_pool) = {
+                            let mut pools = self.paged_kv_pools.lock();
+                            let need = ps.max_block + 1;
+                            let cur = pools.get(&src_layer).map(|(k, _)| k.dim(0)).transpose()?.unwrap_or(0);
+                            if cur < need {
+                                // Grow by doubling; existing pages are copied once.
+                                let cap = need.next_power_of_two().max(64);
+                                let shape = (cap, flash_paged::PAGED_BLOCK_SIZE, n_kv_heads, layer_head_dim);
+                                let kz = Tensor::zeros(shape, self.compute_dtype, q_dev)?;
+                                let vz = Tensor::zeros(shape, self.compute_dtype, q_dev)?;
+                                if let Some((ko, vo)) = pools.get(&src_layer) {
+                                    kz.slice_set(ko, 0, 0)?;
+                                    vz.slice_set(vo, 0, 0)?;
+                                }
+                                pools.insert(src_layer, (kz, vz));
+                            }
+                            pools.get(&src_layer).cloned().ok_or_else(|| anyhow!("paged KV pool for layer {src_layer} missing"))?
+                        };
+                        if let (Some(k4), Some(v4)) = (k_4d.as_ref(), v_4d.as_ref()) {
+                            let d = n_kv_heads * layer_head_dim;
+                            flash_paged::write_pool(&k_pool, &ps.slots, &k4.reshape((seq_len, d))?)?;
+                            flash_paged::write_pool(&v_pool, &ps.slots, &v4.reshape((seq_len, d))?)?;
+                        }
+                        let q3 = q_4d_rotated.squeeze(0)?;
+                        let out = flash_paged::paged_attention(&q3, &k_pool, &v_pool, ps, softmax_scale, window_len)?;
+                        out.reshape((seq_len, layer_n_heads * layer_head_dim))?
+                    } else {
                     for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
                         let block_table = &batch.block_tables[i];
                         let offset = kv_cache.get_seq_len(seq_id);
@@ -3375,6 +3480,8 @@ impl LlmBackend for CandleBackend {
                         Tensor::cat(&att_outputs, 0)?
                     };
 
+                    att_out_flat
+                    };
                     let total_tokens_out = att_out_flat.dim(0)?;
                     let mut att_out = att_out_flat.reshape((1, total_tokens_out, layer_n_heads * layer_head_dim))?;
                     if let Ok(q_gate) = ctx.get(&format!("layer_{}_q_gate", layer_idx)) {
@@ -4044,44 +4151,40 @@ impl LlmBackend for CandleBackend {
         // sequence's LAST token, i.e. `cu_seqlens[i + 1] - 1`, not at a shared
         // `seq_len - 1` offset (which was only ever correct when every sequence
         // in the batch had the same length).
-        let mut next_tokens = Vec::with_capacity(num_seqs);
-        let mut batch_logits = Vec::with_capacity(num_seqs);
 
-        let logits_is_presliced = logits.dim(1)? == num_seqs && num_seqs < total_tokens;
-        // Single batched D2H transfer for all sequences in the batch (1 CUDA sync
-        // instead of N sequential stalls at high concurrency).
-        let all_seq_logits: Vec<Vec<f32>> = if logits_is_presliced || logits.dim(1)? == num_seqs {
-            logits.squeeze(0)?.to_dtype(DType::F32)?.to_vec2::<f32>()?
+        // One row per sequence: the logits at each sequence's LAST token.
+        let rows = if logits.dim(1)? == num_seqs {
+            logits.squeeze(0)?
         } else {
-            let mut per_seq = Vec::with_capacity(num_seqs);
             for i in 0..num_seqs {
-                let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
-                if this_seq_len == 0 {
+                if batch.cu_seqlens[i + 1] == batch.cu_seqlens[i] {
                     return Err(anyhow!(
-                        "forward_pass: sequence at batch index {} has zero tokens (cu_seqlens[{}]={}, cu_seqlens[{}]={}) — cannot extract next-token logits",
-                        i, i, batch.cu_seqlens[i], i + 1, batch.cu_seqlens[i + 1]
+                        "forward_pass: sequence at batch index {i} has zero tokens - cannot extract next-token logits"
                     ));
                 }
-                let last_abs_idx = batch.cu_seqlens[i + 1] as usize - 1;
-                let seq_logits_t = logits.narrow(0, 0, 1)?.narrow(1, last_abs_idx, 1)?.squeeze(0)?.squeeze(0)?;
-                per_seq.push(seq_logits_t.to_dtype(DType::F32)?.to_vec1::<f32>()?);
             }
-            per_seq
+            let last: Vec<u32> = (0..num_seqs).map(|i| batch.cu_seqlens[i + 1] - 1).collect();
+            let idx = Tensor::from_vec(last, num_seqs, logits.device())?;
+            logits.squeeze(0)?.index_select(&idx, 0)?
         };
-
-        for seq_logits in all_seq_logits {
-            let mut max_idx = 0;
-            let mut max_val_ref = f32::NEG_INFINITY;
-            for (idx, &val) in seq_logits.iter().enumerate() {
-                if !val.is_nan() && val > max_val_ref {
-                    max_val_ref = val;
-                    max_idx = idx;
-                }
+        // Argmax on the device for every row (NaN-free rows; NaN logits are a
+        // model bug surfaced elsewhere); only `num_seqs` ids cross to the host.
+        let next_tokens: Vec<TokenId> = rows.to_dtype(DType::F32)?.argmax(candle_core::D::Minus1)?.to_dtype(DType::U32)?.to_vec1::<u32>()?;
+        // Full rows only for sequences that sample on the host.
+        let wanted: Vec<u32> = (0..num_seqs as u32)
+            .filter(|&i| batch.need_logits.is_empty() || batch.need_logits.get(i as usize).copied().unwrap_or(true))
+            .collect();
+        let batch_logits: Vec<Vec<f32>> = if wanted.is_empty() {
+            vec![Vec::new(); num_seqs]
+        } else {
+            let idx = Tensor::from_vec(wanted.clone(), wanted.len(), rows.device())?;
+            let fetched = rows.index_select(&idx, 0)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            let mut out = vec![Vec::new(); num_seqs];
+            for (k, row) in wanted.into_iter().zip(fetched) {
+                out[k as usize] = row;
             }
-
-            next_tokens.push(max_idx as TokenId);
-            batch_logits.push(seq_logits);
-        }
+            out
+        };
 
         if profile_step {
             profile_stage_times.insert("02_post_loop_logits_argmax", profile_t_post_loop_start.elapsed());
@@ -4115,6 +4218,20 @@ impl LlmBackend for CandleBackend {
     fn kv_cache_config(&self) -> KvCacheConfig {
         self.kv_config
     }
+}
+
+/// BF16 if this device computes a BF16 GEMM correctly, else F32. A real
+/// probe, not a device-name table: covers any CUDA arch / Metal GPU.
+fn probe_bf16_matmul(device: &Device) -> DType {
+    let ok = (|| -> Result<bool> {
+        let a = Tensor::arange(0f32, 64., device)?.reshape((8, 8))?;
+        let want = a.matmul(&a.t()?)?;
+        let got = a.to_dtype(DType::BF16)?.matmul(&a.t()?.to_dtype(DType::BF16)?)?.to_dtype(DType::F32)?;
+        let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        let err = (want - got)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        Ok(err.is_finite() && err <= 1e-2 * scale)
+    })();
+    if matches!(ok, Ok(true)) { DType::BF16 } else { DType::F32 }
 }
 
 /// A mono 16-bit PCM WAV of `samples` zero samples at 16 kHz, used only to
@@ -4210,6 +4327,7 @@ mod tests {
             block_tables: vec![vec![0], vec![1]],
             is_prefill: vec![true, true],
             media: Vec::new(),
+            need_logits: Vec::new(),
         };
 
         let err = backend.forward_pass(&batch).expect_err(
@@ -4231,6 +4349,7 @@ mod tests {
             block_tables: vec![vec![0], vec![1]],
             is_prefill: vec![true, true],
             media: Vec::new(),
+            need_logits: Vec::new(),
         };
         let err = backend.forward_pass(&batch).expect_err(
             "cu_seqlens with the wrong number of entries must be a hard error"

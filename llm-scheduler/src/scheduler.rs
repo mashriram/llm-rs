@@ -244,6 +244,7 @@ impl Scheduler {
             block_tables,
             is_prefill,
             media,
+            need_logits: self.running_queue.iter().map(|s| !is_greedy(&s.sample_params)).collect(),
         };
 
         // 3. Execute Forward Pass
@@ -272,8 +273,9 @@ impl Scheduler {
             // request being served in this batch. Isolate the failure to
             // just this sequence: log it, send it a terminal event, abort
             // only it, and keep processing the rest of the batch normally.
-            let next_token = if let Some(ref logits_vec) = batch_output.logits {
-                match self.backend.sample(&logits_vec[i], &seq.sample_params, &seq.token_history) {
+            let row = batch_output.logits.as_ref().and_then(|l| l.get(i)).filter(|r| !r.is_empty());
+            let next_token = if let Some(row) = row {
+                match self.backend.sample(row, &seq.sample_params, &seq.token_history) {
                     Ok(token) => token,
                     Err(e) => {
                         let msg = format!("Sampling failed for seq {}: {}", seq_id, e);
@@ -413,4 +415,10 @@ impl Scheduler {
             .capacity()
             .saturating_sub(self.block_allocator.free_blocks())
     }
+}
+
+/// Greedy decoding: the backend's device-side argmax is the exact answer, so
+/// the full logits row never has to leave the device.
+fn is_greedy(p: &SampleParams) -> bool {
+    p.temperature <= 1e-5 && (p.repetition_penalty - 1.0).abs() < 1e-6
 }

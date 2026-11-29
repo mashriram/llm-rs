@@ -884,6 +884,7 @@ fn test_backend_forward_pass_returns_one_token_per_sequence() {
         block_tables: vec![vec![], vec![], vec![]],
         is_prefill: vec![true, true, true],
         media: Vec::new(),
+        need_logits: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.next_tokens.len(), 3, "one output token per sequence");
@@ -901,6 +902,7 @@ fn test_backend_forward_pass_seq_ids_match_output() {
         block_tables: vec![vec![], vec![]],
         is_prefill: vec![false, false],
         media: Vec::new(),
+        need_logits: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.seq_ids, seq_ids, "output seq_ids must match input seq_ids");
@@ -917,6 +919,7 @@ fn test_backend_forward_pass_called_correct_number_of_times() {
             block_tables: vec![vec![]],
             is_prefill: vec![false],
             media: Vec::new(),
+            need_logits: Vec::new(),
         };
         backend.forward_pass(&batch).unwrap();
     }

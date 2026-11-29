@@ -366,6 +366,7 @@ mod tests {
             block_tables: vec![vec![0], vec![1]],
             is_prefill: vec![true, true],
             media: Vec::new(),
+            need_logits: Vec::new(),
         };
 
         let mut kv_cache = RawKvCache::new();
@@ -414,6 +415,7 @@ mod tests {
             block_tables: vec![vec![0]],
             is_prefill: vec![true],
             media: Vec::new(),
+            need_logits: Vec::new(),
         };
         let kv_cache = RawKvCache::new();
         let head_dim = 4;

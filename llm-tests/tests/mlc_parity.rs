@@ -1348,6 +1348,7 @@ fn test_engine_generate() {
         block_tables: vec![vec![0]],
         is_prefill: vec![true],
         media: Vec::new(),
+        need_logits: Vec::new(),
     };
     let res = backend.forward_pass(&input).unwrap();
     outputs.extend(res.next_tokens);

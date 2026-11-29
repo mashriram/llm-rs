@@ -166,3 +166,145 @@ pub(crate) fn try_run(
     // requires `Device::Cuda`.
     Ok(None)
 }
+
+// ---------------------------------------------------------------------------
+// True paged KV cache (vLLM-style): one preallocated pool per layer, new
+// tokens scattered into their slots in place, attention reading the pool
+// through the block table. No per-step history copies.
+// ---------------------------------------------------------------------------
+
+/// Tokens per KV page for the paged path (the paged flash kernel tiles K/V
+/// in 32-token chunks, so pages must be a multiple of 32).
+pub(crate) const PAGED_BLOCK_SIZE: usize = 32;
+
+/// Per-step tables shared by every layer of one forward pass.
+pub(crate) struct PagedStep {
+    /// `[total_new_tokens]` u32: destination slot (`block * PAGE + offset`).
+    pub slots: Tensor,
+    /// `[batch, max_blocks]` u32, zero-padded.
+    pub block_table: Tensor,
+    /// Cumulative new-token / total-token lengths, `[batch + 1]` u32.
+    pub seqlens_q: Tensor,
+    pub seqlens_k: Tensor,
+    pub max_q: usize,
+    pub max_k: usize,
+    /// Largest physical block id referenced this step.
+    pub max_block: usize,
+}
+
+impl PagedStep {
+    /// `seq_lens_before[i]`: tokens already cached for sequence `i`.
+    pub(crate) fn build(
+        cu_seqlens: &[u32],
+        block_tables: &[Vec<crate::types::BlockId>],
+        seq_lens_before: &[usize],
+        device: &Device,
+    ) -> Result<Self> {
+        let b = block_tables.len();
+        let mut slots = Vec::with_capacity(*cu_seqlens.last().unwrap_or(&0) as usize);
+        let mut cu_k = Vec::with_capacity(b + 1);
+        cu_k.push(0u32);
+        let (mut max_q, mut max_k, mut max_block, mut max_blocks) = (0usize, 0usize, 0usize, 1usize);
+        for i in 0..b {
+            let n = (cu_seqlens[i + 1] - cu_seqlens[i]) as usize;
+            let before = seq_lens_before[i];
+            for t in 0..n {
+                let abs = before + t;
+                let blk = *block_tables[i].get(abs / PAGED_BLOCK_SIZE).ok_or_else(|| {
+                    anyhow::anyhow!("paged KV: token {abs} beyond sequence {i}'s block table ({} blocks)", block_tables[i].len())
+                })? as usize;
+                slots.push((blk * PAGED_BLOCK_SIZE + abs % PAGED_BLOCK_SIZE) as u32);
+            }
+            let total = before + n;
+            cu_k.push(cu_k[i] + total as u32);
+            max_q = max_q.max(n);
+            max_k = max_k.max(total);
+            let used = total.div_ceil(PAGED_BLOCK_SIZE);
+            max_blocks = max_blocks.max(used);
+            if let Some(m) = block_tables[i][..used.min(block_tables[i].len())].iter().max() {
+                max_block = max_block.max(*m as usize);
+            }
+        }
+        let mut table = vec![0u32; b * max_blocks];
+        for (i, bt) in block_tables.iter().enumerate() {
+            for (j, &blk) in bt.iter().take(max_blocks).enumerate() {
+                table[i * max_blocks + j] = blk;
+            }
+        }
+        Ok(Self {
+            slots: Tensor::from_vec(slots.clone(), slots.len(), device)?,
+            block_table: Tensor::from_vec(table, (b, max_blocks), device)?,
+            seqlens_q: Tensor::from_slice(cu_seqlens, cu_seqlens.len(), device)?,
+            seqlens_k: Tensor::from_vec(cu_k, b + 1, device)?,
+            max_q,
+            max_k,
+            max_block,
+        })
+    }
+}
+
+/// Write this step's new K/V rows (`[tokens, n_kv * head_dim]`) into a pool
+/// (`[blocks, PAGE, n_kv, head_dim]`) in place.
+pub(crate) fn write_pool(pool: &Tensor, slots: &Tensor, new_rows: &Tensor) -> Result<()> {
+    let (nb, page, nkv, hd) = pool.dims4()?;
+    let d = nkv * hd;
+    let flat = pool.reshape((nb * page, d))?;
+    let rows = new_rows.to_dtype(pool.dtype())?.contiguous()?;
+    let idx = slots.unsqueeze(1)?.broadcast_as((slots.dim(0)?, d))?.contiguous()?;
+    flat.scatter_set(&idx, &rows, 0)?;
+    Ok(())
+}
+
+/// One paged-attention call for the whole batch. `q`: `[tokens, heads, hd]`.
+#[cfg(feature = "cuda")]
+pub(crate) fn paged_attention(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    step: &PagedStep,
+    softmax_scale: f32,
+    window_len: Option<usize>,
+) -> Result<Tensor> {
+    let q = q.to_dtype(k_pool.dtype())?.contiguous()?;
+    let left = window_len.map(|w| w.saturating_sub(1));
+    Ok(candle_flash_attn::flash_attn_varlen_paged_windowed(
+        &q,
+        k_pool,
+        v_pool,
+        &step.seqlens_q,
+        &step.seqlens_k,
+        &step.block_table,
+        None,
+        step.max_q,
+        step.max_k,
+        softmax_scale,
+        left,
+        Some(0),
+        PAGED_BLOCK_SIZE,
+        None,
+    )?)
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn paged_attention(
+    _q: &Tensor,
+    _k_pool: &Tensor,
+    _v_pool: &Tensor,
+    _step: &PagedStep,
+    _softmax_scale: f32,
+    _window_len: Option<usize>,
+) -> Result<Tensor> {
+    Err(anyhow::anyhow!("paged KV attention requires the `cuda` feature"))
+}
+
+/// Whether the paged KV path applies: CUDA build, CUDA device, F16/BF16 KV,
+/// every layer's head_dim supported by the kernel. Decided once at load.
+pub(crate) fn paged_eligible(dtype: KvDtype, device: &Device, head_dims: impl IntoIterator<Item = usize>) -> bool {
+    if !cfg!(feature = "cuda") || !matches!(device, Device::Cuda(_)) || !matches!(dtype, KvDtype::F16 | KvDtype::BF16) {
+        return false;
+    }
+    if matches!(std::env::var("LLM_PAGED_KV").as_deref(), Ok("0") | Ok("false")) {
+        return false;
+    }
+    head_dims.into_iter().all(|h| h > 0 && h <= 512 && h % 8 == 0)
+}
