@@ -308,7 +308,8 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         "per_layer_input_gate.weight" => layer.per_layer_input_gate = Some(name.clone()),
                         "per_layer_projection.weight" => layer.per_layer_projection = Some(name.clone()),
                         "post_per_layer_input_norm.weight" => layer.post_per_layer_input_norm = Some(name.clone()),
-                        "layer_output_scale.weight" => layer.layer_output_scale = Some(name.clone()),
+                        // GGUF `layer_output_scale.weight` == HF `layer_scalar` (Gemma-4).
+                        "layer_output_scale.weight" | "layer_scalar" => layer.layer_output_scale = Some(name.clone()),
                         "attn_qkv.weight" | "self_attn.qkv_proj.weight" | "linear_attn.in_proj_qkv.weight" => layer.attn_qkv = Some(name.clone()),
                         "attn_qkv.bias" | "self_attn.qkv_proj.bias" => layer.attn_qkv_bias = Some(name.clone()),
                         "attn_gate.weight" | "linear_attn.in_proj_z.weight" => layer.attn_gate = Some(name.clone()),

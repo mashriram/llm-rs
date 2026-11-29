@@ -2788,6 +2788,14 @@ impl LlmBackend for CandleBackend {
         let profile_t_op_loop_start = Instant::now();
 
         let mut cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)> = HashMap::new();
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut dump_acts: Option<(Vec<String>, HashMap<String, Tensor>)> = match std::env::var("LLM_DUMP_ACTS") {
+            Ok(_) if !DUMPED.swap(true, std::sync::atomic::Ordering::SeqCst) => Some((
+                std::env::var("LLM_DUMP_MATCH").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect(),
+                HashMap::new(),
+            )),
+            _ => None,
+        };
         // Paged-KV per-step tables (built once, shared by every layer).
         let paged_step = if self.use_paged_kv {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
@@ -4116,6 +4124,17 @@ impl LlmBackend for CandleBackend {
                 }
             }
 
+            // Debug aid: LLM_DUMP_ACTS=<file.safetensors> LLM_DUMP_MATCH=<a,b>
+            // saves matching activations of the FIRST forward pass.
+            if let Some(dump) = dump_acts.as_mut() {
+                for o in op.output_names() {
+                    if dump.0.iter().any(|m| o.contains(m.as_str())) {
+                        if let Ok(t) = ctx.get(&o) {
+                            dump.1.insert(o.clone(), t.to_dtype(DType::F32)?.to_device(&Device::Cpu)?);
+                        }
+                    }
+                }
+            }
             if let Some(t0) = profile_t_op_start {
                 let cat = profile_operator_category(op);
                 *profile_stage_times.entry(cat).or_insert(Duration::ZERO) += t0.elapsed();
@@ -4133,6 +4152,10 @@ impl LlmBackend for CandleBackend {
             }
         }
 
+        if let (Some((_, acts)), Ok(path)) = (dump_acts.take(), std::env::var("LLM_DUMP_ACTS")) {
+            candle_core::safetensors::save(&acts, &path)?;
+            eprintln!("[LLM_DUMP_ACTS] wrote {} tensors to {path}", acts.len());
+        }
         if profile_step {
             profile_stage_times.insert("01_op_loop_total", profile_t_op_loop_start.elapsed());
         }
