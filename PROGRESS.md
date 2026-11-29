@@ -1,5 +1,39 @@
 # Progress
 
+## Real multimodal verification across 5 model families, 2026-11-29
+
+Downloaded and tested 5 real model families on real CUDA hardware: Gemma-4-2B vision
+(redownloaded fresh to rule out a stale local file), IBM Granite Vision 3.3-2B, NVIDIA
+Nemotron-3-Nano-4B, Qwen1.5-MoE-A2.7B-Chat, Google TimesFM 2.5.
+
+**Fixed**: Granite Vision's confusing shape-mismatch crash. Root cause: its projector's
+real input dim (4608) comes from concatenating 4 intermediate encoder layers
+(`clip.vision.feature_layer=[4,8,16,27]`, LLaVA-NeXT-style), which the existing
+`spatial_merge_size` auto-detection heuristic misread as a 2x2 spatial patch merge (same
+`dim % hidden_dim == 0` ratio, indistinguishable without reading `feature_layer` directly).
+Now reads that key, defers to it over the heuristic, and fails with a clear, accurate error
+naming the real gap (multi-layer feature concatenation - not implemented, not guessed)
+instead of a confusing crash.
+
+**Confirmed, not fixed** (real, scoped gaps for future work):
+- Gemma-4 vision still produces incoherent output with a freshly-redownloaded official
+  mmproj file and a real (non-blank) test image - rules out staleness/normalization/the
+  already-fixed QKV-axis bug; root cause is still open, somewhere in vision attention/
+  projector math.
+- Granite's actual multi-layer feature concatenation is not implemented (only detected and
+  clearly reported).
+- Qwen1.5-MoE's GGUF tensor layout (experts stacked into one 3D tensor per layer, the
+  quantized-GGUF convention) isn't supported - existing MoE support only handles separate
+  per-expert tensors.
+- Nemotron's Mamba/SSM variant is a different, unimplemented recurrence family from Qwen3.5's
+  Gated DeltaNet - confirmed real via the weight-derived architecture check (from part 19)
+  correctly rejecting it with a clear, accurate error on a completely different model family
+  than it was built against.
+- TimesFM (time-series forecasting) is confirmed out of scope - a fundamentally different
+  model class (no tokenizer, numeric patch input, quantile-regression output).
+
+Full test suite green throughout.
+
 ## Model-agnosticism pass, started: generic multi-EOS resolution, 2026-11-28
 
 First concrete step of the broader "replace `is_gemma`-style special-casing with generic,

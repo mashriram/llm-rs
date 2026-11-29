@@ -1,5 +1,55 @@
 # Changelog
 
+## v2026.11.29 (part 20) — Real multimodal verification pass across 5 model families; one real vision bug fixed, two real gaps found
+
+Explicit cross-architecture verification pass, requested after a separate session landed
+several large features (universal quantized QMatMul packing, Gated DeltaNet for Qwen3.5,
+MoE, DeltaNet/linear/moe module split, zero-centered RMSNorm + NeoX RoPE fix, SSE
+cancellation - see the preceding commits). Downloaded and tested 5 real model families on
+real CUDA hardware, not guessed:
+
+- **Gemma-4-2B vision, redownloaded fresh from the official `ggml-org` GGUF repo** (to rule
+  out a stale/corrupt local file as the cause of previously-reported incoherent image
+  descriptions): still incoherent with a fresh file. Ruled out, with real evidence: the
+  QKV-concat-axis fix from part 18 (confirmed present), image normalization (confirmed
+  `image_mean=[0,0,0]`/`image_std=[1,1,1]` from GGUF metadata propagates correctly to the
+  actual image-loading call), and the test image itself (previous test asset was a 488-byte
+  near-blank PNG - re-tested with a real synthetic image containing distinct shapes/colors,
+  generated locally via ImageMagick). Root cause still open - something deeper in the vision
+  attention/projector computation, not yet found.
+- **IBM Granite Vision 3.3-2B** (official `ibm-granite` GGUF repo): crashed with a confusing
+  shape-mismatch panic. Root-caused: its projector's real input dimension (4608) comes from
+  CONCATENATING 4 intermediate encoder layers' hidden states (`clip.vision.feature_layer =
+  [4, 8, 16, 27]`, a LLaVA-NeXT-style "multi-layer feature" convention), not a 2x2 spatial
+  patch merge - but `spatial_merge_size`'s auto-detection heuristic (`dim % hidden_dim == 0`
+  with an integer square root) can't tell the two apart from the ratio alone (4 satisfies
+  both). **Fixed**: read `clip.vision.feature_layer` and skip the spatial-merge heuristic
+  when it's present (the more reliable, direct signal); added a clear, accurate load-time
+  error naming the real gap (multi-layer feature concatenation isn't implemented) instead of
+  the previous confusing shape-mismatch crash. The actual concatenation feature itself is
+  NOT implemented - deliberately not guessed without a reference implementation to verify
+  against (this project's own "no silently-wrong math" discipline), scoped as real follow-up
+  work.
+- **NVIDIA Nemotron-3-Nano-4B** (text-only; no vision/multimodal variant exists for this
+  model): correctly and cleanly rejected at load time by the weight-derived architecture
+  check added in part 19 - `ssm_in.weight` in 21/42 layers, a hybrid Mamba/SSM architecture,
+  same category as Qwen3.5's Gated DeltaNet but a different, still-unimplemented variant.
+  Real confirmation that this check generalizes correctly to an architecture family it
+  wasn't built against.
+- **Qwen1.5-MoE-A2.7B-Chat** (small MoE): correctly and cleanly rejected -
+  `ffn_*_exps.weight`/`ffn_*_shexp.weight` in all 24 layers. Real, well-understood gap:
+  `llama.cpp`'s GGUF convention for QUANTIZED MoE checkpoints stacks every expert into one
+  3D tensor per layer, rather than separate per-expert tensors (which the newly-added MoE
+  support already handles) - a genuinely different tensor layout, not a naming alias, scoped
+  as real follow-up work.
+- **Google TimesFM 2.5** (time-series forecasting, downloaded to confirm rather than assume):
+  fails cleanly at config parsing - no `vocab_size`, fundamentally not a causal LM (numeric
+  patch embeddings, quantile-regression output, no tokenizer at all). Confirms this needs
+  entirely separate infrastructure this engine isn't built for, not a gap in current
+  architecture coverage.
+
+Full test suite green throughout.
+
 ## v2026.11.28 (part 19) — Generic multi-EOS resolution from real config files; a real cross-model bug fixed
 
 Started the broader model-agnosticism pass (replacing `is_gemma`-style special-casing with

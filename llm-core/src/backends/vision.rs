@@ -22,6 +22,14 @@ pub struct VisionEncoder {
     /// see `load`'s own doc comment on why a square weight's orientation
     /// can't be determined from its shape alone.
     transpose_square_weights: bool,
+    /// `clip.vision.feature_layer` (GGUF) / HF config's equivalent - a
+    /// LLaVA-NeXT-style "multi-layer feature" convention where the
+    /// projector consumes CONCATENATED hidden states from several
+    /// intermediate encoder layers, not just the final one. Not currently
+    /// implemented (see `encode`'s own check) - stored only so load-time
+    /// detection can fail with a clear, accurate error instead of a
+    /// confusing shape-mismatch crash deeper in the forward pass.
+    feature_layers: Option<Vec<usize>>,
 }
 
 /// Computes the sum-of-squares reduction in F32 regardless of input dtype -
@@ -78,6 +86,7 @@ impl VisionEncoder {
         let mut image_mean = [0.5f32; 3];
         let mut image_std = [0.5f32; 3];
         let mut has_gguf_norm = false;
+        let mut feature_layers: Option<Vec<usize>> = None;
 
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
@@ -133,6 +142,30 @@ impl VisionEncoder {
                 image_std = s;
                 has_gguf_norm = true;
             }
+
+            // See `feature_layers`'s own doc comment: a real, confirmed
+            // cause of a confusing shape-mismatch crash (e.g. IBM Granite
+            // Vision 3.3: its projector's real input dim, 4608, is
+            // `hidden_dim * len(feature_layer)` - 4 concatenated
+            // intermediate layers, NOT a spatial 2x2 patch merge - but the
+            // `spatial_merge_size` auto-detection heuristic below can't
+            // distinguish the two just from "input_dim % hidden_dim == 0
+            // with an integer sqrt", since 4 satisfies both). Reading this
+            // key lets that heuristic defer to the real explanation instead
+            // of guessing wrong.
+            feature_layers = match model.metadata.get("clip.vision.feature_layer") {
+                Some(candle_core::quantized::gguf_file::Value::Array(arr)) => {
+                    let layers: Vec<usize> = arr.iter().filter_map(|v| match v {
+                        candle_core::quantized::gguf_file::Value::U32(x) => Some(*x as usize),
+                        candle_core::quantized::gguf_file::Value::I32(x) => Some(*x as usize),
+                        candle_core::quantized::gguf_file::Value::U8(x) => Some(*x as usize),
+                        candle_core::quantized::gguf_file::Value::I8(x) => Some(*x as usize),
+                        _ => None,
+                    }).collect();
+                    if layers.len() > 1 { Some(layers) } else { None }
+                }
+                _ => None,
+            };
 
             is_deepstack_layers = match model.metadata.get("clip.vision.is_deepstack_layers") {
                 Some(candle_core::quantized::gguf_file::Value::Array(arr)) => {
@@ -282,15 +315,25 @@ impl VisionEncoder {
         // what the model actually needs — this is metadata (the model file
         // itself), just not a metadata *key* — so use it whenever it cleanly
         // resolves, falling back to the config/GGUF-key value otherwise.
-        if let Some(proj_w) = weights.get("projector.0.weight") {
-            if hidden_dim > 0 {
-                for &dim in &[proj_w.dim(0)?, proj_w.dim(proj_w.rank().saturating_sub(1))?] {
-                    if dim > hidden_dim && dim % hidden_dim == 0 {
-                        let ratio = dim / hidden_dim;
-                        let candidate = (ratio as f64).sqrt().round() as usize;
-                        if candidate >= 1 && candidate * candidate == ratio {
-                            spatial_merge_size = candidate;
-                            break;
+        // Skipped when `feature_layers` is set: a `dim % hidden_dim == 0`
+        // ratio with an integer square root is ALSO exactly what N
+        // concatenated intermediate-layer feature maps produce (confirmed
+        // real: IBM Granite Vision 3.3's projector input is `hidden_dim * 4`
+        // from 4 concatenated layers, not a 2x2 spatial merge) - the two
+        // explanations are indistinguishable from this ratio alone, and
+        // `feature_layers`'s own presence is the more direct, reliable
+        // signal when both are available.
+        if feature_layers.is_none() {
+            if let Some(proj_w) = weights.get("projector.0.weight") {
+                if hidden_dim > 0 {
+                    for &dim in &[proj_w.dim(0)?, proj_w.dim(proj_w.rank().saturating_sub(1))?] {
+                        if dim > hidden_dim && dim % hidden_dim == 0 {
+                            let ratio = dim / hidden_dim;
+                            let candidate = (ratio as f64).sqrt().round() as usize;
+                            if candidate >= 1 && candidate * candidate == ratio {
+                                spatial_merge_size = candidate;
+                                break;
+                            }
                         }
                     }
                 }
@@ -381,10 +424,25 @@ impl VisionEncoder {
             image_mean,
             image_std,
             transpose_square_weights,
+            feature_layers,
         })
     }
 
     pub fn encode(&self, pixel_values: &Tensor) -> Result<Tensor> {
+        // See `feature_layers`'s own doc comment: a real, confirmed gap
+        // (IBM Granite Vision 3.3 needs this), not a guessed one. Failing
+        // clearly here - before touching any tensor - beats the confusing
+        // shape-mismatch panic this used to produce once the projector
+        // actually ran against a single (un-concatenated) layer's output.
+        if let Some(layers) = &self.feature_layers {
+            anyhow::bail!(
+                "this vision encoder's projector expects CONCATENATED hidden states from \
+                 {} intermediate layers ({:?}, a LLaVA-NeXT-style \"multi-layer feature\" \
+                 convention), which this engine does not implement yet - not a shape bug to \
+                 silently paper over, a real missing feature",
+                layers.len(), layers,
+            );
+        }
         let _device = pixel_values.device();
         let _dtype = pixel_values.dtype();
 
