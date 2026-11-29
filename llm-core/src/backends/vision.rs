@@ -544,6 +544,12 @@ impl VisionEncoder {
             // Exported features are [tokens, hidden] or [1, tokens, hidden].
             return Ok(if feats.rank() == 2 { feats.unsqueeze(0)? } else { feats });
         }
+        // The tower computes in its own weight dtype, whatever activation
+        // dtype the text model uses.
+        let pixel_values = &match self.weights.values().find(|w| w.dtype().is_float()).map(|w| w.dtype()) {
+            Some(dt) if dt != pixel_values.dtype() => pixel_values.to_dtype(dt)?,
+            _ => pixel_values.clone(),
+        };
         // Multi-layer feature selection (LLaVA-NeXT `vision_feature_layer`
         // as a list) is a hard requirement of the projector's input width -
         // validate every requested index up front so an out-of-range value

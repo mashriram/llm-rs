@@ -726,6 +726,68 @@ impl CandleBackend {
         Ok(r_tensor)
     }
 
+    /// After the GGUF caches are filled: unquantized matmul weights (F16/BF16/
+    /// F32 GGUF tensors, which candle wraps as an F32 `QMatMul::Tensor`) become
+    /// dense, pre-transposed weights in `matmul_dtype`; tied embedding tables
+    /// that double as the LM head are stored in `matmul_dtype` too. Truly
+    /// quantized tensors keep their quantized kernels.
+    fn densify_unquantized_matmuls(&mut self) -> Result<()> {
+        if self.device.is_cpu() || self.matmul_dtype == DType::F32 {
+            return Ok(());
+        }
+        let mm_dt = self.matmul_dtype;
+        let (matmul_names, embed_names): (std::collections::HashSet<String>, std::collections::HashSet<String>) =
+            match self.graph.as_ref() {
+                Some(g) => (
+                    g.ops.iter().filter_map(|op| match op { Operator::MatMul { weight, .. } => Some(weight.clone()), _ => None }).collect(),
+                    g.ops.iter().filter_map(|op| match op { Operator::Embed { weight, .. } => Some(weight.clone()), _ => None }).collect(),
+                ),
+                None => return Ok(()),
+            };
+        let mut moved = 0usize;
+        {
+            let mut qcache = self.qmatmul_cache.lock();
+            let mut dq = self.deq_cache.lock();
+            let names: Vec<String> = qcache.keys().cloned().collect();
+            for name in names {
+                let dense = match qcache.get(&name) {
+                    Some(candle_core::quantized::QMatMul::Tensor(t)) | Some(candle_core::quantized::QMatMul::TensorF16(t)) => t.clone(),
+                    _ => continue,
+                };
+                // Only weights consumed by `MatMul` ops (other ops, e.g. the
+                // PLE projection, expect the original layout).
+                if dense.rank() != 2 || embed_names.contains(&name) || !matmul_names.contains(&name) {
+                    continue;
+                }
+                // Native F16 GGUF weights stay on the exact F32 path: BF16
+                // would drop mantissa bits, and an overflow-guarded F16 GEMM
+                // costs more launches than it saves. BF16 / genuine F32 data
+                // become dense BF16.
+                let native = native_half_dtype(&dense, mm_dt)?;
+                if native == DType::F16 {
+                    continue;
+                }
+                let prepared = dense.t()?.contiguous()?.to_dtype(native)?;
+                qcache.remove(&name);
+                dq.insert(name.clone(), prepared);
+                self.pretransposed_matmul_weights.insert(name);
+                moved += 1;
+            }
+            for name in matmul_names.intersection(&embed_names) {
+                if let Some(w) = dq.get(name) {
+                    if w.dtype() == DType::F32 {
+                        let c = w.to_dtype(native_half_dtype(w, mm_dt)?)?;
+                        dq.insert(name.clone(), c);
+                    }
+                }
+            }
+        }
+        if moved > 0 {
+            println!("  [matmul] {moved} unquantized GGUF matmul weights -> dense {mm_dt:?}");
+        }
+        Ok(())
+    }
+
     /// Set an explicit custom mmproj path for vision/audio encoders.
     pub fn set_mmproj_path(&mut self, path: std::path::PathBuf) {
         self.custom_mmproj_path = Some(path);
@@ -913,7 +975,20 @@ impl LlmBackend for CandleBackend {
             crate::profile::BackendChoice::Cpu => Device::Cpu,
         };
         self.device = dev.clone();
-        self.compute_dtype = if dev.is_cpu() { DType::F32 } else { DType::F16 };
+        // Activation dtype: BF16 wherever the device computes BF16 correctly
+        // (F32 exponent range - no F16 overflow - and no per-op casts around
+        // BF16 GEMMs); F16 on accelerators without it; F32 on CPU. Norms and
+        // softmax still accumulate in F32 internally.
+        self.compute_dtype = if dev.is_cpu() {
+            DType::F32
+        } else if std::env::var("LLM_ACT_DTYPE").as_deref() == Ok("f16") {
+            DType::F16
+        } else {
+            match probe_bf16_matmul(&dev) {
+                DType::BF16 => DType::BF16,
+                _ => DType::F16,
+            }
+        };
 
         // Determine cache budget dynamically (leave 2.0 GB headroom for activations/KV cache)
         let vram_headroom_bytes: u64 = 2_000 * 1024 * 1024;
@@ -2241,7 +2316,11 @@ impl LlmBackend for CandleBackend {
         }
         self.inv_freq_cache.lock().clear();
         // Hardware-aware dense matmul dtype (see `matmul_dtype`).
-        self.matmul_dtype = if self.device.is_cpu() { DType::F32 } else { probe_bf16_matmul(&self.device) };
+        self.matmul_dtype = if self.device.is_cpu() || std::env::var("LLM_MATMUL_DTYPE").as_deref() == Ok("f32") {
+            DType::F32
+        } else {
+            probe_bf16_matmul(&self.device)
+        };
         if self.matmul_dtype == DType::BF16 {
             println!("  [matmul] device supports BF16 GEMM: dense weights in BF16 (F32 accumulate/outputs)");
             // Unquantized GGUF tensors (F32/F16/BF16) arrive as QMatMul::Tensor
@@ -2288,7 +2367,10 @@ impl LlmBackend for CandleBackend {
                 if let Some(w) = weights.get(name) {
                     if w.rank() == 2 {
                         let prepared = w.transpose(0, 1)?.contiguous()?;
-                        let prepared = if !self.device.is_cpu() && prepared.dtype() != self.matmul_dtype {
+                        // Native F16/BF16 stay as-is (converting F16 -> BF16 drops 3
+                        // mantissa bits and measurably changes outputs); only F32
+                        // checkpoints are narrowed, to the device's matmul dtype.
+                        let prepared = if !self.device.is_cpu() && prepared.dtype() == DType::F32 {
                             prepared.to_dtype(self.matmul_dtype)?
                         } else {
                             prepared
@@ -2322,6 +2404,28 @@ impl LlmBackend for CandleBackend {
                 }
             }
             self.pretransposed_matmul_weights = pretransposed;
+
+            // Tied embedding tables double as dense matmul weights: store them
+            // once in the matmul dtype (same size for F16 <-> BF16) so neither
+            // the lookup nor the LM head converts them per step.
+            if !self.device.is_cpu() {
+                let mm_dt = self.matmul_dtype;
+                for name in matmul_weight_names.intersection(&embed_weight_names) {
+                    if let Some(w) = weights.get(name) {
+                        if w.dtype() == DType::F32 {
+                            let c = w.to_dtype(native_half_dtype(w, mm_dt)?)?;
+                            weights.insert(name.clone(), c);
+                        }
+                    }
+                    let mut dq = self.deq_cache.lock();
+                    if let Some(w) = dq.get(name) {
+                        if w.dtype() == DType::F32 {
+                            let c = w.to_dtype(native_half_dtype(w, mm_dt)?)?;
+                            dq.insert(name.clone(), c);
+                        }
+                    }
+                }
+            }
         }
 
         let kv_cache = RawKvCache::new();
@@ -2524,6 +2628,7 @@ impl LlmBackend for CandleBackend {
                          self.deq_cache.lock().len(), 
                          gpu_deq_bytes as f64 / (1024.0 * 1024.0));
                 println!("  - Cached QMatMul layers: {} weights", self.qmatmul_cache.lock().len());
+                self.densify_unquantized_matmuls()?;
             }
         }
 
@@ -2905,11 +3010,30 @@ impl LlmBackend for CandleBackend {
                         // 28 layers) that generated correctly once forced to F32 here, and
                         // correctly on the CPU backend (which already used F32 throughout)
                         // the whole time.
-                        let mm_dt = if self.device.is_cpu() { DType::F32 } else { self.matmul_dtype };
-                        let in_t_aligned = if in_t.dtype() != mm_dt {
-                            in_t.to_dtype(mm_dt)?
+                        // Matmul in the weight's own (native) dtype on accelerators.
+                        let w_native = self.get_weight(weight, &mut local_cache)?;
+                        let mm_dt = if self.device.is_cpu() || !is_float_dtype(w_native.dtype()) {
+                            DType::F32
                         } else {
-                            in_t.clone()
+                            w_native.dtype()
+                        };
+                        // F16 GEMM: pre-scale the input so neither it nor the
+                        // product can exceed F16's 65504 (residual streams of real
+                        // models reach ~4e4); rescaled after the GEMM.
+                        let f16_scale = if mm_dt == DType::F16 {
+                            let x32 = in_t.to_dtype(DType::F32)?;
+                            Some(((x32.abs()?.max_all()? / 256.0)?.maximum(1.0f64)?).to_dtype(DType::F32)?)
+                        } else {
+                            None
+                        };
+                        let in_t_src = match &f16_scale {
+                            Some(sc) => in_t.to_dtype(DType::F32)?.broadcast_div(sc)?,
+                            None => in_t.clone(),
+                        };
+                        let in_t_aligned = if in_t_src.dtype() != mm_dt {
+                            in_t_src.to_dtype(mm_dt)?
+                        } else {
+                            in_t_src
                         };
 
                         // Dense weights on this path are pre-transposed to
@@ -2923,7 +3047,7 @@ impl LlmBackend for CandleBackend {
                         // both resident) and OOM'd this 8GB card on a 1.5B model - doing it
                         // once at load, replacing the original entry instead of duplicating
                         // it, avoids that entirely.
-                        let w_t_final = self.get_weight(weight, &mut local_cache)?.to_device(in_t.device())?;
+                        let w_t_final = w_native.to_device(in_t.device())?;
                         let w_t_final = if w_t_final.dtype() != mm_dt {
                             w_t_final.to_dtype(mm_dt)?
                         } else {
@@ -2949,14 +3073,17 @@ impl LlmBackend for CandleBackend {
                         } else {
                             let last_dim = in_t_aligned.dim(in_t_aligned.rank() - 1)?;
                             if w_t_final.rank() == 2 && last_dim == w_t_final.dim(1)? {
-                                w_t_final.transpose(0, 1)?.contiguous()?
+                                // Strided transposed view: the GEMM reads it
+                                // with a transpose flag - no per-step copy of a
+                                // (often vocab-sized, tied-embedding) weight.
+                                w_t_final.t()?
                             } else {
                                 w_t_final
                             }
                         };
 
                         let rank_in = in_t_aligned.rank();
-                        if rank_in == 3 {
+                        let res = if rank_in == 3 {
                             let (b, m, k) = in_t_aligned.dims3()?;
                             let in_t_2d = in_t_aligned.reshape((b * m, k))?;
                             let res_2d = in_t_2d.matmul(&w_t_final)?;
@@ -2964,6 +3091,10 @@ impl LlmBackend for CandleBackend {
                             res_2d.reshape((b, m, n))?
                         } else {
                             in_t_aligned.matmul(&w_t_final)?
+                        };
+                        match f16_scale {
+                            Some(sc) => res.to_dtype(DType::F32)?.broadcast_mul(&sc)?.to_dtype(self.compute_dtype)?,
+                            None => res,
                         }
                     };
 
@@ -4260,6 +4391,24 @@ impl LlmBackend for CandleBackend {
     fn kv_cache_config(&self) -> KvCacheConfig {
         self.kv_config
     }
+}
+
+/// The half dtype an F32-expanded tensor came from: BF16 or F16 if every
+/// value round-trips exactly (e.g. a GGUF F16 tensor candle widened to F32),
+/// else `fallback` for genuinely F32 data.
+fn native_half_dtype(t: &Tensor, fallback: DType) -> Result<DType> {
+    for dt in [DType::F16, DType::BF16] {
+        let back = t.to_dtype(dt)?.to_dtype(DType::F32)?;
+        let exact = back.eq(t)?.to_dtype(DType::F32)?.min_all()?.to_scalar::<f32>()? == 1.0;
+        if exact {
+            return Ok(dt);
+        }
+    }
+    Ok(fallback)
+}
+
+fn is_float_dtype(d: DType) -> bool {
+    matches!(d, DType::F16 | DType::BF16 | DType::F32)
 }
 
 /// BF16 if this device computes a BF16 GEMM correctly, else F32. A real

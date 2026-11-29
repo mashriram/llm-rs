@@ -201,6 +201,12 @@ impl AudioEncoder {
     /// normalization; ignored by Whisper (see `load_audio`'s doc comment
     /// for why that path isn't masked).
     pub fn encode(&self, audio_values: &Tensor, valid_frames: usize) -> Result<Tensor> {
+        // Compute in the encoder's own weight dtype, independent of the text
+        // model's activation dtype.
+        let audio_values = &match self.weights.values().find(|w| w.dtype().is_float()).map(|w| w.dtype()) {
+            Some(dt) if dt != audio_values.dtype() => audio_values.to_dtype(dt)?,
+            _ => audio_values.clone(),
+        };
         match self.architecture {
             AudioArchitecture::GemmaConformer => self.encode_conformer(audio_values, valid_frames),
             AudioArchitecture::Whisper => self.encode_whisper(audio_values),
