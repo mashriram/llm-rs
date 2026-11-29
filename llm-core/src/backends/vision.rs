@@ -429,19 +429,18 @@ impl VisionEncoder {
     }
 
     pub fn encode(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        // See `feature_layers`'s own doc comment: a real, confirmed gap
-        // (IBM Granite Vision 3.3 needs this), not a guessed one. Failing
-        // clearly here - before touching any tensor - beats the confusing
-        // shape-mismatch panic this used to produce once the projector
-        // actually ran against a single (un-concatenated) layer's output.
+        // Multi-layer feature selection (LLaVA-NeXT `vision_feature_layer`
+        // as a list) is a hard requirement of the projector's input width -
+        // validate every requested index up front so an out-of-range value
+        // fails clearly instead of silently producing a narrower tensor.
         if let Some(layers) = &self.feature_layers {
-            anyhow::bail!(
-                "this vision encoder's projector expects CONCATENATED hidden states from \
-                 {} intermediate layers ({:?}, a LLaVA-NeXT-style \"multi-layer feature\" \
-                 convention), which this engine does not implement yet - not a shape bug to \
-                 silently paper over, a real missing feature",
-                layers.len(), layers,
-            );
+            if let Some(&bad) = layers.iter().find(|&&l| l > self.num_layers) {
+                anyhow::bail!(
+                    "clip.vision.feature_layer index {} exceeds this encoder's {} blocks \
+                     (indices count completed blocks: 0 = embeddings, {} = final block)",
+                    bad, self.num_layers, self.num_layers,
+                );
+            }
         }
         let _device = pixel_values.device();
         let _dtype = pixel_values.dtype();
@@ -526,6 +525,18 @@ impl VisionEncoder {
         let scale = if has_post_norm_vit { 1.0 } else { 1.0 / (head_dim as f64).sqrt() };
         // Determine working dtype from the patch embedding weight
         let work_dtype = patch_emb_w.dtype();
+
+        // HF `hidden_states` tuple convention (confirmed against
+        // transformers' `LlavaNextModel.get_image_features`): index 0 is the
+        // embedding output before any block, index `i` is the RAW output
+        // after `i` blocks (no post-layernorm - that applies only to
+        // `last_hidden_state`). Captured by index here, concatenated in the
+        // config's own list order (not sorted) after the loop.
+        let mut captured: HashMap<usize, Tensor> = HashMap::new();
+        let wants = |idx: usize| self.feature_layers.as_ref().is_some_and(|l| l.contains(&idx));
+        if wants(0) {
+            captured.insert(0, x.to_dtype(work_dtype)?);
+        }
 
         for i in 0..self.num_layers {
             // LayerNorm 1
@@ -631,6 +642,10 @@ impl VisionEncoder {
 
             x = (x.to_dtype(work_dtype)? + mlp_out)?;
 
+            if wants(i + 1) {
+                captured.insert(i + 1, x.clone());
+            }
+
             // DeepStack integration
             if self.is_deepstack_layers.get(i).copied().unwrap_or(false) {
                 let merged = spatial_merge(&x, self.spatial_merge_size)?;
@@ -667,7 +682,12 @@ impl VisionEncoder {
         }
 
         // 4. Post LN & Projector
-        let x_ln = if let Some(post_ln_w) = self.weights.get("vision.post_ln.weight") {
+        let x_ln = if let Some(layers) = &self.feature_layers {
+            let parts = layers.iter()
+                .map(|l| captured.get(l).cloned().ok_or_else(|| anyhow!("feature layer {} was not captured", l)))
+                .collect::<Result<Vec<_>>>()?;
+            Tensor::cat(&parts, candle_core::D::Minus1)?
+        } else if let Some(post_ln_w) = self.weights.get("vision.post_ln.weight") {
             let post_ln_b = self.weights.get("vision.post_ln.bias");
             if let Some(bias) = post_ln_b {
                 candle_nn::ops::layer_norm(&x, post_ln_w, bias, 1e-6)?

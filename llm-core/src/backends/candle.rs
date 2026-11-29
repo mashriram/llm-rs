@@ -1125,11 +1125,20 @@ impl LlmBackend for CandleBackend {
                 _ => if is_gemma { HiddenAct::GeLU } else { HiddenAct::SiLU },
             };
 
-            let embed_scale = if is_gemma {
-                Some((hidden_dim as f32).sqrt())
-            } else {
-                None
-            };
+            let embed_scale = meta_f32_agnostic(&model.metadata, "embedding_scale")
+                .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
+                .or_else(|| if is_gemma { Some((hidden_dim as f32).sqrt()) } else { None });
+            let residual_scale = meta_f32_agnostic(&model.metadata, "residual_scale")
+                .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6);
+            let attention_scale = meta_f32_agnostic(&model.metadata, "attention.scale")
+                .filter(|&v| v > 0.0);
+            // GGUF `{arch}.logit_scale` is a divisor (`logits = logits / logit_scale`, e.g. Granite 8.0).
+            let logit_scale = meta_f32_agnostic(&model.metadata, "logit_scale")
+                .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
+                .map(|v| 1.0 / v);
+            let num_experts_per_tok = meta_u32_agnostic(&model.metadata, "expert_used_count")
+                .map(|v| v as usize);
+            let norm_topk_prob = true;
 
             // Model-agnostic chat template - loaded directly from GGUF metadata,
             // falling back to sibling HF sidecar files (`tokenizer_config.json`,
@@ -1229,6 +1238,11 @@ impl LlmBackend for CandleBackend {
                 is_gemma,
                 ple_dim,
                 embed_scale,
+                residual_scale,
+                attention_scale,
+                logit_scale,
+                num_experts_per_tok,
+                norm_topk_prob,
                 arch: arch.to_string(),
                 chat_template,
                 eos_token_str,
@@ -2183,8 +2197,29 @@ impl LlmBackend for CandleBackend {
                                 }
                             }
                         } else {
-                            // QMatMul requires a 2D matrix weight. If 1D or 3D+, keep in quantized_weights.
-                            if qt.shape().dims().len() == 2 {
+                            // QMatMul requires a 2D matrix weight. On CUDA, candle-core's
+                            // quantized matmul (MMQ) kernels can produce NaN when `out_dim`
+                            // (rows) is not a multiple of 32 (e.g. Granite vocab_size=49156,
+                            // GPT-2 50257, or models with added special tokens). Dequantize
+                            // such unaligned matrices to dense tensors automatically so they
+                            // run accurately on CUDA without NaN.
+                            let dims = qt.shape().dims();
+                            let unaligned_cuda_qmatmul = !qt.device().is_cpu()
+                                && dims.len() == 2
+                                && (dims[0] % 32 != 0 || dims[1] % 32 != 0);
+                            if unaligned_cuda_qmatmul {
+                                tracing::info!(
+                                    "Dequantizing unaligned CUDA tensor {} ({:?}, {:?}) to dense tensor to avoid MMQ alignment NaN.",
+                                    name, dims, qt.dtype()
+                                );
+                                match qt.dequantize(&qt.device()) {
+                                    Ok(t) => { local_deq.insert(name.clone(), t); }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to dequantize unaligned tensor {}: {:?}", name, e);
+                                        self.quantized_weights.insert(name, qt);
+                                    }
+                                }
+                            } else if dims.len() == 2 {
                                 match QMatMul::from_arc(std::sync::Arc::new(qt)) {
                                     Ok(qmatmul) => {
                                         local_qmatmul.insert(name.clone(), qmatmul);
@@ -2524,7 +2559,7 @@ impl LlmBackend for CandleBackend {
                     // state per sequence (not all `total_tokens` during prefill). Slicing
                     // before the `[S, hidden] @ [hidden, vocab]` projection cuts prefill
                     // lm_head compute and VRAM by up to 750x (e.g. 750-token audio prefill).
-                    if (output == "logits" || output == "logits_raw")
+                    if (output == "logits" || output == "raw_logits")
                         && in_t.rank() == 3
                         && in_t.dim(1)? > num_seqs
                     {
@@ -2548,14 +2583,23 @@ impl LlmBackend for CandleBackend {
                             in_t.clone()
                         };
                         // Keep output as f32 — do NOT downcast back to compute_dtype (f16 on
-                        // CUDA). f16 overflows at ~65504; Qwen 2.5 residuals reach ~43k by
-                        // layer 0 and easily overflow by layer 4, producing NaN that poisons
-                        // all subsequent layers. Staying in f32 costs 2x memory but is
-                        // correct. (Confirmed by reproducing this exact failure mode on real
-                        // CUDA hardware: a non-quantized F16 GGUF checkpoint degenerated into
-                        // repetitive garbage tokens with the downcast in place, and generated
-                        // correct output once removed.)
-                        qmatmul.forward(&in_t_f32)?
+                        // CUDA). On CUDA, candle-core's MMQ/MMVQ kernels quantize activations
+                        // into Q8_1 blocks whose block sum `s` is stored as `f16` (max 65504).
+                        // Models with large SwiGLU activation spikes (e.g. Granite) overflow
+                        // `Q8_1.s` to `inf` inside `ffn_down` (and during multi-token prefill).
+                        // Rescaling on-GPU by `scale = max(max(|x|) / 128, 1)` before `QMatMul`
+                        // and multiplying back preserves exact linear homogeneity with zero
+                        // CPU sync and prevents `f16` block-sum overflow across all models.
+                        let needs_q8_guard = !self.device.is_cpu()
+                            && (in_t_f32.dim(1).unwrap_or(1) > 1 || weight.contains("down_proj"));
+                        if needs_q8_guard {
+                            let max_abs = in_t_f32.abs()?.max_all()?;
+                            let scale = (max_abs / 128.0)?.maximum(&Tensor::new(1.0f32, in_t_f32.device())?)?;
+                            let scaled_in = in_t_f32.broadcast_div(&scale)?;
+                            qmatmul.forward(&scaled_in)?.broadcast_mul(&scale)?
+                        } else {
+                            qmatmul.forward(&in_t_f32)?
+                        }
                     } else {
                         // Align input dtype to F32 for the matmul itself, same invariant as
                         // the qmatmul branch above and for the same reason: f16 overflows at
@@ -2782,7 +2826,9 @@ impl LlmBackend for CandleBackend {
                     };
                     let n_rep = layer_n_heads / n_kv_heads;
                     let window_len = meta.get_sliding_window_len(*layer_idx);
-                    let softmax_scale = if meta.ple_dim.is_some() {
+                    let softmax_scale = if let Some(s) = meta.attention_scale {
+                        s
+                    } else if meta.ple_dim.is_some() {
                         1.0
                     } else {
                         (1.0 / (layer_head_dim as f64).sqrt()) as f32
@@ -3084,7 +3130,9 @@ impl LlmBackend for CandleBackend {
                         // `softmax_scale`, which exists only because the flash kernel
                         // requires an f32 scale) to avoid an extra precision-narrowing
                         // step in this path.
-                        let scores_scaled = if meta.ple_dim.is_some() {
+                        let scores_scaled = if let Some(s) = meta.attention_scale {
+                            (scores * (s as f64))?
+                        } else if meta.ple_dim.is_some() {
                             scores
                         } else {
                             (scores / (layer_head_dim as f64).sqrt())?
@@ -3150,22 +3198,40 @@ impl LlmBackend for CandleBackend {
                 Operator::Mul { lhs, rhs, output } => {
                     let lhs_t = ctx.get(lhs)?;
                     let rhs_t = ctx.get(rhs)?;
-                    // Align dtypes for element-wise mul
-                    let rhs_t = if rhs_t.dtype() != lhs_t.dtype() {
-                        rhs_t.to_dtype(lhs_t.dtype())?
+                    // Promote to F32 when either side is F32 so F16 never overflows.
+                    let (lhs_t, rhs_t) = if lhs_t.dtype() != rhs_t.dtype() {
+                        if lhs_t.dtype() == DType::F32 || rhs_t.dtype() == DType::F32 {
+                            (
+                                if lhs_t.dtype() == DType::F32 { lhs_t } else { lhs_t.to_dtype(DType::F32)? },
+                                if rhs_t.dtype() == DType::F32 { rhs_t } else { rhs_t.to_dtype(DType::F32)? },
+                            )
+                        } else {
+                            let d = lhs_t.dtype();
+                            (lhs_t, rhs_t.to_dtype(d)?)
+                        }
                     } else {
-                        rhs_t
+                        (lhs_t, rhs_t)
                     };
                     ctx.insert(output.clone(), lhs_t.broadcast_mul(&rhs_t)?);
                 }
                 Operator::Add { lhs, rhs, output } => {
                     let lhs_t = ctx.get(lhs)?;
                     let rhs_t = ctx.get(rhs)?;
-                    // Align dtypes (residual connections can mix F32 and F16)
-                    let rhs_t = if rhs_t.dtype() != lhs_t.dtype() {
-                        rhs_t.to_dtype(lhs_t.dtype())?
+                    // Always promote residual stream additions to F32 when either side
+                    // is F32 — downcasting F32 MatMul outputs to F16 caused F16 overflow
+                    // (NaN logits) on deep/scaled models like Granite (embedding_scale=12).
+                    let (lhs_t, rhs_t) = if lhs_t.dtype() != rhs_t.dtype() {
+                        if lhs_t.dtype() == DType::F32 || rhs_t.dtype() == DType::F32 {
+                            (
+                                if lhs_t.dtype() == DType::F32 { lhs_t } else { lhs_t.to_dtype(DType::F32)? },
+                                if rhs_t.dtype() == DType::F32 { rhs_t } else { rhs_t.to_dtype(DType::F32)? },
+                            )
+                        } else {
+                            let d = lhs_t.dtype();
+                            (lhs_t, rhs_t.to_dtype(d)?)
+                        }
                     } else {
-                        rhs_t
+                        (lhs_t, rhs_t)
                     };
                     ctx.insert(output.clone(), lhs_t.broadcast_add(&rhs_t)?);
                 }
@@ -3659,6 +3725,37 @@ impl LlmBackend for CandleBackend {
                         },
                     )?;
                     ctx.insert(output.clone(), out);
+                }
+            }
+
+            if std::env::var_os("LLM_DEBUG_NAN").is_some() {
+                let out_name = match op {
+                    Operator::Embed { output, .. }
+                    | Operator::RMSNorm { output, .. }
+                    | Operator::MatMul { output, .. }
+                    | Operator::PagedAttention { output, .. }
+                    | Operator::Activation { output, .. }
+                    | Operator::Mul { output, .. }
+                    | Operator::Add { output, .. }
+                    | Operator::Scale { output, .. }
+                    | Operator::Softcap { output, .. }
+                    | Operator::TensorScale { output, .. }
+                    | Operator::GatedDeltaNet { output, .. }
+                    | Operator::MoE { output, .. } => Some(output.as_str()),
+                    _ => None,
+                };
+                if let Some(oname) = out_name {
+                    if let Ok(t) = ctx.get(oname) {
+                        if let Ok(v) = t.to_dtype(DType::F32).and_then(|x| x.flatten_all()?.to_vec1::<f32>()) {
+                            if let Some(pos) = v.iter().position(|x| !x.is_finite()) {
+                                eprintln!(
+                                    "[LLM_DEBUG_NAN] FIRST non-finite at op #{idx} ({oname}, shape={:?}, dtype={:?}): val={} at flat_idx={pos}",
+                                    t.dims(), t.dtype(), v[pos]
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 

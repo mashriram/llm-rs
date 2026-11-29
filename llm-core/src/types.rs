@@ -88,6 +88,20 @@ pub struct ModelMeta {
     pub is_gemma: bool,
     pub ple_dim: Option<usize>,
     pub embed_scale: Option<f32>,
+    /// Multiplier applied to attention and MLP residual branches before Add
+    /// (GGUF `{arch}.residual_scale`, HF `residual_multiplier` — e.g. Granite, µP).
+    pub residual_scale: Option<f32>,
+    /// Explicit attention QK softmax scale override
+    /// (GGUF `{arch}.attention.scale`, HF `attention_multiplier` or `1/sqrt(query_pre_attn_scalar)`).
+    pub attention_scale: Option<f32>,
+    /// Direct multiplier applied to final LM head logits
+    /// (GGUF `{arch}.logit_scale` -> `1/v`, HF `logits_scaling` -> `1/v`, HF `logit_scale` -> `v`).
+    pub logit_scale: Option<f32>,
+    /// Number of active experts per token for MoE layers
+    /// (GGUF `{arch}.expert_used_count`, HF `num_experts_per_tok`).
+    pub num_experts_per_tok: Option<usize>,
+    /// Whether to renormalize Top-K router probabilities (HF `norm_topk_prob`, default `true`).
+    pub norm_topk_prob: bool,
     /// GGUF general.architecture value (e.g. "gemma4", "qwen3vl", "smollm3")
     pub arch: String,
     /// Raw Jinja2 chat template string from tokenizer.chat_template GGUF metadata

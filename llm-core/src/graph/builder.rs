@@ -273,11 +273,23 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             o_out
         };
 
+        let o_to_add = if let Some(res_scale) = meta.residual_scale {
+            let out = format!("layer_{}_o_res_scaled", l_idx);
+            graph.add_op(Operator::Scale {
+                input: o_out_normed,
+                scale: res_scale,
+                output: out.clone(),
+            });
+            out
+        } else {
+            o_out_normed
+        };
+
         // Residual Add
         let post_attn = format!("layer_{}_post_attn", l_idx);
         graph.add_op(Operator::Add {
             lhs: layer_input,
-            rhs: o_out_normed,
+            rhs: o_to_add,
             output: post_attn.clone(),
         });
 
@@ -317,14 +329,17 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                 }),
                 _ => None,
             };
-            let top_k = experts.len().min(2).max(1);
+            let top_k = meta
+                .num_experts_per_tok
+                .unwrap_or_else(|| experts.len().min(2))
+                .clamp(1, experts.len().max(1));
             graph.add_op(Operator::MoE {
                 input: post_norm_out,
                 router_weight: router_w.clone(),
                 experts,
                 shared_expert,
                 top_k,
-                norm_topk_prob: true,
+                norm_topk_prob: meta.norm_topk_prob,
                 act: meta.hidden_act,
                 output: mlp_out.clone(),
             });
@@ -420,6 +435,18 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             mlp_out_normed
         };
 
+        let mlp_to_add = if let Some(res_scale) = meta.residual_scale {
+            let out = format!("layer_{}_mlp_res_scaled", l_idx);
+            graph.add_op(Operator::Scale {
+                input: mlp_to_add,
+                scale: res_scale,
+                output: out.clone(),
+            });
+            out
+        } else {
+            mlp_to_add
+        };
+
         let mut layer_output = format!("layer_{}_out", l_idx);
         graph.add_op(Operator::Add {
             lhs: post_attn,
@@ -496,20 +523,36 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
     } else {
         group.lm_head.clone().unwrap_or(embed_weight)
     };
-    let mut lm_head_output = "logits".to_string();
-    if meta.final_logit_softcapping.is_some() {
-        lm_head_output = "raw_logits".to_string();
-    }
+    let needs_logit_post = meta.logit_scale.is_some() || meta.final_logit_softcapping.is_some();
+    let mut cur_logits = if needs_logit_post {
+        "raw_logits".to_string()
+    } else {
+        "logits".to_string()
+    };
     graph.add_op(Operator::MatMul {
         input: "final_norm_out".to_string(),
         weight: lm_head_w,
         bias: None,
-        output: lm_head_output.clone(),
+        output: cur_logits.clone(),
     });
+
+    if let Some(scale) = meta.logit_scale {
+        let next = if meta.final_logit_softcapping.is_some() {
+            "scaled_logits".to_string()
+        } else {
+            "logits".to_string()
+        };
+        graph.add_op(Operator::Scale {
+            input: cur_logits,
+            scale,
+            output: next.clone(),
+        });
+        cur_logits = next;
+    }
 
     if let Some(cap) = meta.final_logit_softcapping {
         graph.add_op(Operator::Softcap {
-            input: lm_head_output,
+            input: cur_logits,
             output: "logits".to_string(),
             cap,
         });

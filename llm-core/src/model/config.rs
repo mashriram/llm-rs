@@ -338,11 +338,43 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("add_bos_token").and_then(|b| b.as_bool()))
         .unwrap_or(false);
-    let embed_scale = if is_gemma {
-        Some((hidden_size as f32).sqrt())
-    } else {
-        None
-    };
+    let embed_scale = lookup("embedding_multiplier")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
+        .or_else(|| if is_gemma { Some((hidden_size as f32).sqrt()) } else { None });
+    let residual_scale = lookup("residual_multiplier")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6);
+    let attention_scale = lookup("attention_multiplier")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|&v| v > 0.0)
+        .or_else(|| {
+            lookup("query_pre_attn_scalar")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0)
+                .map(|v| (1.0 / v.sqrt()) as f32)
+        });
+    // Granite/µP declare `logits_scaling` as a divisor (`logits / logits_scaling`);
+    // Cohere/Command-R declare `logit_scale` as a direct multiplier (`logits * logit_scale`).
+    let logit_scale = lookup("logits_scaling")
+        .and_then(|v| v.as_f64())
+        .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
+        .map(|v| (1.0 / v) as f32)
+        .or_else(|| {
+            lookup("logit_scale")
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
+                .map(|v| v as f32)
+        });
+    let num_experts_per_tok = lookup("num_experts_per_tok")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let norm_topk_prob = lookup("norm_topk_prob")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     Ok(ModelMeta {
         vocab_size,
@@ -384,6 +416,11 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         is_gemma,
         ple_dim,
         embed_scale,
+        residual_scale,
+        attention_scale,
+        logit_scale,
+        num_experts_per_tok,
+        norm_topk_prob,
         arch: model_type.to_string(),
         chat_template: None,  // Will be populated from tokenizer_config.json in candle.rs
         eos_token_str: if is_gemma { Some("<end_of_turn>".to_string()) } else { None },
