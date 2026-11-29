@@ -1,5 +1,32 @@
 # Progress
 
+## Performance + correctness pass vs llama.cpp / vLLM, 2026-11-29
+
+Profile-driven (LLM_PROFILE_STEP, CUDA_LAUNCH_BLOCKING, nsys). Same machine
+(RTX 2000 Ada Laptop 8 GB), Qwen-0.5B, 128 generated tokens/seq, tok/s:
+
+| seqs | llm-rs Q4_K_M | llama.cpp Q4_K_M (decode-only) | llm-rs BF16 HF | vLLM 0.34 BF16 |
+|---:|---:|---:|---:|---:|
+| 1  | 138   | 208-228 | 101   | 163   |
+| 8  | 540   | 513     | 793   | 1,371 |
+| 32 | 1,500 | 2,345   | 2,566 | 4,839 |
+| 64 | 2,034 | 3,748   | 4,050 | 8,334 |
+
+Start of this pass (FP16 GGUF): 65 / 240 / 383 / 369.
+
+Done (all hardware-selected at load, no per-model code):
+- True paged KV cache (pool per layer, in-place scatter, flash_attn_varlen_paged).
+- BF16 activations where the device computes BF16; weights keep native precision.
+- Device-side argmax + batched on-device sampling (exact top-k/top-p/rep penalty).
+- Streaming mmap safetensors loader (Gemma-4 HF no longer exhausts host RAM).
+- Gemma-4 HF safetensors correct (HF `layer_scalar` mapping; proportional RoPE),
+  verified layer-by-layer against HF transformers.
+- Multimodal: per-request media, measured placeholder counts, Granite + Gemma-4 vision.
+
+Remaining gap, in order: single-stream launch overhead (fused RoPE/SwiGLU/norm
+kernels + CUDA graphs for decode buckets), chunked prefill, then the
+graph-executor overhead (string-keyed op loop -> slot-indexed compiled graph).
+
 ## Real multimodal verification across 5 model families, 2026-11-29
 
 Downloaded and tested 5 real model families on real CUDA hardware: Gemma-4-2B vision
