@@ -9,7 +9,7 @@ pub fn silu_kernel<F: Float>(
     let idx = ABSOLUTE_POS_X;
     if idx < len {
         let val = input[idx];
-        let sigmoid = F::recip(F::new(1.0) + F::exp(-val));
+        let sigmoid = F::recip(F::new(1.0_f32) + F::exp(-val));
         output[idx] = val * sigmoid;
     }
 }

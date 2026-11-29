@@ -41,6 +41,7 @@ use crate::types::KvDtype;
 /// 0.11.1's own source: `bail!` on `head_size_og > 512` or not a multiple of
 /// 8) - checking it here means an incompatible future model/layer routes to
 /// the existing loop instead of failing at the kernel call itself.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> bool {
     // Temporary diagnostic escape hatch while verifying this path's
     // correctness against the pre-existing loop - not a permanent feature.
@@ -60,6 +61,7 @@ pub(crate) fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> b
 }
 
 /// Inputs for one layer's fused attention call.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) struct FlashPagedArgs<'a> {
     /// Rotated Q, shape `(1, total_q_tokens, n_heads_q, head_dim)`.
     pub q: &'a Tensor,
@@ -178,6 +180,7 @@ pub(crate) fn try_run(
 pub(crate) const PAGED_BLOCK_SIZE: usize = 32;
 
 /// Per-step tables shared by every layer of one forward pass.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) struct PagedStep {
     /// `[total_new_tokens]` u32: destination slot (`block * PAGE + offset`).
     pub slots: Tensor,

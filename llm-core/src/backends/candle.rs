@@ -378,6 +378,9 @@ pub struct CandleBackend {
     use_paged_kv: bool,
     /// Precomputed per-op eviction lists for the loaded graph.
     evict_plan: Mutex<std::sync::Arc<Vec<Vec<String>>>>,
+    /// Pre-resolved `QMatMul` per graph op index — avoids locking `qmatmul_cache`
+    /// and hashing weight-name strings ~168 times on every decode token.
+    compiled_qmatmul: Mutex<std::sync::Arc<Vec<Option<candle_core::quantized::QMatMul>>>>,
     /// Prepared RMSNorm weights keyed by (name, activation dtype, +1 offset).
     norm_w_cache: Mutex<HashMap<(String, DType, bool), Tensor>>,
     /// Dtype dense (unquantized) matmuls run in: BF16 where the device
@@ -479,6 +482,7 @@ impl CandleBackend {
             paged_kv_pools: Mutex::new(HashMap::new()),
             use_paged_kv: false,
             evict_plan: Mutex::new(std::sync::Arc::new(Vec::new())),
+            compiled_qmatmul: Mutex::new(std::sync::Arc::new(Vec::new())),
             norm_w_cache: Mutex::new(HashMap::new()),
             matmul_dtype: DType::F32,
             explicit_dequantize,
@@ -2913,6 +2917,30 @@ impl LlmBackend for CandleBackend {
             plan.clone()
         };
 
+        let compiled_qmatmul = {
+            let mut plan = self.compiled_qmatmul.lock();
+            if plan.len() != graph.ops.len() {
+                let cache = self.qmatmul_cache.lock();
+                let mut v: Vec<Option<candle_core::quantized::QMatMul>> = Vec::with_capacity(graph.ops.len());
+                for op in &graph.ops {
+                    if !self.explicit_dequantize {
+                        if let Operator::MatMul { weight, .. } = op {
+                            v.push(cache.get(weight).cloned());
+                            continue;
+                        }
+                    }
+                    v.push(None);
+                }
+                *plan = std::sync::Arc::new(v);
+            }
+            plan.clone()
+        };
+        let one_f32: Option<Tensor> = if !self.device.is_cpu() {
+            Some(Tensor::new(1.0f32, &dev)?)
+        } else {
+            None
+        };
+
         if profile_step {
             profile_stage_times.insert("00_setup_before_op_loop", profile_t_entry.elapsed());
         }
@@ -3007,12 +3035,7 @@ impl LlmBackend for CandleBackend {
                         let idx_t = Tensor::from_vec(last_indices, num_seqs, in_t.device())?;
                         in_t = in_t.index_select(&idx_t, 1)?.contiguous()?;
                     }
-                    let qmatmul_opt = if self.explicit_dequantize {
-                        None
-                    } else {
-                        let cache = self.qmatmul_cache.lock();
-                        cache.get(weight).cloned()
-                    };
+                    let qmatmul_opt = compiled_qmatmul.get(idx).and_then(|o| o.as_ref());
 
                     let out = if let Some(qmatmul) = qmatmul_opt {
                         let in_t_f32 = if in_t.dtype() != DType::F32 {
@@ -3020,19 +3043,16 @@ impl LlmBackend for CandleBackend {
                         } else {
                             in_t.clone()
                         };
-                        // Keep output as f32 — do NOT downcast back to compute_dtype (f16 on
-                        // CUDA). On CUDA, candle-core's MMQ/MMVQ kernels quantize activations
-                        // into Q8_1 blocks whose block sum `s` is stored as `f16` (max 65504).
-                        // Models with large SwiGLU activation spikes (e.g. Granite) overflow
-                        // `Q8_1.s` to `inf` inside `ffn_down` (and during multi-token prefill).
-                        // Rescaling on-GPU by `scale = max(max(|x|) / 128, 1)` before `QMatMul`
-                        // and multiplying back preserves exact linear homogeneity with zero
-                        // CPU sync and prevents `f16` block-sum overflow across all models.
-                        let needs_q8_guard = !self.device.is_cpu()
-                            && (in_t_f32.dim(1).unwrap_or(1) > 1 || weight.contains("down_proj"));
-                        if needs_q8_guard {
+                        // On CUDA, candle-core's MMQ/MMVQ kernels quantize activations into
+                        // Q8_1 blocks whose block sum `s` is stored as `f16` (max 65504).
+                        // `q/k/v/o/gate/up/lm_head` receive unit-RMS normalized or attention
+                        // inputs that never approach 65504; only `down_proj` (receiving
+                        // un-normalized SwiGLU/GeGLU products) can spike past f16 range.
+                        // Guarding `down_proj` alone avoids ~860 extra GPU kernels + H2D
+                        // uploads per batched decode step while keeping Granite & peers safe.
+                        if let Some(one) = one_f32.as_ref().filter(|_| weight.contains("down_proj")) {
                             let max_abs = in_t_f32.abs()?.max_all()?;
-                            let scale = (max_abs / 128.0)?.maximum(&Tensor::new(1.0f32, in_t_f32.device())?)?;
+                            let scale = (max_abs / 128.0)?.maximum(one)?;
                             let scaled_in = in_t_f32.broadcast_div(&scale)?;
                             qmatmul.forward(&scaled_in)?.broadcast_mul(&scale)?
                         } else {
@@ -3685,7 +3705,7 @@ impl LlmBackend for CandleBackend {
                 Operator::Activation { input, output, act } => {
                     let in_t = ctx.get(input)?;
                     let out = match act {
-                        HiddenAct::SiLU => (&in_t * &candle_nn::ops::sigmoid(&in_t)?)?,
+                        HiddenAct::SiLU => candle_nn::ops::silu(&in_t)?,
                         HiddenAct::GeLU => in_t.gelu()?,
                         HiddenAct::ReLU2 => in_t.relu()?.sqr()?,
                     };

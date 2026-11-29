@@ -12,7 +12,7 @@ pub fn quantized_gemv_kernel<F: Float>(
     let out_dim = output.shape(0);
 
     if row < out_dim {
-        let mut acc = F::new(0.0);
+        let mut acc = F::new(0.0_f32);
         let scale = scales[row];
 
         for col in 0..hidden_dim {

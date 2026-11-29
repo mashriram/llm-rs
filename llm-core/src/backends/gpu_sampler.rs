@@ -88,7 +88,7 @@ pub(crate) fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[V
     // NaN logits count as zero probability (same as the CPU sampler).
     let l = l.ne(&l)?.where_cond(&Tensor::full(f32::NEG_INFINITY, (rows, vocab), &dev)?, &l)?;
     let t = Tensor::from_vec(temps, (rows, 1), &dev)?;
-    let mut p = candle_nn::ops::softmax_last_dim(&l.broadcast_div(&t)?)?;
+    let p = candle_nn::ops::softmax_last_dim(&l.broadcast_div(&t)?)?;
 
     let truncating: Vec<bool> = params.iter().map(|q| (q.top_k > 0 && q.top_k < vocab) || q.top_p < 1.0).collect();
     let mut out: Vec<u32> = argmax.clone();

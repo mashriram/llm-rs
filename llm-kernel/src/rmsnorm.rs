@@ -12,7 +12,7 @@ pub fn rms_norm_kernel<F: Float>(
     let row_idx = ABSOLUTE_POS_X;
     
     if row_idx < rows {
-        let mut sum_sq = F::new(0.0);
+        let mut sum_sq = F::new(0.0_f32);
         
         for col in 0..cols {
             let val = input[row_idx * cols + col];

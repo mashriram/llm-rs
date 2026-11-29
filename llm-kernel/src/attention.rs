@@ -19,14 +19,14 @@ pub fn paged_attention_kernel<F: Float>(
         if head_idx < n_heads {
             let num_blocks = block_table.shape(1);
             
-            let mut max_score = F::new(-99999.0);
-            let mut sum_exp = F::new(0.0);
+            let mut max_score = F::new(-99999.0_f32);
+            let mut sum_exp = F::new(0.0_f32);
             
             for b in 0..num_blocks {
                 let physical_block = block_table[seq_idx * num_blocks + b];
                 
                 for t in 0..block_size {
-                    let mut score = F::new(0.0);
+                    let mut score = F::new(0.0_f32);
                     for d in 0..head_dim {
                         let qval_idx = seq_idx * (n_heads * head_dim) + head_idx * head_dim + d;
                         let q_val = q[qval_idx];
@@ -41,7 +41,7 @@ pub fn paged_attention_kernel<F: Float>(
                     
                     if score > max_score {
                         let scale = F::exp(max_score - score);
-                        sum_exp = sum_exp * scale + F::new(1.0);
+                        sum_exp = sum_exp * scale + F::new(1.0_f32);
                         max_score = score;
                     } else {
                         let scale = F::exp(score - max_score);
@@ -51,12 +51,12 @@ pub fn paged_attention_kernel<F: Float>(
             }
             
             for d in 0..head_dim {
-                let mut out_val = F::new(0.0);
+                let mut out_val = F::new(0.0_f32);
                 for b in 0..num_blocks {
                     let physical_block = block_table[seq_idx * num_blocks + b];
                     
                     for t in 0..block_size {
-                        let mut score = F::new(0.0);
+                        let mut score = F::new(0.0_f32);
                         for dk in 0..head_dim {
                             let qval_idx = seq_idx * (n_heads * head_dim) + head_idx * head_dim + dk;
                             let q_val = q[qval_idx];
