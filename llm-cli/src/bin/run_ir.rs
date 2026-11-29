@@ -57,11 +57,14 @@ fn main() -> Result<()> {
     let is_all_aten = !ir.graph.ops.is_empty()
         && ir.graph.ops.iter().all(|o| matches!(o, llm_core::graph::Operator::Aten { .. }));
     if is_all_aten {
-        let dev = if cfg!(feature = "cuda") {
-            Device::new_cuda(0).unwrap_or(Device::Cpu)
-        } else {
-            Device::Cpu
-        };
+        let ir_name = ir_path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let stem = ir_name.strip_suffix(".json").unwrap_or(ir_name);
+        let weights_bytes = std::fs::metadata(ir_path.with_file_name(format!("{stem}.safetensors")))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let dev = llm_core::profile::HardwareProfile::get()
+            .choose_candle_device(weights_bytes)
+            .map_err(|e| anyhow!("{e}"))?;
         let t_load = Instant::now();
         let g = llm_core::backends::aten::AtenGraph::load(&ir_path, &dev)?;
         println!("Loaded ATen graph weights onto {:?} in {:.2?}", dev, t_load.elapsed());

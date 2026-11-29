@@ -1270,10 +1270,12 @@ impl LlmBackend for CandleBackend {
             // (NEOX) RoPE in GGUF.
             self.use_neox_rope = matches!(
                 arch,
-                "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4"
+                "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4n"
                 | "qwen2" | "qwen2moe" | "qwen2vl" | "qwen3" | "qwen3moe" | "qwen35"
-                | "phi3" | "phi2" | "starcoder2" | "stablelm" | "olmo2"
-                | "gptneox" | "falcon" | "command-r" | "nemotron" | "nemotron_h"
+                | "phi" | "phi2" | "phi3" | "phi4"
+                | "olmo" | "olmo2" | "olmo3" | "olmoe"
+                | "starcoder2" | "stablelm" | "gptneox" | "falcon"
+                | "command-r" | "nemotron" | "nemotron_h"
             );
 
             let rope_theta_swa = meta_f32_agnostic(&model.metadata, "rope.freq_base_swa");
@@ -3601,7 +3603,13 @@ impl LlmBackend for CandleBackend {
                         let out_f32 = qmatmul.forward(&text_emb_flat_f32)?;
                         out_f32.to_dtype(text_emb_flat.dtype())?
                     } else {
-                        let model_proj_w = self.get_weight(per_layer_model_proj, &mut local_cache)?.to_device(&self.device)?;
+                        let model_proj_w = self.get_weight(per_layer_model_proj, &mut local_cache)?
+                            .to_device(&self.device)?;
+                        let model_proj_w = if model_proj_w.dtype() != text_emb_flat.dtype() {
+                            model_proj_w.to_dtype(text_emb_flat.dtype())?
+                        } else {
+                            model_proj_w
+                        };
                         text_emb_flat.matmul(&model_proj_w.t()?)?
                     };
                     let context_proj = (context_proj / ((hidden_dim as f64).sqrt()))?;

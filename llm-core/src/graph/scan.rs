@@ -6,6 +6,7 @@ use tracing::info;
 pub struct LayerTensors {
     pub index: usize,
     pub input_layernorm: Option<String>,
+    pub input_layernorm_bias: Option<String>,
     pub q_proj: Option<String>,
     pub q_bias: Option<String>,
     pub k_proj: Option<String>,
@@ -17,20 +18,26 @@ pub struct LayerTensors {
     pub o_proj: Option<String>,
     pub o_bias: Option<String>,
     pub post_attention_layernorm: Option<String>,
+    pub post_attention_layernorm_bias: Option<String>,
     pub post_attention_norm: Option<String>,
+    pub post_attention_norm_bias: Option<String>,
     pub post_ffw_norm: Option<String>,
+    pub post_ffw_norm_bias: Option<String>,
     pub gate_proj: Option<String>,
     pub gate_bias: Option<String>,
     pub up_proj: Option<String>,
     pub up_bias: Option<String>,
+    pub gate_up_proj: Option<String>,
+    pub gate_up_bias: Option<String>,
     pub down_proj: Option<String>,
     pub down_bias: Option<String>,
     pub per_layer_input_gate: Option<String>,
     pub per_layer_projection: Option<String>,
     pub post_per_layer_input_norm: Option<String>,
     pub layer_output_scale: Option<String>,
-    // Gated DeltaNet / linear-attention recurrent layer weights (e.g. Qwen 3.5)
+    // Fused QKV (Phi-3/4, Falcon, InternLM2, OLMo-1) or Gated DeltaNet / linear-attention recurrent weights
     pub attn_qkv: Option<String>,
+    pub attn_qkv_bias: Option<String>,
     pub attn_gate: Option<String>,
     pub ssm_conv1d: Option<String>,
     pub ssm_a: Option<String>,
@@ -55,6 +62,7 @@ pub struct LayerTensors {
 pub struct TensorGroupMap {
     pub embed_tokens: Option<String>,
     pub final_norm: Option<String>,
+    pub final_norm_bias: Option<String>,
     pub lm_head: Option<String>,
     pub per_layer_token_embd: Option<String>,
     pub per_layer_model_proj: Option<String>,
@@ -68,6 +76,9 @@ pub fn map_gguf_name(name: &str) -> String {
     }
     if name == "output_norm.weight" {
         return "model.norm.weight".to_string();
+    }
+    if name == "output_norm.bias" {
+        return "model.norm.bias".to_string();
     }
     if name == "output.weight" {
         return "lm_head.weight".to_string();
@@ -96,7 +107,12 @@ pub fn map_gguf_name(name: &str) -> String {
                     "ffn_up.weight" => "mlp.up_proj.weight",
                     "ffn_down.weight" => "mlp.down_proj.weight",
                     "attn_norm.weight" => "input_layernorm.weight",
+                    "attn_norm.bias" => "input_layernorm.bias",
                     "ffn_norm.weight" => "post_attention_layernorm.weight",
+                    "ffn_norm.bias" => "post_attention_layernorm.bias",
+                    "ffn_gate_up.weight" => "mlp.gate_up_proj.weight",
+                    "ffn_gate_up.bias" => "mlp.gate_up_proj.bias",
+                    "attn_qkv.bias" => "attn_qkv.bias",
                     "attn_q.bias" => "self_attn.q_proj.bias",
                     "attn_k.bias" => "self_attn.k_proj.bias",
                     "attn_v.bias" => "self_attn.v_proj.bias",
@@ -122,6 +138,7 @@ pub fn map_gguf_name(name: &str) -> String {
 pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
     let mut embed_tokens = None;
     let mut final_norm = None;
+    let mut final_norm_bias = None;
     let mut lm_head = None;
     let mut per_layer_token_embd = None;
     let mut per_layer_model_proj = None;
@@ -149,6 +166,8 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
             embed_tokens = Some(name.clone());
         } else if name == "model.norm.weight" {
             final_norm = Some(name.clone());
+        } else if name == "model.norm.bias" {
+            final_norm_bias = Some(name.clone());
         } else if name == "lm_head.weight" {
             lm_head = Some(name.clone());
         // GGUF's own flat names ("per_layer_token_embd.weight" etc) vs the
@@ -174,6 +193,7 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                     let layer = layer_map.entry(layer_idx).or_insert_with(|| LayerTensors {
                         index: layer_idx,
                         input_layernorm: None,
+                        input_layernorm_bias: None,
                         q_proj: None,
                         q_bias: None,
                         k_proj: None,
@@ -185,12 +205,17 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         o_proj: None,
                         o_bias: None,
                         post_attention_layernorm: None,
+                        post_attention_layernorm_bias: None,
                         post_attention_norm: None,
+                        post_attention_norm_bias: None,
                         post_ffw_norm: None,
+                        post_ffw_norm_bias: None,
                         gate_proj: None,
                         gate_bias: None,
                         up_proj: None,
                         up_bias: None,
+                        gate_up_proj: None,
+                        gate_up_bias: None,
                         down_proj: None,
                         down_bias: None,
                         per_layer_input_gate: None,
@@ -198,6 +223,7 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                         post_per_layer_input_norm: None,
                         layer_output_scale: None,
                         attn_qkv: None,
+                        attn_qkv_bias: None,
                         attn_gate: None,
                         ssm_conv1d: None,
                         ssm_a: None,
@@ -218,6 +244,7 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                     
                     match suffix {
                         "input_layernorm.weight" => layer.input_layernorm = Some(name.clone()),
+                        "input_layernorm.bias" => layer.input_layernorm_bias = Some(name.clone()),
                         "self_attn.q_proj.weight" => layer.q_proj = Some(name.clone()),
                         "self_attn.q_proj.bias" => layer.q_bias = Some(name.clone()),
                         "self_attn.k_proj.weight" => layer.k_proj = Some(name.clone()),
@@ -254,7 +281,9 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                                 layer.post_attention_layernorm = Some(name.clone());
                             }
                         }
+                        "post_attention_layernorm.bias" => layer.post_attention_layernorm_bias = Some(name.clone()),
                         "post_attention_norm.weight" => layer.post_attention_norm = Some(name.clone()),
+                        "post_attention_norm.bias" => layer.post_attention_norm_bias = Some(name.clone()),
                         "pre_feedforward_layernorm.weight" => {
                             // If `post_attention_layernorm` was already seen, move it
                             // to `post_attention_norm` (4-norm architecture) and bind
@@ -267,17 +296,21 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                             layer.post_attention_layernorm = Some(name.clone());
                         }
                         "post_ffw_norm.weight" | "post_feedforward_layernorm.weight" => layer.post_ffw_norm = Some(name.clone()),
+                        "post_ffw_norm.bias" | "post_feedforward_layernorm.bias" => layer.post_ffw_norm_bias = Some(name.clone()),
                         "mlp.gate_proj.weight" => layer.gate_proj = Some(name.clone()),
                         "mlp.gate_proj.bias" => layer.gate_bias = Some(name.clone()),
                         "mlp.up_proj.weight" => layer.up_proj = Some(name.clone()),
                         "mlp.up_proj.bias" => layer.up_bias = Some(name.clone()),
+                        "mlp.gate_up_proj.weight" => layer.gate_up_proj = Some(name.clone()),
+                        "mlp.gate_up_proj.bias" => layer.gate_up_bias = Some(name.clone()),
                         "mlp.down_proj.weight" => layer.down_proj = Some(name.clone()),
                         "mlp.down_proj.bias" => layer.down_bias = Some(name.clone()),
                         "per_layer_input_gate.weight" => layer.per_layer_input_gate = Some(name.clone()),
                         "per_layer_projection.weight" => layer.per_layer_projection = Some(name.clone()),
                         "post_per_layer_input_norm.weight" => layer.post_per_layer_input_norm = Some(name.clone()),
                         "layer_output_scale.weight" => layer.layer_output_scale = Some(name.clone()),
-                        "attn_qkv.weight" | "linear_attn.in_proj_qkv.weight" => layer.attn_qkv = Some(name.clone()),
+                        "attn_qkv.weight" | "self_attn.qkv_proj.weight" | "linear_attn.in_proj_qkv.weight" => layer.attn_qkv = Some(name.clone()),
+                        "attn_qkv.bias" | "self_attn.qkv_proj.bias" => layer.attn_qkv_bias = Some(name.clone()),
                         "attn_gate.weight" | "linear_attn.in_proj_z.weight" => layer.attn_gate = Some(name.clone()),
                         "ssm_conv1d.weight" | "linear_attn.conv1d.weight" | "mixer.conv1d.weight" => layer.ssm_conv1d = Some(name.clone()),
                         "ssm_conv1d.bias" | "mixer.conv1d.bias" => layer.ssm_conv1d_bias = Some(name.clone()),
@@ -338,10 +371,22 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
     let mut layers: Vec<LayerTensors> = layer_map.into_values().collect();
     layers.sort_by_key(|l| l.index);
     for layer in &mut layers {
-        // GGUF checkpoints without `ffn_norm.weight` (e.g. Qwen 3.5) store the
-        // pre-MLP norm as `post_attention_norm.weight`; promote it structurally.
-        if layer.post_attention_layernorm.is_none() && layer.post_attention_norm.is_some() {
+        if layer.input_layernorm.is_none() && layer.post_ffw_norm.is_some() {
+            // Pure post-norm architecture (e.g. OLMo-2 / OLMo-3): there is no pre-attn
+            // norm and no pre-MLP norm; HF's `post_attention_layernorm` IS the post-attn
+            // residual-branch norm (paired with `post_feedforward_layernorm`).
+            if layer.post_attention_norm.is_none() && layer.post_attention_layernorm.is_some() {
+                layer.post_attention_norm = layer.post_attention_layernorm.take();
+                layer.post_attention_norm_bias = layer.post_attention_layernorm_bias.take();
+            }
+        } else if layer.post_attention_layernorm.is_none()
+            && layer.post_attention_norm.is_some()
+            && layer.post_ffw_norm.is_none()
+        {
+            // GGUF pre-norm checkpoints without `ffn_norm.weight` (e.g. Qwen 3.5) store
+            // the pre-MLP norm as `post_attention_norm.weight`; promote it structurally.
             layer.post_attention_layernorm = layer.post_attention_norm.take();
+            layer.post_attention_layernorm_bias = layer.post_attention_norm_bias.take();
         }
     }
 
@@ -373,6 +418,7 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
     Ok(TensorGroupMap {
         embed_tokens,
         final_norm,
+        final_norm_bias,
         lm_head,
         per_layer_token_embd,
         per_layer_model_proj,

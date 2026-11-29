@@ -224,6 +224,18 @@ impl HardwareProfile {
 
         Ok(BackendChoice::Cpu)
     }
+
+    /// Resolve a `candle_core::Device` using the hardware-aware memory budget
+    /// across CUDA, Metal (Apple Silicon), and CPU (x86 AVX2/AVX-512, ARM64 NEON).
+    pub fn choose_candle_device(&self, estimated_bytes: u64) -> Result<candle_core::Device, String> {
+        match self.choose_device(estimated_bytes)? {
+            BackendChoice::Cuda => candle_core::Device::new_cuda(0)
+                .map_err(|e| format!("CUDA device 0 init failed: {e}")),
+            BackendChoice::Metal => candle_core::Device::new_metal(0)
+                .map_err(|e| format!("Metal device 0 init failed: {e}")),
+            BackendChoice::Cpu => Ok(candle_core::Device::Cpu),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

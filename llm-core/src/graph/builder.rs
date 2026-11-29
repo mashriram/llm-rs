@@ -2,6 +2,34 @@ use crate::types::ModelMeta;
 use crate::graph::scan::TensorGroupMap;
 use crate::graph::ops::{ComputeGraph, Operator};
 
+/// Emit `LayerNorm` when a norm bias tensor is present (GPT-2, StarCoder2, Phi-2,
+/// OLMo-1, Falcon), or `RMSNorm` when bias-free (Llama, Qwen, Gemma, OLMo-2/3, Mistral).
+fn emit_norm(
+    graph: &mut ComputeGraph,
+    input: String,
+    weight: String,
+    bias: Option<String>,
+    output: String,
+    eps: f32,
+) {
+    if bias.is_some() {
+        graph.add_op(Operator::LayerNorm {
+            input,
+            weight: Some(weight),
+            bias,
+            output,
+            eps,
+        });
+    } else {
+        graph.add_op(Operator::RMSNorm {
+            input,
+            weight,
+            output,
+            eps,
+        });
+    }
+}
+
 pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
     let mut graph = ComputeGraph::new();
 
@@ -93,22 +121,27 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
     for layer in &group.layers {
         let l_idx = layer.index;
         let layer_input = current_hidden.clone();
-        let pre_norm_out = format!("layer_{}_pre_norm", l_idx);
-        
-        // Input Norm
-        let norm_weight = layer.input_layernorm.clone().unwrap_or_else(|| {
-            format!("model.layers.{}.input_layernorm.weight", l_idx)
-        });
-        graph.add_op(Operator::RMSNorm {
-            input: layer_input.clone(),
-            weight: norm_weight,
-            output: pre_norm_out.clone(),
-            eps: meta.rms_norm_eps,
-        });
+        // Input Norm: optional — pure post-norm models (e.g. OLMo-2 / OLMo-3)
+        // omit `input_layernorm` and normalize the attention branch output instead.
+        let pre_norm_out = if let Some(norm_weight) = &layer.input_layernorm {
+            let out = format!("layer_{}_pre_norm", l_idx);
+            emit_norm(
+                &mut graph,
+                layer_input.clone(),
+                norm_weight.clone(),
+                layer.input_layernorm_bias.clone(),
+                out.clone(),
+                meta.rms_norm_eps,
+            );
+            out
+        } else {
+            layer_input.clone()
+        };
 
         // Purely weight-driven layer composition: supports standard dual-block
-        // layers (Attention/DeltaNet + MLP/MoE) AND single-block heterogeneous
-        // layers (Mamba-2-only, MLP-only, Attention-only — e.g. Nemotron-H / Jamba).
+        // layers (Attention/DeltaNet + MLP/MoE), fused QKV / fused gate_up (Phi-3/4,
+        // Falcon, InternLM2, OLMo-1), pure post-norm (OLMo-2/3), AND single-block
+        // heterogeneous layers (Mamba-2-only, MLP-only, Attention-only — Nemotron-H / Jamba).
         let is_gated_deltanet = layer.attn_qkv.is_some()
             && layer.attn_gate.is_some()
             && layer.ssm_conv1d.is_some()
@@ -123,10 +156,15 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             && layer.ssm_d.is_some()
             && layer.ssm_norm.is_some()
             && layer.ssm_out.is_some();
-        let has_attn = layer.q_proj.is_some();
+        let has_fused_qkv_attn = !is_gated_deltanet
+            && !is_mamba2
+            && layer.q_proj.is_none()
+            && layer.attn_qkv.is_some();
+        let has_attn = layer.q_proj.is_some() || has_fused_qkv_attn;
         let has_mixer = is_gated_deltanet || is_mamba2 || has_attn;
         let has_mlp = layer.moe_router.is_some()
             || layer.gate_proj.is_some()
+            || layer.gate_up_proj.is_some()
             || layer.up_proj.is_some()
             || layer.down_proj.is_some();
 
@@ -205,36 +243,74 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             let k_out = format!("layer_{}_k_proj", l_idx);
             let v_out = format!("layer_{}_v_proj", l_idx);
 
-            let q_proj_w = layer.q_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.q_proj.weight", l_idx));
-            graph.add_op(Operator::MatMul {
-                input: pre_norm_out.clone(),
-                weight: q_proj_w,
-                bias: layer.q_bias.clone(),
-                output: q_raw.clone(),
-            });
-            graph.add_op(Operator::ExtractQGate {
-                input: q_raw,
-                output_q: q_out.clone(),
-                output_gate: q_gate,
-                layer_idx: l_idx,
-            });
-
-            if !is_shared {
-                let k_proj_w = layer.k_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.k_proj.weight", l_idx));
-                let v_proj_w = layer.v_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.v_proj.weight", l_idx));
-
+            if let (true, Some(qkv_w)) = (has_fused_qkv_attn, &layer.attn_qkv) {
+                // Fused QKV projection (Phi-3/4, InternLM2, Falcon, OLMo-1):
+                // [B, S, (n_heads + 2*n_kv_heads) * head_dim] -> slice Q, K, V.
+                let qkv_fused = format!("layer_{}_qkv_fused", l_idx);
+                let l_head_dim = meta.get_head_dim(l_idx);
+                let q_dim = meta.n_heads * l_head_dim;
+                let kv_dim = meta.n_kv_heads * l_head_dim;
                 graph.add_op(Operator::MatMul {
                     input: pre_norm_out.clone(),
-                    weight: k_proj_w,
-                    bias: layer.k_bias.clone(),
-                    output: k_out.clone(),
+                    weight: qkv_w.clone(),
+                    bias: layer.attn_qkv_bias.clone(),
+                    output: qkv_fused.clone(),
                 });
+                graph.add_op(Operator::Slice {
+                    input: qkv_fused.clone(),
+                    dim: 2,
+                    start: 0,
+                    len: q_dim,
+                    output: q_out.clone(),
+                });
+                if !is_shared {
+                    graph.add_op(Operator::Slice {
+                        input: qkv_fused.clone(),
+                        dim: 2,
+                        start: q_dim,
+                        len: kv_dim,
+                        output: k_out.clone(),
+                    });
+                    graph.add_op(Operator::Slice {
+                        input: qkv_fused,
+                        dim: 2,
+                        start: q_dim + kv_dim,
+                        len: kv_dim,
+                        output: v_out.clone(),
+                    });
+                }
+            } else {
+                let q_proj_w = layer.q_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.q_proj.weight", l_idx));
                 graph.add_op(Operator::MatMul {
                     input: pre_norm_out.clone(),
-                    weight: v_proj_w,
-                    bias: layer.v_bias.clone(),
-                    output: v_out.clone(),
+                    weight: q_proj_w,
+                    bias: layer.q_bias.clone(),
+                    output: q_raw.clone(),
                 });
+                graph.add_op(Operator::ExtractQGate {
+                    input: q_raw,
+                    output_q: q_out.clone(),
+                    output_gate: q_gate,
+                    layer_idx: l_idx,
+                });
+
+                if !is_shared {
+                    let k_proj_w = layer.k_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.k_proj.weight", l_idx));
+                    let v_proj_w = layer.v_proj.clone().unwrap_or_else(|| format!("model.layers.{}.self_attn.v_proj.weight", l_idx));
+
+                    graph.add_op(Operator::MatMul {
+                        input: pre_norm_out.clone(),
+                        weight: k_proj_w,
+                        bias: layer.k_bias.clone(),
+                        output: k_out.clone(),
+                    });
+                    graph.add_op(Operator::MatMul {
+                        input: pre_norm_out.clone(),
+                        weight: v_proj_w,
+                        bias: layer.v_bias.clone(),
+                        output: v_out.clone(),
+                    });
+                }
             }
 
             // Apply QK Norms if present (e.g. Qwen3-VL / Qwen3.5 / Gemma)
@@ -339,12 +415,14 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
 
         let o_out_normed = if let Some(post_attn_norm_w) = &layer.post_attention_norm {
             let out = format!("layer_{}_o_proj_normed", l_idx);
-            graph.add_op(Operator::RMSNorm {
-                input: o_out,
-                weight: post_attn_norm_w.clone(),
-                output: out.clone(),
-                eps: meta.rms_norm_eps,
-            });
+            emit_norm(
+                &mut graph,
+                o_out,
+                post_attn_norm_w.clone(),
+                layer.post_attention_norm_bias.clone(),
+                out.clone(),
+                meta.rms_norm_eps,
+            );
             out
         } else {
             o_out
@@ -379,21 +457,23 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
             continue;
         }
 
-        // Post-Attention Norm (for MLP-only layers without a mixer, reuse `pre_norm_out`!)
-        let post_norm_out = if !has_mixer && layer.post_attention_layernorm.is_none() {
+        // Pre-MLP Norm: optional — pure post-norm models (e.g. OLMo-2 / OLMo-3)
+        // omit pre-MLP norm and normalize the MLP output instead (`post_ffw_norm`).
+        let post_norm_out = if let Some(post_norm_w) = &layer.post_attention_layernorm {
+            let out = format!("layer_{}_post_norm", l_idx);
+            emit_norm(
+                &mut graph,
+                post_attn.clone(),
+                post_norm_w.clone(),
+                layer.post_attention_layernorm_bias.clone(),
+                out.clone(),
+                meta.rms_norm_eps,
+            );
+            out
+        } else if !has_mixer {
             pre_norm_out
         } else {
-            let out = format!("layer_{}_post_norm", l_idx);
-            let post_norm_w = layer.post_attention_layernorm.clone().unwrap_or_else(|| {
-                format!("model.layers.{}.post_attention_layernorm.weight", l_idx)
-            });
-            graph.add_op(Operator::RMSNorm {
-                input: post_attn.clone(),
-                weight: post_norm_w,
-                output: out.clone(),
-                eps: meta.rms_norm_eps,
-            });
-            out
+            post_attn.clone()
         };
 
         // MLP Block (Sparse MoE vs Gated MLP vs Non-Gated MLP)
@@ -484,6 +564,51 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                 bias: layer.down_bias.clone(),
                 output: mlp_out.clone(),
             });
+        } else if let Some(gate_up_w) = &layer.gate_up_proj {
+            // Fused Gate+Up Gated MLP (Phi-3/4, OLMo-1 fused): [B, S, 2*intermediate] -> slice
+            let fused_out = format!("layer_{}_gate_up_fused", l_idx);
+            let gate_out = format!("layer_{}_gate_proj", l_idx);
+            let up_out = format!("layer_{}_up_proj", l_idx);
+            let act_out = format!("layer_{}_act", l_idx);
+            let mlp_inter = format!("layer_{}_mlp_inter", l_idx);
+            let inter = meta.intermediate_dim;
+
+            graph.add_op(Operator::MatMul {
+                input: post_norm_out,
+                weight: gate_up_w.clone(),
+                bias: layer.gate_up_bias.clone(),
+                output: fused_out.clone(),
+            });
+            graph.add_op(Operator::Slice {
+                input: fused_out.clone(),
+                dim: 2,
+                start: 0,
+                len: inter,
+                output: gate_out.clone(),
+            });
+            graph.add_op(Operator::Slice {
+                input: fused_out,
+                dim: 2,
+                start: inter,
+                len: inter,
+                output: up_out.clone(),
+            });
+            graph.add_op(Operator::Activation {
+                input: gate_out,
+                output: act_out.clone(),
+                act: meta.hidden_act,
+            });
+            graph.add_op(Operator::Mul {
+                lhs: act_out,
+                rhs: up_out,
+                output: mlp_inter.clone(),
+            });
+            graph.add_op(Operator::MatMul {
+                input: mlp_inter,
+                weight: down_proj_w,
+                bias: layer.down_bias.clone(),
+                output: mlp_out.clone(),
+            });
         } else {
             // Non-Gated MLP
             let up_out = format!("layer_{}_up_proj", l_idx);
@@ -511,12 +636,14 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
 
         let mlp_out_normed = if let Some(post_ffw_norm_w) = &layer.post_ffw_norm {
             let out = format!("layer_{}_mlp_out_normed", l_idx);
-            graph.add_op(Operator::RMSNorm {
-                input: mlp_out,
-                weight: post_ffw_norm_w.clone(),
-                output: out.clone(),
-                eps: meta.rms_norm_eps,
-            });
+            emit_norm(
+                &mut graph,
+                mlp_out,
+                post_ffw_norm_w.clone(),
+                layer.post_ffw_norm_bias.clone(),
+                out.clone(),
+                meta.rms_norm_eps,
+            );
             out
         } else {
             mlp_out
@@ -609,12 +736,14 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
 
     // 3. Final norm
     let final_norm_w = group.final_norm.clone().unwrap_or_else(|| "model.norm.weight".to_string());
-    graph.add_op(Operator::RMSNorm {
-        input: current_hidden,
-        weight: final_norm_w,
-        output: "final_norm_out".to_string(),
-        eps: meta.rms_norm_eps,
-    });
+    emit_norm(
+        &mut graph,
+        current_hidden,
+        final_norm_w,
+        group.final_norm_bias.clone(),
+        "final_norm_out".to_string(),
+        meta.rms_norm_eps,
+    );
 
     // 4. LM Head
     // For tied embeddings, the lm_head uses the same matrix as embed_tokens but we register
@@ -663,4 +792,192 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
     }
 
     graph
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::scan::scan_tensors;
+    use crate::types::{HiddenAct, WeightDtype};
+
+    fn dummy_meta(arch: &str) -> ModelMeta {
+        ModelMeta {
+            vocab_size: 32000,
+            hidden_dim: 2048,
+            n_layers: 1,
+            n_heads: 16,
+            n_kv_heads: 4,
+            head_dim: 128,
+            intermediate_dim: 5504,
+            max_seq_len: 4096,
+            rope_theta: 10000.0,
+            weight_dtype: WeightDtype::F16,
+            rms_norm_eps: 1e-5,
+            tie_word_embeddings: false,
+            hidden_act: HiddenAct::SiLU,
+            no_rope_layers: vec![false],
+            has_vision_encoder: false,
+            vision_hidden_dim: None,
+            vision_patch_size: None,
+            vision_image_size: None,
+            vision_num_layers: None,
+            vision_num_heads: None,
+            vision_projection_dim: None,
+            spatial_merge_size: None,
+            is_deepstack_layers: None,
+            projector_type: None,
+            has_audio_encoder: false,
+            audio_hidden_dim: None,
+            audio_block_count: None,
+            audio_embedding_length: None,
+            audio_num_mel_bins: None,
+            shared_kv_layers: None,
+            sliding_window_pattern: None,
+            sliding_window: None,
+            key_length: None,
+            key_length_swa: None,
+            rope_theta_swa: None,
+            final_logit_softcapping: None,
+            is_gemma: false,
+            ple_dim: None,
+            embed_scale: None,
+            residual_scale: None,
+            attention_scale: None,
+            logit_scale: None,
+            num_experts_per_tok: None,
+            norm_topk_prob: true,
+            arch: arch.to_string(),
+            chat_template: None,
+            eos_token_str: None,
+            add_bos_token: false,
+            bos_token_id: None,
+            image_token_count: None,
+            audio_token_count: None,
+        }
+    }
+
+    #[test]
+    fn olmo2_hf_pure_post_norm_and_qk_norm() {
+        let names: Vec<String> = [
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.self_attn.k_norm.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.0.post_feedforward_layernorm.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let group = scan_tensors(&names).unwrap();
+        assert!(group.layers[0].input_layernorm.is_none());
+        assert!(group.layers[0].post_attention_layernorm.is_none());
+        assert_eq!(
+            group.layers[0].post_attention_norm.as_deref(),
+            Some("model.layers.0.post_attention_layernorm.weight")
+        );
+        assert_eq!(
+            group.layers[0].post_ffw_norm.as_deref(),
+            Some("model.layers.0.post_feedforward_layernorm.weight")
+        );
+        let g = build_graph(&dummy_meta("olmo2"), &group);
+        // Must NOT synthesize missing `input_layernorm` or pre-MLP norm
+        let has_pre_norm = g.ops.iter().any(|op| matches!(op, Operator::RMSNorm { output, .. } if output == "layer_0_pre_norm" || output == "layer_0_post_norm"));
+        assert!(!has_pre_norm, "OLMo-2 pure post-norm must not emit pre-attn or pre-MLP norms");
+        let has_post_attn_norm = g.ops.iter().any(|op| matches!(op, Operator::RMSNorm { output, .. } if output == "layer_0_o_proj_normed"));
+        let has_post_ffw_norm = g.ops.iter().any(|op| matches!(op, Operator::RMSNorm { output, .. } if output == "layer_0_mlp_out_normed"));
+        assert!(has_post_attn_norm && has_post_ffw_norm);
+    }
+
+    #[test]
+    fn olmo2_gguf_pure_post_norm() {
+        let names: Vec<String> = [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.attn_q_norm.weight",
+            "blk.0.attn_k_norm.weight",
+            "blk.0.post_attention_norm.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+            "blk.0.post_ffw_norm.weight",
+            "output_norm.weight",
+            "output.weight",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let group = scan_tensors(&names).unwrap();
+        assert!(group.layers[0].input_layernorm.is_none());
+        assert!(group.layers[0].post_attention_layernorm.is_none());
+        assert!(group.layers[0].post_attention_norm.is_some());
+        assert!(group.layers[0].post_ffw_norm.is_some());
+    }
+
+    #[test]
+    fn phi3_fused_qkv_and_gate_up() {
+        let names: Vec<String> = [
+            "model.embed_tokens.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.self_attn.qkv_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.layers.0.mlp.gate_up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.norm.weight",
+            "lm_head.weight",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let group = scan_tensors(&names).unwrap();
+        let g = build_graph(&dummy_meta("phi3"), &group);
+        let slices: Vec<&str> = g.ops.iter().filter_map(|op| match op {
+            Operator::Slice { output, .. } => Some(output.as_str()),
+            _ => None,
+        }).collect();
+        assert!(slices.contains(&"layer_0_q_proj"));
+        assert!(slices.contains(&"layer_0_k_proj"));
+        assert!(slices.contains(&"layer_0_v_proj"));
+        assert!(slices.contains(&"layer_0_gate_proj"));
+        assert!(slices.contains(&"layer_0_up_proj"));
+    }
+
+    #[test]
+    fn layernorm_with_bias_emits_layernorm_ops() {
+        let names: Vec<String> = [
+            "model.embed_tokens.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.input_layernorm.bias",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.layers.0.post_attention_layernorm.bias",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.norm.weight",
+            "model.norm.bias",
+            "lm_head.weight",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let group = scan_tensors(&names).unwrap();
+        let g = build_graph(&dummy_meta("starcoder2"), &group);
+        let ln_count = g.ops.iter().filter(|op| matches!(op, Operator::LayerNorm { .. })).count();
+        assert_eq!(ln_count, 3, "pre-attn, pre-mlp, and final norm should all emit LayerNorm when bias is present");
+    }
 }
