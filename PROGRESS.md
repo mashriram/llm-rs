@@ -7,25 +7,30 @@ Profile-driven (LLM_PROFILE_STEP, CUDA_LAUNCH_BLOCKING, nsys). Same machine
 
 | seqs | llm-rs Q4_K_M | llama.cpp Q4_K_M (decode-only) | llm-rs BF16 HF | vLLM 0.34 BF16 |
 |---:|---:|---:|---:|---:|
-| 1  | 138   | 208-228 | 101   | 163   |
-| 8  | 540   | 513     | 793   | 1,371 |
-| 32 | 1,500 | 2,345   | 2,566 | 4,839 |
-| 64 | 2,034 | 3,748   | 4,050 | 8,334 |
+| 1  | 171   | 208-228 | 116   | 163   |
+| 8  | 556   | 513     | 600*  | 1,371 |
+| 32 | 1,614 | 2,345   | 2,857 | 4,839 |
+| 64 | 2,148 | 3,748   | 4,484 | 8,334 |
 
-Start of this pass (FP16 GGUF): 65 / 240 / 383 / 369.
+(*sampled outputs ended early in that run.) Start of the pass (FP16 GGUF):
+65 / 240 / 383 / 369.
 
-Done (all hardware-selected at load, no per-model code):
-- True paged KV cache (pool per layer, in-place scatter, flash_attn_varlen_paged).
+Done (hardware-selected at load, no per-model code):
+- Paged KV cache (pool per layer, in-place scatter, flash_attn_varlen_paged).
 - BF16 activations where the device computes BF16; weights keep native precision.
 - Device-side argmax + batched on-device sampling (exact top-k/top-p/rep penalty).
+- Executor: one-time eviction plan; fused RoPE (candle_nn kernels); cached norm weights.
+- Chunked prefill (LLM_MAX_PREFILL_TOKENS, default 512).
 - Streaming mmap safetensors loader (Gemma-4 HF no longer exhausts host RAM).
-- Gemma-4 HF safetensors correct (HF `layer_scalar` mapping; proportional RoPE),
-  verified layer-by-layer against HF transformers.
-- Multimodal: per-request media, measured placeholder counts, Granite + Gemma-4 vision.
+- Correctness vs HF transformers (layer-wise diffs): Gemma-4 HF (`layer_scalar`,
+  proportional RoPE), Qwen2-0.5B HF (norm convention now from a list generated
+  from transformers' modeling code, not a weight-stats heuristic).
 
-Remaining gap, in order: single-stream launch overhead (fused RoPE/SwiGLU/norm
-kernels + CUDA graphs for decode buckets), chunked prefill, then the
-graph-executor overhead (string-keyed op loop -> slot-indexed compiled graph).
+Not done yet: CUDA graphs for decode. Needs capture-safe decode (static input
+buffers for token ids / positions / slot mapping / block tables uploaded
+outside the graph, no host syncs inside the forward); candle has no graph
+support, so this is its own piece of work. Next after it: fused SwiGLU and a
+slot-indexed compiled op graph (string-keyed ctx lookups remain).
 
 ## Real multimodal verification across 5 model families, 2026-11-29
 
