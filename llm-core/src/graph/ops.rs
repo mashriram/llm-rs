@@ -1,6 +1,8 @@
+use serde::{Deserialize, Serialize};
 use crate::types::HiddenAct;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op")]
 pub enum Operator {
     Embed {
         input_ids: String,
@@ -154,9 +156,201 @@ pub enum Operator {
         act: HiddenAct,
         output: String,
     },
+    // --- Universal IR primitives (for HF/PyTorch/ONNX traced graphs: Diffusion, TimesFM, Encoders, novel architectures) ---
+    LayerNorm {
+        input: String,
+        weight: Option<String>,
+        bias: Option<String>,
+        output: String,
+        eps: f32,
+    },
+    GroupNorm {
+        input: String,
+        weight: Option<String>,
+        bias: Option<String>,
+        num_groups: usize,
+        output: String,
+        eps: f32,
+    },
+    Conv2d {
+        input: String,
+        weight: String,
+        bias: Option<String>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        groups: usize,
+        output: String,
+    },
+    Conv1d {
+        input: String,
+        weight: String,
+        bias: Option<String>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        groups: usize,
+        output: String,
+    },
+    Reshape {
+        input: String,
+        /// Target shape; at most one `-1` is inferred automatically.
+        shape: Vec<i64>,
+        output: String,
+    },
+    Permute {
+        input: String,
+        dims: Vec<usize>,
+        output: String,
+    },
+    Concat {
+        inputs: Vec<String>,
+        dim: usize,
+        output: String,
+    },
+    Slice {
+        input: String,
+        dim: usize,
+        start: usize,
+        len: usize,
+        output: String,
+    },
+    Softmax {
+        input: String,
+        /// Axis (negative values index from the end, e.g. `-1`).
+        dim: i64,
+        output: String,
+    },
+    Sub {
+        lhs: String,
+        rhs: String,
+        output: String,
+    },
+    Div {
+        lhs: String,
+        rhs: String,
+        output: String,
+    },
+    ScaledDotProductAttention {
+        q: String,
+        k: String,
+        v: String,
+        scale: Option<f32>,
+        is_causal: bool,
+        output: String,
+    },
+    Tanh {
+        input: String,
+        output: String,
+    },
+    Sigmoid {
+        input: String,
+        output: String,
+    },
+    Relu {
+        input: String,
+        output: String,
+    },
+    Exp {
+        input: String,
+        output: String,
+    },
 }
 
-#[derive(Debug, Clone)]
+impl Operator {
+    /// Return all activation tensor names read by this operator.
+    pub fn input_names(&self) -> Vec<String> {
+        match self {
+            Operator::Embed { input_ids, .. } => vec![input_ids.clone()],
+            Operator::RMSNorm { input, .. }
+            | Operator::MatMul { input, .. }
+            | Operator::Activation { input, .. }
+            | Operator::Softcap { input, .. }
+            | Operator::Scale { input, .. }
+            | Operator::TensorScale { input, .. }
+            | Operator::ExtractQGate { input, .. }
+            | Operator::GatedDeltaNet { input, .. }
+            | Operator::MoE { input, .. }
+            | Operator::LayerNorm { input, .. }
+            | Operator::GroupNorm { input, .. }
+            | Operator::Conv2d { input, .. }
+            | Operator::Conv1d { input, .. }
+            | Operator::Reshape { input, .. }
+            | Operator::Permute { input, .. }
+            | Operator::Slice { input, .. }
+            | Operator::Softmax { input, .. }
+            | Operator::Tanh { input, .. }
+            | Operator::Sigmoid { input, .. }
+            | Operator::Relu { input, .. }
+            | Operator::Exp { input, .. } => vec![input.clone()],
+            Operator::Rope { q, k, .. } | Operator::RopeSkip { q, k, .. } => vec![q.clone(), k.clone()],
+            Operator::RopeQ { q, .. } => vec![q.clone()],
+            Operator::PagedAttention { q, k, v, layer_idx, .. } => vec![
+                q.clone(), k.clone(), v.clone(), format!("layer_{}_q_gate", layer_idx),
+            ],
+            Operator::ScaledDotProductAttention { q, k, v, .. } => vec![q.clone(), k.clone(), v.clone()],
+            Operator::Mul { lhs, rhs, .. }
+            | Operator::Add { lhs, rhs, .. }
+            | Operator::Sub { lhs, rhs, .. }
+            | Operator::Div { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
+            Operator::Concat { inputs, .. } => inputs.clone(),
+            Operator::VisualEmbed { pixel_values, .. } => vec![pixel_values.clone()],
+            Operator::SpliceTensors { text_embeds, visual_embeds, .. } => vec![text_embeds.clone(), visual_embeds.clone()],
+            Operator::AudioEmbed { audio_values, .. } => vec![audio_values.clone()],
+            Operator::SpliceAudioTensors { text_embeds, audio_embeds, .. } => vec![text_embeds.clone(), audio_embeds.clone()],
+            Operator::DeepStackFuse { input, .. } => vec![input.clone(), "visual_embeddings".to_string()],
+            Operator::PleInput { input_ids, text_embeddings, .. } => vec![input_ids.clone(), text_embeddings.clone()],
+            Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
+        }
+    }
+
+    /// Return all activation tensor names produced by this operator.
+    pub fn output_names(&self) -> Vec<String> {
+        match self {
+            Operator::Rope { output_q, output_k, .. }
+            | Operator::RopeSkip { output_q, output_k, .. } => vec![output_q.clone(), output_k.clone()],
+            Operator::RopeQ { output_q, .. } => vec![output_q.clone()],
+            Operator::ExtractQGate { output_q, output_gate, .. } => vec![output_q.clone(), output_gate.clone()],
+            Operator::Embed { output, .. }
+            | Operator::RMSNorm { output, .. }
+            | Operator::MatMul { output, .. }
+            | Operator::PagedAttention { output, .. }
+            | Operator::Activation { output, .. }
+            | Operator::Mul { output, .. }
+            | Operator::Add { output, .. }
+            | Operator::VisualEmbed { output, .. }
+            | Operator::SpliceTensors { output, .. }
+            | Operator::AudioEmbed { output, .. }
+            | Operator::SpliceAudioTensors { output, .. }
+            | Operator::DeepStackFuse { output, .. }
+            | Operator::Softcap { output, .. }
+            | Operator::Scale { output, .. }
+            | Operator::TensorScale { output, .. }
+            | Operator::PleInput { output, .. }
+            | Operator::PleLayer { output, .. }
+            | Operator::GatedDeltaNet { output, .. }
+            | Operator::MoE { output, .. }
+            | Operator::LayerNorm { output, .. }
+            | Operator::GroupNorm { output, .. }
+            | Operator::Conv2d { output, .. }
+            | Operator::Conv1d { output, .. }
+            | Operator::Reshape { output, .. }
+            | Operator::Permute { output, .. }
+            | Operator::Concat { output, .. }
+            | Operator::Slice { output, .. }
+            | Operator::Softmax { output, .. }
+            | Operator::Sub { output, .. }
+            | Operator::Div { output, .. }
+            | Operator::ScaledDotProductAttention { output, .. }
+            | Operator::Tanh { output, .. }
+            | Operator::Sigmoid { output, .. }
+            | Operator::Relu { output, .. }
+            | Operator::Exp { output, .. } => vec![output.clone()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeGraph {
     pub ops: Vec<Operator>,
 }

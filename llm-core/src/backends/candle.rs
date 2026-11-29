@@ -498,6 +498,108 @@ impl CandleBackend {
         }
     }
 
+    /// Execute any declarative `GraphIr` (e.g. exported from HF/PyTorch for
+    /// TimesFM, Diffusion DiT/UNet, encoders, or novel architectures) directly
+    /// tensor-in -> tensor-out using this backend's device and weight caches.
+    pub fn execute_ir_graph(
+        &self,
+        ir: &crate::graph::GraphIr,
+        inputs: HashMap<String, Tensor>,
+    ) -> Result<HashMap<String, Tensor>> {
+        ir.validate()?;
+        let mut activations = inputs;
+        let mut local_cache: HashMap<String, Tensor> = HashMap::new();
+
+        for op in &ir.graph.ops {
+            if crate::backends::ir_ops::try_execute_ir_op(
+                op,
+                &mut activations,
+                |w| self.get_weight(w, &mut local_cache),
+            )? {
+                continue;
+            }
+            match op {
+                Operator::MatMul { input, weight, bias, output } => {
+                    let x = activations.get(input)
+                        .ok_or_else(|| anyhow!("IR MatMul: missing input '{input}'"))?.clone();
+                    let qm_opt = if self.explicit_dequantize {
+                        None
+                    } else {
+                        self.qmatmul_cache.lock().get(weight).cloned()
+                    };
+                    let mut y = if let Some(qm) = qm_opt {
+                        let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x };
+                        qm.forward(&x_f32)?
+                    } else {
+                        let w = self.get_weight(weight, &mut local_cache)?.to_device(x.device())?;
+                        let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x };
+                        let w_f32 = if w.dtype() != DType::F32 { w.to_dtype(DType::F32)? } else { w };
+                        let w_t = if self.pretransposed_matmul_weights.contains(weight) { w_f32 } else { w_f32.t()? };
+                        let dims = x_f32.dims().to_vec();
+                        let k = *dims.last().ok_or_else(|| anyhow!("IR MatMul: scalar input"))?;
+                        let m: usize = dims[..dims.len() - 1].iter().product();
+                        let out_2d = x_f32.contiguous()?.reshape((m, k))?.matmul(&w_t)?;
+                        let n = out_2d.dim(1)?;
+                        let mut out_dims = dims;
+                        *out_dims.last_mut().unwrap() = n;
+                        out_2d.reshape(out_dims.as_slice())?
+                    };
+                    if let Some(b_name) = bias {
+                        let b = self.get_weight(b_name, &mut local_cache)?.to_device(y.device())?.to_dtype(y.dtype())?;
+                        y = y.broadcast_add(&b)?;
+                    }
+                    activations.insert(output.clone(), y);
+                }
+                Operator::RMSNorm { input, weight, output, eps } => {
+                    let x = activations.get(input)
+                        .ok_or_else(|| anyhow!("IR RMSNorm: missing input '{input}'"))?.clone();
+                    let w = self.get_weight(weight, &mut local_cache)?.to_device(x.device())?;
+                    let y = RmsNorm::new(w, *eps as f64, false).forward(&x)?;
+                    activations.insert(output.clone(), y);
+                }
+                Operator::Activation { input, output, act } => {
+                    let x = activations.get(input)
+                        .ok_or_else(|| anyhow!("IR Activation: missing input '{input}'"))?.clone();
+                    let y = match act {
+                        HiddenAct::SiLU => candle_nn::ops::silu(&x)?,
+                        HiddenAct::GeLU => x.gelu()?,
+                    };
+                    activations.insert(output.clone(), y);
+                }
+                Operator::Add { lhs, rhs, output } => {
+                    let l = activations.get(lhs).ok_or_else(|| anyhow!("IR Add: missing '{lhs}'"))?.clone();
+                    let r = activations.get(rhs).ok_or_else(|| anyhow!("IR Add: missing '{rhs}'"))?.clone();
+                    let r = if r.dtype() != l.dtype() { r.to_dtype(l.dtype())? } else { r };
+                    activations.insert(output.clone(), l.broadcast_add(&r)?);
+                }
+                Operator::Mul { lhs, rhs, output } => {
+                    let l = activations.get(lhs).ok_or_else(|| anyhow!("IR Mul: missing '{lhs}'"))?.clone();
+                    let r = activations.get(rhs).ok_or_else(|| anyhow!("IR Mul: missing '{rhs}'"))?.clone();
+                    let r = if r.dtype() != l.dtype() { r.to_dtype(l.dtype())? } else { r };
+                    activations.insert(output.clone(), l.broadcast_mul(&r)?);
+                }
+                Operator::Scale { input, scale, output } => {
+                    let x = activations.get(input).ok_or_else(|| anyhow!("IR Scale: missing '{input}'"))?.clone();
+                    activations.insert(output.clone(), (x * (*scale as f64))?);
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Operator {:?} requires autoregressive forward_pass (KV cache); not supported in stateless execute_ir_graph",
+                        other
+                    ));
+                }
+            }
+        }
+
+        let mut out_map = HashMap::new();
+        for name in &ir.outputs {
+            let t = activations.remove(name)
+                .ok_or_else(|| anyhow!("IR graph did not produce declared output '{name}'"))?;
+            out_map.insert(name.clone(), t);
+        }
+        Ok(out_map)
+    }
+
     /// Model-agnostic and hardware-agnostic causal mask caching to eliminate
     /// per-layer host vector allocations and PCIe host-to-device transfers.
     /// `window`, when `Some(w)`, additionally excludes keys older than `w`
@@ -615,13 +717,19 @@ impl CandleBackend {
 /// meaningful in aggregate.
 fn profile_operator_category(op: &Operator) -> &'static str {
     match op {
-        Operator::MatMul { .. } | Operator::MoE { .. } => "matmul",
-        Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. } => "attention",
-        Operator::RMSNorm { .. } => "norm",
+        Operator::MatMul { .. } | Operator::MoE { .. }
+        | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
+        Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. }
+        | Operator::ScaledDotProductAttention { .. } => "attention",
+        Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } => "norm",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
         Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. }
+        | Operator::Sub { .. } | Operator::Div { .. }
         | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. }
-        | Operator::ExtractQGate { .. } => "elementwise",
+        | Operator::ExtractQGate { .. }
+        | Operator::Reshape { .. } | Operator::Permute { .. } | Operator::Concat { .. }
+        | Operator::Slice { .. } | Operator::Softmax { .. }
+        | Operator::Tanh { .. } | Operator::Sigmoid { .. } | Operator::Relu { .. } | Operator::Exp { .. } => "elementwise",
         Operator::Embed { .. } | Operator::PleInput { .. } | Operator::PleLayer { .. } => "embed_ple",
         Operator::VisualEmbed { .. } | Operator::SpliceTensors { .. }
         | Operator::AudioEmbed { .. } | Operator::SpliceAudioTensors { .. }
@@ -1964,9 +2072,25 @@ impl LlmBackend for CandleBackend {
         if !packed_qmatmuls.is_empty() {
             self.qmatmul_cache.lock().extend(packed_qmatmuls);
         }
-        let group = scan_tensors(&names)?;
-        let graph = build_graph(&meta, &group);
-        tracing::info!("Compute graph built: {} operators", graph.ops.len());
+        // Check for a declarative Graph IR sidecar (`graph.ir.json`) exported from
+        // HF/PyTorch/ONNX before falling back to weight-name scanning + build_graph.
+        // This allows any novel architecture (TimesFM, Diffusion, custom HF models)
+        // to run natively without per-model Rust graph-builder code.
+        let ir_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+        let ir_path = ir_dir.join(crate::graph::GRAPH_IR_FILENAME);
+        let graph = if ir_path.exists() {
+            let ir = crate::graph::GraphIr::from_file(&ir_path)?;
+            tracing::info!(
+                "Loaded declarative Graph IR from {} (model_type='{}', task='{}', {} operators)",
+                ir_path.display(), ir.model_type, ir.task, ir.graph.ops.len()
+            );
+            ir.graph
+        } else {
+            let group = scan_tensors(&names)?;
+            let g = build_graph(&meta, &group);
+            tracing::info!("Compute graph built: {} operators", g.ops.len());
+            g
+        };
 
         // Pre-transpose dense MatMul weights ONCE here, at load time, instead of
         // redoing `transpose(0, 1)?.contiguous()?` on every forward call (every
@@ -2473,34 +2597,7 @@ impl LlmBackend for CandleBackend {
         // Compute last use index for each activation tensor to free VRAM immediately
         let mut last_use: HashMap<String, usize> = HashMap::new();
         for (idx, op) in graph.ops.iter().enumerate() {
-            let inputs = match op {
-                Operator::Embed { input_ids, .. } => vec![input_ids.clone()],
-                Operator::RMSNorm { input, .. } => vec![input.clone()],
-                Operator::MatMul { input, .. } => vec![input.clone()],
-                Operator::Rope { q, k, .. } => vec![q.clone(), k.clone()],
-                Operator::RopeQ { q, .. } => vec![q.clone()],
-                Operator::RopeSkip { q, k, .. } => vec![q.clone(), k.clone()],
-                Operator::PagedAttention { q, k, v, layer_idx, .. } => vec![
-                    q.clone(), k.clone(), v.clone(), format!("layer_{}_q_gate", layer_idx),
-                ],
-                Operator::Activation { input, .. } => vec![input.clone()],
-                Operator::Mul { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
-                Operator::Add { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
-                Operator::VisualEmbed { pixel_values, .. } => vec![pixel_values.clone()],
-                Operator::SpliceTensors { text_embeds, visual_embeds, .. } => vec![text_embeds.clone(), visual_embeds.clone()],
-                Operator::AudioEmbed { audio_values, .. } => vec![audio_values.clone()],
-                Operator::SpliceAudioTensors { text_embeds, audio_embeds, .. } => vec![text_embeds.clone(), audio_embeds.clone()],
-                Operator::DeepStackFuse { input, .. } => vec![input.clone(), "visual_embeddings".to_string()],
-                Operator::Softcap { input, .. } => vec![input.clone()],
-                Operator::Scale { input, .. } => vec![input.clone()],
-                Operator::TensorScale { input, .. } => vec![input.clone()],
-                Operator::PleInput { input_ids, text_embeddings, .. } => vec![input_ids.clone(), text_embeddings.clone()],
-                Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
-                Operator::ExtractQGate { input, .. } => vec![input.clone()],
-                Operator::GatedDeltaNet { input, .. } => vec![input.clone()],
-                Operator::MoE { input, .. } => vec![input.clone()],
-            };
-            for input in inputs {
+            for input in op.input_names() {
                 last_use.insert(input, idx);
             }
         }
@@ -3726,6 +3823,16 @@ impl LlmBackend for CandleBackend {
                     )?;
                     ctx.insert(output.clone(), out);
                 }
+                ir_op => {
+                    let handled = crate::backends::ir_ops::try_execute_ir_op(
+                        ir_op,
+                        ctx.activations_mut(),
+                        |w_name| self.get_weight(w_name, &mut local_cache),
+                    )?;
+                    if !handled {
+                        return Err(anyhow!("Unsupported operator in forward_pass: {:?}", ir_op));
+                    }
+                }
             }
 
             if std::env::var_os("LLM_DEBUG_NAN").is_some() {
@@ -3973,5 +4080,95 @@ mod tests {
             err.to_string().contains("cu_seqlens"),
             "expected a cu_seqlens-related error, got: {err}"
         );
+    }
+
+    #[test]
+    fn execute_ir_graph_runs_serialized_transformer_block() {
+        let mut backend = CandleBackend::new();
+        let dev = Device::Cpu;
+        // Register weights for a mini LayerNorm -> QKV Linear -> SDPA -> Residual block
+        backend.weights.insert("ln.weight".into(), Tensor::ones((4,), DType::F32, &dev).unwrap());
+        backend.weights.insert("ln.bias".into(), Tensor::zeros((4,), DType::F32, &dev).unwrap());
+        backend.weights.insert("proj.weight".into(), Tensor::from_vec(
+            vec![
+                1.0f32, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            (4, 4),
+            &dev,
+        ).unwrap());
+
+        let mut g = ComputeGraph::new();
+        g.add_op(Operator::LayerNorm {
+            input: "x".into(),
+            weight: Some("ln.weight".into()),
+            bias: Some("ln.bias".into()),
+            output: "x_ln".into(),
+            eps: 1e-5,
+        });
+        g.add_op(Operator::MatMul {
+            input: "x_ln".into(),
+            weight: "proj.weight".into(),
+            bias: None,
+            output: "qkv".into(),
+        });
+        g.add_op(Operator::Reshape {
+            input: "qkv".into(),
+            shape: vec![1, 2, 2, 2],
+            output: "qkv_4d".into(),
+        });
+        g.add_op(Operator::Permute {
+            input: "qkv_4d".into(),
+            dims: vec![0, 2, 1, 3],
+            output: "qkv_bhld".into(),
+        });
+        g.add_op(Operator::ScaledDotProductAttention {
+            q: "qkv_bhld".into(),
+            k: "qkv_bhld".into(),
+            v: "qkv_bhld".into(),
+            scale: None,
+            is_causal: false,
+            output: "attn".into(),
+        });
+        g.add_op(Operator::Permute {
+            input: "attn".into(),
+            dims: vec![0, 2, 1, 3],
+            output: "attn_blhd".into(),
+        });
+        g.add_op(Operator::Reshape {
+            input: "attn_blhd".into(),
+            shape: vec![1, 2, 4],
+            output: "attn_flat".into(),
+        });
+        g.add_op(Operator::Add {
+            lhs: "x".into(),
+            rhs: "attn_flat".into(),
+            output: "y".into(),
+        });
+
+        let ir = crate::graph::GraphIr {
+            version: crate::graph::GRAPH_IR_VERSION,
+            model_type: "mini_dit_or_timesfm".into(),
+            task: "encoder".into(),
+            inputs: vec!["x".into()],
+            outputs: vec!["y".into()],
+            graph: g,
+        };
+        // Round-trip through JSON to verify full serialization bridge
+        let json = serde_json::to_string(&ir).unwrap();
+        let parsed: crate::graph::GraphIr = serde_json::from_str(&json).unwrap();
+
+        let mut inputs = HashMap::new();
+        inputs.insert(
+            "x".into(),
+            Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0, 4.0, 3.0, 2.0, 1.0], (1, 2, 4), &dev).unwrap(),
+        );
+        let outputs = backend.execute_ir_graph(&parsed, inputs).unwrap();
+        let y = &outputs["y"];
+        assert_eq!(y.dims(), &[1, 2, 4]);
+        let vals: Vec<f32> = y.flatten_all().unwrap().to_vec1().unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()), "non-finite output: {vals:?}");
     }
 }

@@ -48,6 +48,10 @@ impl ExecContext {
     pub fn remove(&mut self, name: &str) {
         self.activations.remove(name);
     }
+
+    pub fn activations_mut(&mut self) -> &mut HashMap<String, Tensor> {
+        &mut self.activations
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -8,10 +8,11 @@
 
 use anyhow::Result;
 use candle_core::{DType, Tensor};
+use serde::{Deserialize, Serialize};
 use crate::types::HiddenAct;
 
 /// Weights for one MoE expert (SwiGLU / GeGLU gated MLP).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoeExpertWeights {
     pub gate_proj: String,
     pub up_proj: String,
