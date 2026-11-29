@@ -243,7 +243,7 @@ pub(crate) fn build_cos_sin(
 /// math for every RoPE-using model on every backend.
 ///
 /// `cos`/`sin` are `(b_sz, seq_len, 1, half_dim)`.
-fn rotate_interleaved(
+fn rotate_interleaved_reference(
     x: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
@@ -281,7 +281,7 @@ fn rotate_interleaved(
 
 /// Half-split (NeoX / HuggingFace SafeTensors) rotary embedding:
 /// pairs `(x[i], x[i + half_dim])` rather than `(x[2i], x[2i + 1])`.
-fn rotate_neox(
+fn rotate_neox_reference(
     x: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
@@ -426,5 +426,112 @@ mod tests {
         let inv_freq = build_inv_freq(head_dim / 2, head_dim, 10000.0, &dev).unwrap();
         let result = build_cos_sin(1, 4, &batch, &kv_cache, &inv_freq, DType::F32, &dev);
         assert!(result.is_err(), "cu_seqlens/token-count mismatch must be a hard error, not silently truncated/padded");
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Fused RoPE (candle_nn kernels: one launch on CUDA / Metal / CPU instead of
+// ~10 elementwise ops). Same math as the `*_reference` versions above, which
+// the tests below compare against.
+// ---------------------------------------------------------------------------
+
+/// `LLM_ROPE_REFERENCE=1`: use the unfused reference implementation.
+fn rope_reference() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LLM_ROPE_REFERENCE").as_deref() == Ok("1"))
+}
+
+/// Split off the rotated prefix (partial rotary) and make cos/sin match.
+fn rope_parts(x: &Tensor, cos: &Tensor, sin: &Tensor, b_sz: usize, seq_len: usize, head_dim: usize)
+    -> Result<(Tensor, Option<Tensor>, Tensor, Tensor)> {
+    let half_dim = cos.dim(candle_core::D::Minus1)?;
+    let rope_dim = half_dim * 2;
+    let (x_rot, x_pass) = if rope_dim < head_dim {
+        (
+            x.narrow(candle_core::D::Minus1, 0, rope_dim)?,
+            Some(x.narrow(candle_core::D::Minus1, rope_dim, head_dim - rope_dim)?),
+        )
+    } else {
+        (x.clone(), None)
+    };
+    let cs = |t: &Tensor| -> Result<Tensor> {
+        let t = t.reshape((b_sz, seq_len, half_dim))?;
+        let t = if b_sz == 1 { t.squeeze(0)? } else { t };
+        Ok(t.to_dtype(x.dtype())?.contiguous()?)
+    };
+    Ok((x_rot, x_pass, cs(cos)?, cs(sin)?))
+}
+
+fn rejoin(rotated: Tensor, pass: Option<Tensor>) -> Result<Tensor> {
+    Ok(match pass {
+        Some(p) => Tensor::cat(&[&rotated, &p], candle_core::D::Minus1)?,
+        None => rotated,
+    })
+}
+
+/// NeoX / half-split rotation (`(b, t, h, d)` layout, fused).
+fn rotate_neox(x: &Tensor, cos: &Tensor, sin: &Tensor, b_sz: usize, seq_len: usize, _n_heads: usize, head_dim: usize) -> Result<Tensor> {
+    if rope_reference() {
+        return rotate_neox_reference(x, cos, sin, b_sz, seq_len, _n_heads, head_dim);
+    }
+    let (x_rot, pass, c, s) = rope_parts(x, cos, sin, b_sz, seq_len, head_dim)?;
+    let r = candle_nn::rotary_emb::rope_thd(&x_rot.contiguous()?, &c, &s)?;
+    rejoin(r, pass)
+}
+
+/// Interleaved / GGUF rotation (the fused kernel wants `(b, h, t, d)`).
+fn rotate_interleaved(x: &Tensor, cos: &Tensor, sin: &Tensor, b_sz: usize, seq_len: usize, _n_heads: usize, head_dim: usize) -> Result<Tensor> {
+    if rope_reference() {
+        return rotate_interleaved_reference(x, cos, sin, b_sz, seq_len, _n_heads, head_dim);
+    }
+    let (x_rot, pass, c, s) = rope_parts(x, cos, sin, b_sz, seq_len, head_dim)?;
+    let bhtd = x_rot.transpose(1, 2)?.contiguous()?;
+    let r = candle_nn::rotary_emb::rope_i(&bhtd, &c, &s)?.transpose(1, 2)?.contiguous()?;
+    rejoin(r, pass)
+}
+
+#[cfg(test)]
+mod fused_rope_tests {
+    use super::*;
+    use candle_core::Device;
+
+    fn check(neox: bool, b: usize, t: usize, h: usize, d: usize, half: usize) -> Result<()> {
+        let mut devs = vec![(Device::Cpu, DType::F32)];
+        if let Ok(c) = Device::new_cuda(0) {
+            for dt in [DType::F32, DType::BF16, DType::F16] {
+                devs.push((c.clone(), dt));
+            }
+        }
+        for (dev, dt) in devs {
+            check_on(&dev, dt, neox, b, t, h, d, half)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_on(dev: &Device, dt: DType, neox: bool, b: usize, t: usize, h: usize, d: usize, half: usize) -> Result<()> {
+        let x = Tensor::randn(0f32, 1.0, (b, t, h, d), dev)?.to_dtype(dt)?;
+        let ang = Tensor::randn(0f32, 3.0, (b, t, half), dev)?;
+        let (c, s) = (ang.cos()?.to_dtype(dt)?, ang.sin()?.to_dtype(dt)?);
+        let (got, want) = if neox {
+            (rotate_neox(&x, &c, &s, b, t, h, d)?, rotate_neox_reference(&x, &c, &s, b, t, h, d)?)
+        } else {
+            (rotate_interleaved(&x, &c, &s, b, t, h, d)?, rotate_interleaved_reference(&x, &c, &s, b, t, h, d)?)
+        };
+        let err = (got.to_dtype(DType::F32)? - want.to_dtype(DType::F32)?)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let tol = if dt == DType::F32 { 1e-5 } else { 3e-2 };
+        assert!(err < tol, "{dev:?} {dt:?} neox={neox} b={b} t={t} h={h} d={d} half={half}: max err {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn fused_rope_matches_reference() -> Result<()> {
+        for neox in [true, false] {
+            check(neox, 1, 7, 4, 64, 32)?; // full rotation
+            check(neox, 1, 5, 2, 128, 32)?; // partial rotary
+            check(neox, 2, 3, 3, 64, 32)?; // batch > 1
+        }
+        Ok(())
     }
 }

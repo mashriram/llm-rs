@@ -376,6 +376,10 @@ pub struct CandleBackend {
     /// used when `use_paged_kv` (CUDA, F16/BF16 KV). See `flash_paged`.
     paged_kv_pools: Mutex<HashMap<usize, (Tensor, Tensor)>>,
     use_paged_kv: bool,
+    /// Precomputed per-op eviction lists for the loaded graph.
+    evict_plan: Mutex<std::sync::Arc<Vec<Vec<String>>>>,
+    /// Prepared RMSNorm weights keyed by (name, activation dtype, +1 offset).
+    norm_w_cache: Mutex<HashMap<(String, DType, bool), Tensor>>,
     /// Dtype dense (unquantized) matmuls run in: BF16 where the device
     /// executes BF16 GEMMs correctly (probed at load - same exponent range as
     /// F32, so no F16-style overflow, half the bandwidth, tensor cores), else
@@ -474,6 +478,8 @@ impl CandleBackend {
             kv_history_cache: Mutex::new(HashMap::new()),
             paged_kv_pools: Mutex::new(HashMap::new()),
             use_paged_kv: false,
+            evict_plan: Mutex::new(std::sync::Arc::new(Vec::new())),
+            norm_w_cache: Mutex::new(HashMap::new()),
             matmul_dtype: DType::F32,
             explicit_dequantize,
             use_vram_embeddings,
@@ -2140,21 +2146,24 @@ impl LlmBackend for CandleBackend {
             // `(w - 1)` weights have mean < 0.5 AND negative entries (< -0.05) in
             // layer 0 or final norm. Excludes `linear_attn.norm` (always 1-centered).
             self.use_neox_rope = true;
-            let tensor_min = |key: &str| -> Option<f32> {
-                cpu_tensors
-                    .get(key)
-                    .and_then(|t| t.to_dtype(DType::F32).ok())
-                    .and_then(|t| t.min_all().ok())
-                    .and_then(|t| t.to_scalar::<f32>().ok())
-            };
-            let l0_mean = cpu_tensors
-                .get("model.layers.0.input_layernorm.weight")
-                .and_then(|t| t.to_dtype(DType::F32).ok())
-                .and_then(|t| t.mean_all().ok())
-                .and_then(|t| t.to_scalar::<f32>().ok())
-                .unwrap_or(1.0);
-            let has_neg_norm = tensor_min("model.norm.weight").map(|v| v < -0.05).unwrap_or(false);
-            let zero_centered_norms = l0_mean < 0.5 && has_neg_norm;
+            // Norm convention from the checkpoint's DECLARED model type, using
+            // a list generated from HF transformers' own modeling code
+            // (scripts/gen_norm_conventions.py): those RMSNorms compute
+            // `x * (1 + w)`, i.e. store zero-centered weights. Weight
+            // statistics cannot decide this (Qwen2-0.5B's plain `x * w` norms
+            // have layer-0 mean 0.03 and negative entries, which a stats
+            // heuristic misread as zero-centered).
+            let declared_types: Vec<String> = config_value.as_ref().map(|cv| {
+                [cv.get("model_type"), cv.get("text_config").and_then(|t| t.get("model_type"))]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .flat_map(|t| [t.to_string(), t.trim_end_matches("_text").to_string()])
+                    .collect()
+            }).unwrap_or_default();
+            let zero_centered_norms = declared_types
+                .iter()
+                .any(|t| crate::model::norm_conventions::ONE_PLUS_WEIGHT_NORM_MODEL_TYPES.contains(&t.as_str()));
             if zero_centered_norms {
                 tracing::info!("Detected zero-centered RMSNorm weights from layer 0 stats; baking +1.0 offset once at load time.");
                 for (name, tensor) in cpu_tensors.iter_mut() {
@@ -2452,6 +2461,8 @@ impl LlmBackend for CandleBackend {
         self.weights = weights;
         self.quantized_weights = quantized_weights;
         self.graph = Some(graph);
+        *self.evict_plan.lock() = std::sync::Arc::new(Vec::new());
+        self.norm_w_cache.lock().clear();
         self.meta = Some(meta.clone());
         self.kv_cache = Some(Mutex::new(kv_cache));
 
@@ -2879,13 +2890,28 @@ impl LlmBackend for CandleBackend {
         let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
         let mut media_spans: Vec<(usize, usize)> = Vec::new();
 
-        // Compute last use index for each activation tensor to free VRAM immediately
-        let mut last_use: HashMap<String, usize> = HashMap::new();
-        for (idx, op) in graph.ops.iter().enumerate() {
-            for input in op.input_names() {
-                last_use.insert(input, idx);
+        // Per-op lists of activations whose last use is that op (frees VRAM
+        // as early as possible). The graph is fixed after load, so this is
+        // computed once, not rebuilt and rescanned on every token.
+        let evict_plan = {
+            let mut plan = self.evict_plan.lock();
+            if plan.len() != graph.ops.len() {
+                let mut last_use: HashMap<String, usize> = HashMap::new();
+                for (idx, op) in graph.ops.iter().enumerate() {
+                    for input in op.input_names() {
+                        last_use.insert(input, idx);
+                    }
+                }
+                let mut p: Vec<Vec<String>> = vec![Vec::new(); graph.ops.len()];
+                for (name, idx) in last_use {
+                    if name != "logits" {
+                        p[idx].push(name);
+                    }
+                }
+                *plan = std::sync::Arc::new(p);
             }
-        }
+            plan.clone()
+        };
 
         if profile_step {
             profile_stage_times.insert("00_setup_before_op_loop", profile_t_entry.elapsed());
@@ -2946,8 +2972,23 @@ impl LlmBackend for CandleBackend {
                     // wasted full-vector GPU casts per call, every layer, every token -
                     // confirmed via LLM_PROFILE_STEP=1 showing `norm` disproportionately
                     // dominating CUDA decode time (~37%, more than matmul).
-                    let w_t = self.get_weight(weight, &mut local_cache)?.to_device(in_t.device())?;
-                    let out = RmsNorm::new(w_t, *eps as f64, is_gemma_hf).forward(&in_t)?;
+                    // Norm weights prepared once per (weight, activation dtype):
+                    // dtype-matched for the fused kernel and with the Gemma-style
+                    // `1 + w` already applied, instead of a cast (+ affine) launch
+                    // on every call.
+                    let key = (weight.clone(), in_t.dtype(), is_gemma_hf);
+                    let cached = self.norm_w_cache.lock().get(&key).cloned();
+                    let w_t = match cached {
+                        Some(w) => w,
+                        None => {
+                            let w = self.get_weight(weight, &mut local_cache)?.to_device(in_t.device())?;
+                            let w = if is_gemma_hf { w.affine(1.0, 1.0)? } else { w };
+                            let w = w.to_dtype(in_t.dtype())?;
+                            self.norm_w_cache.lock().insert(key, w.clone());
+                            w
+                        }
+                    };
+                    let out = RmsNorm::new(w_t, *eps as f64, false).forward(&in_t)?;
                     ctx.insert(output.clone(), out);
                 }
                 Operator::MatMul { input, weight, bias, output } => {
@@ -3076,7 +3117,7 @@ impl LlmBackend for CandleBackend {
                                 // Strided transposed view: the GEMM reads it
                                 // with a transpose flag - no per-step copy of a
                                 // (often vocab-sized, tied-embedding) weight.
-                                w_t_final.t()?
+                                w_t_final.t()?.contiguous()?
                             } else {
                                 w_t_final
                             }
@@ -4272,14 +4313,8 @@ impl LlmBackend for CandleBackend {
             }
 
             // Evict tensors that are no longer needed
-            let mut to_remove = Vec::new();
-            for (key, &last_idx) in &last_use {
-                if last_idx == idx && key != "logits" {
-                    to_remove.push(key.clone());
-                }
-            }
-            for key in to_remove {
-                ctx.remove(&key);
+            for key in &evict_plan[idx] {
+                ctx.remove(key);
             }
         }
 
