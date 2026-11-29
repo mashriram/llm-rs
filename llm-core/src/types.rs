@@ -79,6 +79,15 @@ pub struct ModelMeta {
     pub audio_block_count: Option<usize>,
     pub audio_embedding_length: Option<usize>,
     pub audio_num_mel_bins: Option<usize>,
+    /// Embeddings one image becomes after the vision encoder+projector -
+    /// MEASURED at load time by running the loaded encoder once (every image
+    /// is resized to the same fixed size, so this is constant per model). The
+    /// prompt must carry exactly this many image placeholder tokens per image.
+    #[serde(default)]
+    pub image_token_count: Option<usize>,
+    /// Same for one audio clip (the mel pipeline pads/crops to a fixed length).
+    #[serde(default)]
+    pub audio_token_count: Option<usize>,
     pub shared_kv_layers: Option<usize>,
     pub sliding_window_pattern: Option<Vec<bool>>,
     pub sliding_window: Option<usize>,
@@ -218,6 +227,43 @@ pub enum KvDtype {
     Q4,
 }
 
+/// Where one image/audio input comes from. Raw bytes are the server path
+/// (base64 `data:` URLs decoded at the HTTP layer); `Path` is for local CLI
+/// tools. The HTTP layer must never turn a client-supplied string into a
+/// `Path` - that would let any client read files off the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaSource {
+    Path(std::path::PathBuf),
+    Bytes(std::sync::Arc<[u8]>),
+}
+
+impl MediaSource {
+    /// Short human-readable description for logs/errors (never the bytes).
+    pub fn describe(&self) -> String {
+        match self {
+            MediaSource::Path(p) => p.display().to_string(),
+            MediaSource::Bytes(b) => format!("<{} bytes in memory>", b.len()),
+        }
+    }
+}
+
+/// Per-request multimodal inputs. Each entry is matched, in order, to one
+/// placeholder-token run in the prompt (image k -> k-th image run). This
+/// travels WITH the request through the scheduler into the backend - there is
+/// deliberately no process-global "active image", which would leak one
+/// request's image into every other concurrent request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaInputs {
+    pub images: Vec<MediaSource>,
+    pub audio: Vec<MediaSource>,
+}
+
+impl MediaInputs {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.audio.is_empty()
+    }
+}
+
 /// A single request from the HTTP layer to the scheduler.
 #[derive(Debug, Clone)]
 pub struct InferRequest {
@@ -225,6 +271,8 @@ pub struct InferRequest {
     pub prompt_tokens: Vec<TokenId>,
     pub max_new_tokens: usize,
     pub sample_params: SampleParams,
+    /// Images/audio for this request's prompt (empty for text-only).
+    pub media: MediaInputs,
 }
 
 /// Sampling hyperparameters. Mirrors MLC-LLM's SamplerConfig.
@@ -258,6 +306,10 @@ pub struct BatchInput {
     pub cu_seqlens: Vec<u32>,          // cumulative sequence lengths (len = batch+1)
     pub block_tables: Vec<Vec<BlockId>>, // per-sequence logical->physical mapping
     pub is_prefill: Vec<bool>,         // per-sequence flag
+    /// Per-sequence media, aligned with `seq_ids`. Only populated for a
+    /// sequence's prefill step (decode steps never re-splice). May be empty
+    /// as a whole, meaning no sequence in this batch carries media.
+    pub media: Vec<std::sync::Arc<MediaInputs>>,
 }
 
 /// Output from a single forward pass.

@@ -1144,18 +1144,27 @@ fn normalize_audio_tensors(
 /// Returns `(mel_spectrogram, valid_frames)` - `valid_frames` is how many of
 /// the tensor's time-axis positions are real audio vs. zero-padding (see
 /// `gemma3n_num_frames`).
-pub fn load_audio(path: &Path, device: &Device, architecture: AudioArchitecture) -> Result<(Tensor, usize)> {
-    tracing::info!("Loading audio from {:?}", path);
-
-    let src = std::fs::File::open(path)
-        .context("Failed to open audio file")?;
-
-    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(src), Default::default());
+pub fn load_audio(
+    source: &crate::types::MediaSource,
+    device: &Device,
+    architecture: AudioArchitecture,
+) -> Result<(Tensor, usize)> {
+    tracing::info!("Loading audio from {}", source.describe());
 
     let mut hint = symphonia::core::probe::Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
+    let boxed: Box<dyn symphonia::core::io::MediaSource> = match source {
+        crate::types::MediaSource::Path(path) => {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                hint.with_extension(ext);
+            }
+            Box::new(std::fs::File::open(path).context("Failed to open audio file")?)
+        }
+        // In-memory audio: no extension hint, symphonia probes the container
+        // magic bytes (RIFF/WAVE, ID3/MP3 frame sync, ftyp) itself.
+        crate::types::MediaSource::Bytes(b) => Box::new(std::io::Cursor::new(b.to_vec())),
+    };
+
+    let mss = symphonia::core::io::MediaSourceStream::new(boxed, Default::default());
 
     let probed = symphonia::default::get_probe()
         .format(&hint, mss, &Default::default(), &Default::default())

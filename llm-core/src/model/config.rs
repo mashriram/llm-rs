@@ -406,6 +406,8 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         audio_block_count,
         audio_embedding_length,
         audio_num_mel_bins,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers,
         sliding_window_pattern,
         sliding_window,

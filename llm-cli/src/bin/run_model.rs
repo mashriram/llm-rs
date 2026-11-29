@@ -107,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
             repetition_penalty: args.repetition_penalty,
             max_new_tokens: args.max_new_tokens,
         },
+        media: Default::default(),
     };
 
     println!("Sending inference request...");

@@ -112,6 +112,8 @@ impl DummyBackend {
                 audio_block_count: None,
                 audio_embedding_length: None,
                 audio_num_mel_bins: None,
+                image_token_count: None,
+                audio_token_count: None,
                 shared_kv_layers: None,
                 sliding_window_pattern: None,
                 sliding_window: None,
@@ -516,6 +518,8 @@ fn test_weight_dtype_q4k_matches_variant() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -568,6 +572,8 @@ fn test_weight_dtype_f16_matches_variant() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -877,6 +883,7 @@ fn test_backend_forward_pass_returns_one_token_per_sequence() {
         cu_seqlens: vec![0, 1, 2, 3],
         block_tables: vec![vec![], vec![], vec![]],
         is_prefill: vec![true, true, true],
+        media: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.next_tokens.len(), 3, "one output token per sequence");
@@ -893,6 +900,7 @@ fn test_backend_forward_pass_seq_ids_match_output() {
         cu_seqlens: vec![0, 1, 2],
         block_tables: vec![vec![], vec![]],
         is_prefill: vec![false, false],
+        media: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.seq_ids, seq_ids, "output seq_ids must match input seq_ids");
@@ -908,6 +916,7 @@ fn test_backend_forward_pass_called_correct_number_of_times() {
             cu_seqlens: vec![0, 1],
             block_tables: vec![vec![]],
             is_prefill: vec![false],
+            media: Vec::new(),
         };
         backend.forward_pass(&batch).unwrap();
     }

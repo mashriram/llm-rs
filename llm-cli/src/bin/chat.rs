@@ -248,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
     let meta = Arc::new(meta);
 
     let mut conversation: Vec<ChatMessage> = Vec::new();
+    let mut conv_media = llm_core::types::MediaInputs::default();
     let mut seq_id: u64 = 1;
 
     // Add system prompt if provided
@@ -283,8 +284,7 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(sys) = &args.system_prompt {
                     conversation.push(ChatMessage { role: "system".to_string(), content: sys.clone() });
                 }
-                *llm_core::backends::ACTIVE_IMAGE_PATH.lock() = None;
-                *llm_core::backends::ACTIVE_AUDIO_PATH.lock() = None;
+                conv_media = llm_core::types::MediaInputs::default();
                 println!("[chat] Conversation cleared.\n");
                 continue;
             }
@@ -298,12 +298,19 @@ async fn main() -> anyhow::Result<()> {
         // Parse text + optional media paths
         let (text_content, image_path, audio_path) = parse_user_input(line);
 
+        // Every turn re-renders the WHOLE conversation, so the request must
+        // carry every image/audio the conversation has referenced so far, in
+        // order (each one is matched to its own placeholder run).
+        let mut turn_media = conv_media.clone();
         if let Some(ref img) = image_path {
-            *llm_core::backends::ACTIVE_IMAGE_PATH.lock() = Some(img.to_string_lossy().to_string());
+            turn_media.images.push(llm_core::types::MediaSource::Path(img.clone()));
         }
-
         if let Some(ref aud) = audio_path {
-            *llm_core::backends::ACTIVE_AUDIO_PATH.lock() = Some(aud.to_string_lossy().to_string());
+            turn_media.audio.push(llm_core::types::MediaSource::Path(aud.clone()));
+        }
+        if let Err(e) = llm_core::media::decode_check(&turn_media) {
+            eprintln!("[chat] {e:#}");
+            continue;
         }
 
         if text_content.is_empty() && image_path.is_none() && audio_path.is_none() {
@@ -321,93 +328,26 @@ async fn main() -> anyhow::Result<()> {
         conversation.push(ChatMessage { role: "user".to_string(), content: msg_content });
 
         // Render the full conversation to tokens
-        let mut prompt_str = render_prompt(&conversation, &meta);
-        if meta.has_vision_encoder {
-            // Dynamically resolve the image pad token name from the tokenizer
-            let pad_token = if tokenizer.token_to_id("<|image_pad|>").is_some() {
-                "<|image_pad|>"
-            } else if tokenizer.token_to_id("<|image|>").is_some() {
-                "<|image|>"
-            } else if tokenizer.token_to_id("<image>").is_some() {
-                "<image>"
-            } else {
-                "<|image|>" // Fallback
-            };
-
-            let (start_token, end_token) = if tokenizer.token_to_id("<|vision_start|>").is_some()
-                && tokenizer.token_to_id("<|vision_end|>").is_some() {
-                (Some("<|vision_start|>"), Some("<|vision_end|>"))
-            } else if tokenizer.token_to_id("<|image>").is_some()
-                && tokenizer.token_to_id("<image|>").is_some() {
-                (Some("<|image>"), Some("<image|>"))
-            } else {
-                (None, None)
-            };
-
-            // Compute number of image tokens dynamically from model architecture metadata.
-            // patches_per_side = image_size / patch_size  →  total_patches = patches_per_side^2
-            // spatial_merge reduces tokens: total / (merge_size^2), defaulting to 1 (no merge).
-            let image_size = meta.vision_image_size.unwrap_or(224);
-            let patch_size = meta.vision_patch_size.unwrap_or(16);
-            let merge = meta.spatial_merge_size.unwrap_or(1).max(1);
-            let patches_per_side = image_size / patch_size.max(1);
-            let num_image_tokens = (patches_per_side * patches_per_side) / (merge * merge);
-            let num_image_tokens = num_image_tokens.max(16); // always at least 16 so run-based splice triggers
-
-            let pads = pad_token.repeat(num_image_tokens);
-            let replacement = match (start_token, end_token) {
-                (Some(st), Some(et)) => format!("{st}{pads}{et}"),
-                _ => pads,
-            };
-            prompt_str = prompt_str.replace("<image>", &replacement);
-        }
-        if meta.has_audio_encoder {
-            // Dynamically resolve the audio pad token name from the tokenizer
-            let pad_token = if tokenizer.token_to_id("<|audio_pad|>").is_some() {
-                "<|audio_pad|>"
-            } else if tokenizer.token_to_id("<|audio|>").is_some() {
-                "<|audio|>"
-            } else if tokenizer.token_to_id("<audio>").is_some() {
-                "<audio>"
-            } else {
-                "<|audio|>" // Fallback
-            };
-
-            // `audio_embedding_length` is the encoder's HIDDEN dimension (e.g.
-            // 1024 for Gemma-Conformer), not a token count - using it directly
-            // as a placeholder-token count was a real bug (confirmed via a real
-            // audio file: it produced a splice-length-mismatch crash, since the
-            // encoder's actual output length has nothing to do with its hidden
-            // size). `load_audio`'s mel pipeline always produces a fixed 3000
-            // frames, so each architecture's output token count is a fixed
-            // constant determined only by its conv-subsampling factor: 4x for
-            // Gemma-Conformer (2 stride-2 convs -> 750), 2x for Whisper (one
-            // stride-1 + one stride-2 conv -> 1500). `audio_num_mel_bins`
-            // already tells us which architecture this is (128 vs 80).
-            let (audio_start, audio_end) = if tokenizer.token_to_id("<|audio>").is_some()
-                && tokenizer.token_to_id("<audio|>").is_some() {
-                (Some("<|audio>"), Some("<audio|>"))
-            } else if tokenizer.token_to_id("<|audio_bos|>").is_some()
-                && tokenizer.token_to_id("<|audio_eos|>").is_some() {
-                (Some("<|audio_bos|>"), Some("<|audio_eos|>"))
-            } else {
-                (None, None)
-            };
-
-            let num_audio_tokens = match meta.audio_num_mel_bins {
-                Some(80) => 1500,  // Whisper: 3000 / 2
-                _ => 750,          // Gemma-Conformer (128 mel bins): 3000 / 4
-            };
-            let pads = pad_token.repeat(num_audio_tokens);
-            let replacement = match (audio_start, audio_end) {
-                (Some(st), Some(et)) => format!("{st}{pads}{et}"),
-                _ => pads,
-            };
-            prompt_str = prompt_str.replace("<audio>", &replacement);
-        }
+        let prompt_str = render_prompt(&conversation, &meta);
+        let prompt_str = match llm_cli::expand_media_placeholders(
+            &prompt_str, &tokenizer, &meta, turn_media.images.len(), turn_media.audio.len(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[chat] {e:#}");
+                conversation.pop();
+                continue;
+            }
+        };
         let mut prompt_tokens = tokenizer.encode(&prompt_str, true)?;
         maybe_prepend_bos(&mut prompt_tokens, &meta);
+        if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &turn_media, &meta) {
+            eprintln!("[chat] {e:#}");
+            conversation.pop();
+            continue;
+        }
         let prompt_len = prompt_tokens.len();
+        conv_media = turn_media.clone();
 
         let req = InferRequest {
             seq_id,
@@ -420,6 +360,7 @@ async fn main() -> anyhow::Result<()> {
                 repetition_penalty: args.repetition_penalty,
                 max_new_tokens: args.max_new_tokens,
             },
+            media: turn_media,
         };
 
         // Subscribe to events BEFORE adding the request

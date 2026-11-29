@@ -365,6 +365,7 @@ mod tests {
             cu_seqlens: vec![0, 3, 8],
             block_tables: vec![vec![0], vec![1]],
             is_prefill: vec![true, true],
+            media: Vec::new(),
         };
 
         let mut kv_cache = RawKvCache::new();
@@ -412,6 +413,7 @@ mod tests {
             cu_seqlens: vec![0, 3], // wrong: should be 4 to match token_ids.len()
             block_tables: vec![vec![0]],
             is_prefill: vec![true],
+            media: Vec::new(),
         };
         let kv_cache = RawKvCache::new();
         let head_dim = 4;

@@ -3,6 +3,26 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow, Context};
 use candle_core::{Tensor, Device, DType};
 
+/// Vision-tower FFN activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionAct {
+    /// tanh-approximated GELU (`gelu_pytorch_tanh`).
+    Gelu,
+    /// `x * sigmoid(1.702 * x)`.
+    GeluQuick,
+    Silu,
+}
+
+impl VisionAct {
+    fn apply(self, x: &Tensor) -> Result<Tensor> {
+        Ok(match self {
+            VisionAct::Gelu => x.gelu()?,
+            VisionAct::GeluQuick => (x * candle_nn::ops::sigmoid(&(x * 1.702)?)?)?,
+            VisionAct::Silu => x.silu()?,
+        })
+    }
+}
+
 pub struct VisionEncoder {
     weights: HashMap<String, Tensor>,
     pub image_size: usize,
@@ -22,6 +42,10 @@ pub struct VisionEncoder {
     /// see `load`'s own doc comment on why a square weight's orientation
     /// can't be determined from its shape alone.
     transpose_square_weights: bool,
+    /// Encoder FFN activation. GGUF mmprojs declare it via `clip.use_gelu` /
+    /// `clip.use_silu` (llama.cpp's convention: `use_gelu = false` means
+    /// QuickGELU, e.g. Granite Vision's SigLIP). Absent keys keep tanh-GELU.
+    ffn_act: VisionAct,
     /// `clip.vision.feature_layer` (GGUF) / HF config's equivalent - a
     /// LLaVA-NeXT-style "multi-layer feature" convention where the
     /// projector consumes CONCATENATED hidden states from several
@@ -70,6 +94,7 @@ impl VisionEncoder {
     pub fn load(path: &Path, device: &Device) -> Result<Self> {
         tracing::info!("Loading vision encoder mmproj / weights from {:?}", path);
 
+
         let mut raw_weights = HashMap::new();
         let mut image_size = 768;
         let mut patch_size = 16;
@@ -85,6 +110,7 @@ impl VisionEncoder {
         let mut is_deepstack_layers = vec![false; 24];
         let mut image_mean = [0.5f32; 3];
         let mut image_std = [0.5f32; 3];
+        let mut ffn_act = VisionAct::Gelu;
         let mut has_gguf_norm = false;
         let mut feature_layers: Option<Vec<usize>> = None;
 
@@ -141,6 +167,16 @@ impl VisionEncoder {
             if let Some(s) = get_metadata_f32_3("clip.vision.image_std") {
                 image_std = s;
                 has_gguf_norm = true;
+            }
+            let get_bool = |key: &str| match model.metadata.get(key) {
+                Some(candle_core::quantized::gguf_file::Value::Bool(b)) => Some(*b),
+                _ => None,
+            };
+            match (get_bool("clip.use_silu"), get_bool("clip.use_gelu")) {
+                (Some(true), _) => ffn_act = VisionAct::Silu,
+                (_, Some(true)) => ffn_act = VisionAct::Gelu,
+                (_, Some(false)) => ffn_act = VisionAct::GeluQuick,
+                _ => {}
             }
 
             // See `feature_layers`'s own doc comment: a real, confirmed
@@ -470,6 +506,7 @@ impl VisionEncoder {
             image_std,
             transpose_square_weights,
             feature_layers,
+            ffn_act,
         })
     }
 
@@ -666,12 +703,12 @@ impl VisionEncoder {
                 // Gated MLP (GeGLU)
                 let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w, self.transpose_square_weights)?, ffn_up_b, "ffn_up")?;
                 let gate = add_bias_if_matching(linear(&x_ln2, gate_w, self.transpose_square_weights)?, ffn_gate_b, "ffn_gate")?;
-                let gate_act = gate.gelu()?;
+                let gate_act = self.ffn_act.apply(&gate)?;
                 (gate_act * up)?
             } else {
                 // Standard MLP
                 let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w, self.transpose_square_weights)?, ffn_up_b, "ffn_up")?;
-                up.gelu()?
+                self.ffn_act.apply(&up)?
             };
 
             let mut mlp_out = add_bias_if_matching(
@@ -1013,24 +1050,32 @@ fn normalize_vision_tensors(
 }
 
 pub fn load_image(path: &Path, image_size: usize, device: &Device) -> Result<Tensor> {
-    load_image_with_norm(path, image_size, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], device)
+    let src = crate::types::MediaSource::Path(path.to_path_buf());
+    load_image_with_norm(&src, image_size, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], device)
 }
 
 pub fn load_image_with_norm(
-    path: &Path,
+    source: &crate::types::MediaSource,
     image_size: usize,
     image_mean: [f32; 3],
     image_std: [f32; 3],
     device: &Device,
 ) -> Result<Tensor> {
     tracing::info!(
-        "Loading image from {:?} resized to {} (mean={:?}, std={:?})",
-        path, image_size, image_mean, image_std
+        "Loading image from {} resized to {} (mean={:?}, std={:?})",
+        source.describe(), image_size, image_mean, image_std
     );
 
-    let img = image::ImageReader::open(path)?
-        .decode()
-        .context("Failed to decode image file")?
+    let decoded = match source {
+        crate::types::MediaSource::Path(p) => image::ImageReader::open(p)?
+            .with_guessed_format()?
+            .decode(),
+        crate::types::MediaSource::Bytes(b) => image::ImageReader::new(std::io::Cursor::new(&b[..]))
+            .with_guessed_format()?
+            .decode(),
+    };
+    let img = decoded
+        .with_context(|| format!("Failed to decode image {}", source.describe()))?
         .resize_exact(image_size as u32, image_size as u32, image::imageops::FilterType::Triangle);
 
     let rgb = img.to_rgb8();

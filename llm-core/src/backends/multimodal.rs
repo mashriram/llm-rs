@@ -1,196 +1,186 @@
-//! Multimodal (image) embedding helpers.
+//! Multimodal (image/audio) embedding splicing.
 //!
-//! Handles visual embedding splicing into the text embedding sequence.
-//! Supports two detection strategies:
-//! 1. Run-based: longest consecutive run of the same token ID (>=16 tokens)
-//!    is assumed to be the image placeholder region.
-//! 2. Marker-based: explicit vision_start_id / vision_end_id tokens.
+//! Encoded media embeddings replace placeholder-token runs in the packed
+//! `[1, total_tokens, hidden]` prefill tensor. Each sequence's media are
+//! matched only against THAT sequence's own token range (`cu_seqlens`), and
+//! the k-th media item goes into the k-th run of identical token ids whose
+//! length equals that item's embedding count. Anything that doesn't line up
+//! is an error - never a silent pass-through that lets the model answer as
+//! if no image had been attached.
 
-use anyhow::Result;
-use candle_core::Tensor;
+use anyhow::{anyhow, Result};
+use candle_core::{DType, Tensor};
 
-/// Splice pre-computed visual embeddings into the text embedding tensor
-/// at the image placeholder position.
-///
-/// The spliced tensor has the same hidden dimension as the input but its
-/// sequence length reflects the visual token count if it differs from the
-/// number of placeholder tokens (it is clamped or padded).
-///
-/// # Arguments
-/// * `text_embeds`    — `[1, seq_len, hidden_dim]`
-/// * `visual_embeds`  — `[1, n_visual_tokens, hidden_dim]`
-/// * `token_ids`      — raw input token IDs used for placeholder detection
-/// * `vision_start_id` / `vision_end_id` — model-specific marker token IDs
-pub(crate) fn splice_visual_embeddings(
-    text_embeds: &Tensor,
-    visual_embeds: &Tensor,
-    token_ids: &[u32],
-    vision_start_id: u32,
-    vision_end_id: u32,
-) -> Result<Tensor> {
-    let (b_sz, seq_len, _hidden_dim) = text_embeds.dims3()?;
-    // Multimodal splicing is only supported for batch_size == 1 during prefill.
-    // This is not silently correct for b_sz > 1 — it drops ALL visual embeddings
-    // for the request, so make sure that's visible in logs instead of silent.
-    if b_sz != 1 {
-        tracing::warn!(
-            "splice_visual_embeddings: batch_size {} != 1 is not supported for multimodal \
-             splicing; visual embeddings are being dropped for this batch (text-only fallback)",
-            b_sz
-        );
-        return Ok(text_embeds.clone());
-    }
+/// Smallest embedding count we will try to locate by run-length. Below this a
+/// "run of identical token ids" is too likely to be ordinary text.
+const MIN_PLACEHOLDER_RUN: usize = 4;
 
-    // --- Strategy 1: exact-length consecutive run (handles combined image+audio
-    // prompts cleanly where two different pad runs coexist in one sequence) ---
-    let target_len = visual_embeds.dim(1)?;
-    if let Some(run_start) = find_run_of_len(token_ids, target_len) {
-        return splice_at(text_embeds, visual_embeds, run_start, target_len, seq_len);
-    }
-
-    // --- Strategy 2: longest consecutive run (model-agnostic fallback) ---
-    let (max_run_len, max_run_start) = find_longest_run(token_ids);
-    if max_run_len >= 16 {
-        return splice_at(text_embeds, visual_embeds, max_run_start, max_run_len, seq_len);
-    }
-
-    // --- Strategy 2: explicit start/end marker tokens ---
-    let mut start_idx = None;
-    let mut end_idx = None;
-    for (idx, &tok) in token_ids.iter().enumerate() {
-        if tok == vision_start_id {
-            start_idx = Some(idx);
-        } else if tok == vision_end_id {
-            end_idx = Some(idx);
-        }
-    }
-
-    if let (Some(start), Some(end)) = (start_idx, end_idx) {
-        if end > start + 1 {
-            let num_pads = end - start - 1;
-            return splice_at(text_embeds, visual_embeds, start + 1, num_pads, seq_len);
-        }
-    }
-
-    // No placeholder found — return unmodified.
-    Ok(text_embeds.clone())
-}
-
-/// Find the start index of the last consecutive run of identical token IDs
-/// whose exact length equals `target_len` (picking the last matching run ensures
-/// multi-turn chats with a new image/audio splice into the newest turn).
-fn find_run_of_len(token_ids: &[u32], target_len: usize) -> Option<usize> {
-    if target_len < 16 || token_ids.len() < target_len {
-        return None;
-    }
-    let mut matched = None;
+/// Runs of identical consecutive token ids as `(start, len)`, in order.
+fn runs(token_ids: &[u32]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < token_ids.len() {
         let mut j = i + 1;
         while j < token_ids.len() && token_ids[j] == token_ids[i] {
             j += 1;
         }
-        if j - i == target_len {
-            matched = Some(i);
-        }
+        out.push((i, j - i));
         i = j;
     }
-    matched
+    out
 }
 
-/// Find the start index and length of the longest run of identical token IDs.
-fn find_longest_run(token_ids: &[u32]) -> (usize, usize) {
-    if token_ids.is_empty() {
-        return (0, 0);
-    }
-    let mut max_len = 0;
-    let mut max_start = 0;
-    let mut cur_len = 1;
-    let mut cur_start = 0;
+/// One sequence's media to splice: `(sequence index in the batch, embeddings
+/// in prompt order)`, each embedding shaped `[1, n_tokens, >= hidden]`.
+pub(crate) type SeqMedia = (usize, Vec<Tensor>);
 
-    for i in 1..token_ids.len() {
-        if token_ids[i] == token_ids[i - 1] {
-            cur_len += 1;
-        } else {
-            if cur_len > max_len {
-                max_len = cur_len;
-                max_start = cur_start;
+/// Locate, for every embedding of every sequence, the absolute token offset of
+/// its placeholder run. Pure index math (no tensors) so it is unit-testable.
+pub(crate) fn locate_placeholders(
+    token_ids: &[u32],
+    cu_seqlens: &[u32],
+    per_seq_lens: &[(usize, Vec<usize>)],
+    kind: &str,
+) -> Result<Vec<(usize, usize)>> {
+    let mut spans = Vec::new();
+    for (seq_idx, lens) in per_seq_lens {
+        let (lo, hi) = match (cu_seqlens.get(*seq_idx), cu_seqlens.get(*seq_idx + 1)) {
+            (Some(&lo), Some(&hi)) if lo <= hi && (hi as usize) <= token_ids.len() => {
+                (lo as usize, hi as usize)
             }
-            cur_len = 1;
-            cur_start = i;
+            _ => return Err(anyhow!("{kind} splice: sequence index {seq_idx} out of range for cu_seqlens")),
+        };
+        let seq_runs = runs(&token_ids[lo..hi]);
+        let mut cursor = 0usize; // index into seq_runs; matches are strictly in order
+        for (k, &n) in lens.iter().enumerate() {
+            if n < MIN_PLACEHOLDER_RUN {
+                return Err(anyhow!(
+                    "{kind} #{k} encoded to only {n} embeddings; cannot locate a placeholder run that short reliably"
+                ));
+            }
+            let found = seq_runs[cursor..].iter().position(|&(_, len)| len == n);
+            match found {
+                Some(off) => {
+                    let (start, _) = seq_runs[cursor + off];
+                    spans.push((lo + start, n));
+                    cursor += off + 1;
+                }
+                None => {
+                    let longest = seq_runs.iter().map(|r| r.1).max().unwrap_or(0);
+                    return Err(anyhow!(
+                        "{kind} #{k} of sequence {seq_idx} produced {n} embeddings but the prompt has no \
+                         matching run of {n} placeholder tokens (longest repeated-token run: {longest}). \
+                         The prompt must contain exactly {n} copies of the model's {kind} placeholder token \
+                         for each attached {kind}; refusing to answer as if no {kind} was attached"
+                    ));
+                }
+            }
         }
     }
-    if cur_len > max_len {
-        max_len = cur_len;
-        max_start = cur_start;
-    }
-    (max_len, max_start)
+    Ok(spans)
 }
 
-/// Replace `[run_start .. run_start + run_len]` in `text_embeds` with
-/// the visual embedding tensor, padding/clipping as needed.
-fn splice_at(
-    text_embeds: &Tensor,
-    visual_embeds: &Tensor,
-    run_start: usize,
-    run_len: usize,
-    seq_len: usize,
+/// Splice every sequence's media embeddings into `hidden` (`[1, total, D]`).
+/// Embeddings wider than `D` are narrowed to the first `D` channels (DeepStack
+/// encoders append extra per-layer features after the main embedding).
+pub(crate) fn splice_media(
+    hidden: &Tensor,
+    token_ids: &[u32],
+    cu_seqlens: &[u32],
+    per_seq: &[SeqMedia],
+    kind: &str,
+    pre_divide: Option<f32>,
 ) -> Result<Tensor> {
-    let visual_len = visual_embeds.dim(1)?;
-
-    // A mismatch between the placeholder run length (derived from the token
-    // sequence) and the actual encoder output length means either the
-    // placeholder-detection heuristic picked the wrong run, or the vision/audio
-    // encoder produced an unexpected number of embeddings — either way, silently
-    // clipping or zero-padding would splice a corrupted/incomplete embedding into
-    // the sequence with no indication anything went wrong. Fail loudly instead.
-    if visual_len != run_len {
-        return Err(anyhow::anyhow!(
-            "multimodal embedding splice length mismatch: placeholder run is {} tokens \
-             (starting at index {}) but the encoder produced {} embeddings — refusing to \
-             silently clip/pad; check placeholder-token detection and encoder output shape",
-            run_len, run_start, visual_len
+    if per_seq.is_empty() {
+        return Ok(hidden.clone());
+    }
+    let (b, total, d) = hidden.dims3()?;
+    if b != 1 || total != token_ids.len() {
+        return Err(anyhow!(
+            "{kind} splice expects the packed [1, total_tokens, D] layout (got [{b}, {total}, {d}] for {} tokens)",
+            token_ids.len()
         ));
     }
+    let lens: Vec<(usize, Vec<usize>)> = per_seq
+        .iter()
+        .map(|(i, es)| Ok((*i, es.iter().map(|e| e.dim(1)).collect::<candle_core::Result<Vec<_>>>()?)))
+        .collect::<Result<_>>()?;
+    let spans = locate_placeholders(token_ids, cu_seqlens, &lens, kind)?;
+    let embeds: Vec<&Tensor> = per_seq.iter().flat_map(|(_, es)| es.iter()).collect();
 
-    let before = text_embeds.narrow(1, 0, run_start)?;
-    let after_start = run_start + run_len;
-    let after_len = seq_len.saturating_sub(after_start);
-    let after = text_embeds.narrow(1, after_start, after_len)?;
-
-    // Cast visual embeddings to match text embedding dtype (e.g. f32 vs f16).
-    let middle = visual_embeds.to_dtype(text_embeds.dtype())?;
-
-    Ok(Tensor::cat(&[&before, &middle, &after], 1)?)
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by_key(|&i| spans[i].0);
+    let dtype: DType = hidden.dtype();
+    let mut parts: Vec<Tensor> = Vec::with_capacity(order.len() * 2 + 1);
+    let mut pos = 0usize;
+    for i in order {
+        let (start, n) = spans[i];
+        if start < pos {
+            return Err(anyhow!("{kind} splice: overlapping placeholder runs"));
+        }
+        if start > pos {
+            parts.push(hidden.narrow(1, pos, start - pos)?);
+        }
+        let e = embeds[i];
+        let ed = e.dim(2)?;
+        if ed < d {
+            return Err(anyhow!("{kind} embedding width {ed} is smaller than the model hidden size {d}"));
+        }
+        let e = if ed > d { e.narrow(2, 0, d)? } else { e.clone() };
+        let e = e.to_dtype(dtype)?;
+        let e = match pre_divide {
+            Some(s) => (e / s as f64)?,
+            None => e,
+        };
+        parts.push(e);
+        pos = start + n;
+    }
+    if pos < total {
+        parts.push(hidden.narrow(1, pos, total - pos)?);
+    }
+    Ok(Tensor::cat(&parts, 1)?)
 }
 
-/// Splice pre-computed audio embeddings into the text embedding tensor
-/// at the audio placeholder position.
-pub(crate) fn splice_audio_embeddings(
-    text_embeds: &Tensor,
-    audio_embeds: &Tensor,
-    token_ids: &[u32],
-) -> Result<Tensor> {
-    let (b_sz, seq_len, _hidden_dim) = text_embeds.dims3()?;
-    if b_sz != 1 {
-        tracing::warn!(
-            "splice_audio_embeddings: batch_size {} != 1 is not supported for multimodal \
-             splicing; audio embeddings are being dropped for this batch (text-only fallback)",
-            b_sz
-        );
-        return Ok(text_embeds.clone());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_runs_per_sequence_in_order() {
+        // seq0: text + 4x image(9) ; seq1: text + 4x image(9) + text + 5x audio(7)
+        let toks = [1, 2, 9, 9, 9, 9, 3, /* seq1 */ 4, 9, 9, 9, 9, 5, 7, 7, 7, 7, 7];
+        let cu = [0, 7, 18];
+        let spans = locate_placeholders(&toks, &cu, &[(0, vec![4]), (1, vec![4])], "image").unwrap();
+        assert_eq!(spans, vec![(2, 4), (8, 4)]);
+        let spans = locate_placeholders(&toks, &cu, &[(1, vec![5])], "audio").unwrap();
+        assert_eq!(spans, vec![(13, 5)]);
     }
 
-    // Prefer an exact-length run matching `audio_embeds.dim(1)` so combined
-    // image+audio prompts never confuse the image pad run with the audio pad run.
-    let target_len = audio_embeds.dim(1)?;
-    if let Some(run_start) = find_run_of_len(token_ids, target_len) {
-        return splice_at(text_embeds, audio_embeds, run_start, target_len, seq_len);
-    }
-    let (max_run_len, max_run_start) = find_longest_run(token_ids);
-    if max_run_len >= 16 {
-        return splice_at(text_embeds, audio_embeds, max_run_start, max_run_len, seq_len);
+    #[test]
+    fn missing_placeholder_is_an_error_not_a_noop() {
+        let toks = [1, 2, 3, 4, 5, 6];
+        let err = locate_placeholders(&toks, &[0, 6], &[(0, vec![4])], "image").unwrap_err();
+        assert!(err.to_string().contains("no matching run"), "{err}");
     }
 
-    Ok(text_embeds.clone())
+    #[test]
+    fn two_images_go_to_two_runs_in_order() {
+        let toks = [1, 9, 9, 9, 9, 2, 9, 9, 9, 9, 9, 9];
+        let spans = locate_placeholders(&toks, &[0, 12], &[(0, vec![4, 6])], "image").unwrap();
+        assert_eq!(spans, vec![(1, 4), (6, 6)]);
+    }
+
+    #[test]
+    fn splice_replaces_only_the_run() -> Result<()> {
+        let dev = candle_core::Device::Cpu;
+        let hidden = Tensor::zeros((1, 6, 2), DType::F32, &dev)?;
+        let img = Tensor::ones((1, 4, 3), DType::F32, &dev)?; // wider than D: narrowed
+        let out = splice_media(&hidden, &[1, 9, 9, 9, 9, 2], &[0, 6], &[(0, vec![img])], "image", None)?;
+        let v: Vec<Vec<f32>> = out.squeeze(0)?.to_vec2()?;
+        assert_eq!(v[0], vec![0.0, 0.0]);
+        assert_eq!(v[1], vec![1.0, 1.0]);
+        assert_eq!(v[4], vec![1.0, 1.0]);
+        assert_eq!(v[5], vec![0.0, 0.0]);
+        Ok(())
+    }
 }

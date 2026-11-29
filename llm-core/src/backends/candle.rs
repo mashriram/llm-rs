@@ -13,7 +13,6 @@ use crate::sampler::sample_logits;
 use crate::graph::{ComputeGraph, Operator, scan_tensors, build_graph, map_gguf_name};
 use crate::backends::vision::VisionEncoder;
 use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_scale};
-use crate::backends::multimodal::splice_visual_embeddings;
 use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_agnostic, meta_f32_agnostic, find_meta_key};
 use crate::backends::audio::AudioEncoder;
 use crate::backends::flash_paged;
@@ -355,20 +354,7 @@ pub struct CandleBackend {
     /// Compute dtype: F32 on CPU (prevents f16 overflow), F16 on CUDA.
     compute_dtype: DType,
     vision_encoder: Option<VisionEncoder>,
-    visual_embeddings: Mutex<Option<Tensor>>,
-    last_image_path: Mutex<Option<String>>,
-    last_pixel_values: Mutex<Option<Tensor>>,
     audio_encoder: Option<AudioEncoder>,
-    audio_embeddings: Mutex<Option<Tensor>>,
-    last_audio_path: Mutex<Option<String>>,
-    last_audio_values: Mutex<Option<Tensor>>,
-    /// How many of `last_audio_values`' mel frames are real audio vs.
-    /// zero-padding from the fixed-size buffer (see `load_audio`) - cached
-    /// alongside the tensor itself so `Operator::AudioEmbed` (which reads
-    /// the cached tensor from the compute graph, not directly from
-    /// `load_audio`'s return value) can pass it into `AudioEncoder::encode`
-    /// for masking.
-    last_audio_valid_frames: Mutex<Option<usize>>,
     gpu_kv_cache: Mutex<HashMap<(usize, BlockId), BlockData>>,
     seq_blocks: Mutex<HashMap<SeqId, Vec<BlockId>>>,
     /// Per-(sequence, source-layer) cache of the already-repeated/transposed/
@@ -473,14 +459,7 @@ impl CandleBackend {
             // updated to F16 when CUDA device is selected at load time.
             compute_dtype: DType::F32,
             vision_encoder: None,
-            visual_embeddings: Mutex::new(None),
-            last_image_path: Mutex::new(None),
-            last_pixel_values: Mutex::new(None),
             audio_encoder: None,
-            audio_embeddings: Mutex::new(None),
-            last_audio_path: Mutex::new(None),
-            last_audio_values: Mutex::new(None),
-            last_audio_valid_frames: Mutex::new(None),
             gpu_kv_cache: Mutex::new(HashMap::new()),
             seq_blocks: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
@@ -738,11 +717,6 @@ impl CandleBackend {
         };
         store.get(name, local_cache)
     }
-
-    /// Set pre-computed visual embeddings (called by the CLI before forward_pass).
-    pub fn set_visual_embeddings(&self, embeds: Tensor) {
-        *self.visual_embeddings.lock() = Some(embeds);
-    }
 }
 
 /// quant-performance-plan.md Phase 1.1: coarse per-operator-type bucket used
@@ -939,7 +913,7 @@ impl LlmBackend for CandleBackend {
         let mut quantized_weights: HashMap<String, candle_core::quantized::QTensor> = HashMap::new();
         let mut packed_qmatmuls: HashMap<String, candle_core::quantized::QMatMul> = HashMap::new();
 
-        let meta = if is_gguf {
+        let mut meta = if is_gguf {
             let mut file = std::fs::File::open(path)
                 .context(format!("Failed to open GGUF file: {:?}", path))?;
             let model = candle_core::quantized::gguf_file::Content::read(&mut file).map_err(|e| {
@@ -1393,6 +1367,8 @@ impl LlmBackend for CandleBackend {
                 audio_block_count,
                 audio_embedding_length,
                 audio_num_mel_bins,
+                image_token_count: None,
+                audio_token_count: None,
                 shared_kv_layers,
                 sliding_window_pattern,
                 sliding_window,
@@ -2484,6 +2460,31 @@ impl LlmBackend for CandleBackend {
             }
         }
 
+        // Measure how many embeddings one image / one audio clip becomes by
+        // running the real loaded encoder once. Callers size the prompt's
+        // placeholder runs from these numbers, so they can never drift from
+        // what the encoder actually emits (projector merges, pooling,
+        // multi-layer concat, conv subsampling - whatever the model does).
+        if let Some(enc) = self.vision_encoder.as_ref() {
+            let px = Tensor::zeros((1, 3, enc.image_size, enc.image_size), self.compute_dtype, &dev)?;
+            let n = enc.encode(&px).context("vision encoder failed on a probe image")?.dim(1)?;
+            println!("  [mmproj] one image = {n} embeddings");
+            meta.image_token_count = Some(n);
+        }
+        if let Some(enc) = self.audio_encoder.as_ref() {
+            let wav = crate::types::MediaSource::Bytes(silent_wav_16k(16_000).into());
+            let (mel, valid) = crate::backends::audio::load_audio(&wav, &dev, enc.architecture)
+                .context("audio front-end failed on a probe clip")?;
+            let n = enc.encode(&mel.to_dtype(self.compute_dtype)?, valid)
+                .context("audio encoder failed on a probe clip")?
+                .dim(1)?;
+            println!("  [mmproj] one audio clip = {n} embeddings");
+            meta.audio_token_count = Some(n);
+        }
+        if meta.image_token_count.is_some() || meta.audio_token_count.is_some() {
+            self.meta = Some(meta.clone());
+        }
+
         Ok(meta)
     }
 
@@ -2579,87 +2580,64 @@ impl LlmBackend for CandleBackend {
         let tokens_t = tokens_t.reshape((1, total_tokens))?;
         ctx.insert("input_ids".to_string(), tokens_t);
 
-        // Feed pixel_values if vision encoder is present
+        // Per-sequence media (prefill only). Validated up front so a request
+        // carrying an image for a model without a vision encoder fails with a
+        // clear message instead of silently generating text-only output.
+        if !batch.media.is_empty() && batch.media.len() != num_seqs {
+            return Err(anyhow!(
+                "BatchInput.media has {} entries but the batch has {} sequences",
+                batch.media.len(), num_seqs
+            ));
+        }
+        let mut image_seqs: Vec<(usize, &[crate::types::MediaSource])> = Vec::new();
+        let mut audio_seqs: Vec<(usize, &[crate::types::MediaSource])> = Vec::new();
+        for (i, m) in batch.media.iter().enumerate() {
+            if !batch.is_prefill.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if !m.images.is_empty() {
+                if !meta.has_vision_encoder || self.vision_encoder.is_none() {
+                    return Err(anyhow!(
+                        "sequence {} has {} image(s) attached but this model has no loaded vision \
+                         encoder (pass the matching mmproj / use a vision-capable checkpoint)",
+                        batch.seq_ids[i], m.images.len()
+                    ));
+                }
+                image_seqs.push((i, &m.images));
+            }
+            if !m.audio.is_empty() {
+                if !meta.has_audio_encoder || self.audio_encoder.is_none() {
+                    return Err(anyhow!(
+                        "sequence {} has {} audio clip(s) attached but this model has no loaded \
+                         audio encoder",
+                        batch.seq_ids[i], m.audio.len()
+                    ));
+                }
+                audio_seqs.push((i, &m.audio));
+            }
+        }
+        // Graph inputs the multimodal ops declare; actual decoding/encoding
+        // happens per sequence inside those ops.
         if meta.has_vision_encoder {
-            let img_size = self.vision_encoder.as_ref().map(|e| e.image_size).unwrap_or(768);
-            let img_mean = self.vision_encoder.as_ref().map(|e| e.image_mean).unwrap_or([0.5; 3]);
-            let img_std = self.vision_encoder.as_ref().map(|e| e.image_std).unwrap_or([0.5; 3]);
-            let active_path = crate::backends::ACTIVE_IMAGE_PATH.lock().clone();
-            let mut cache = self.last_pixel_values.lock();
-            let mut last_path = self.last_image_path.lock();
-            let needs_load = match (&active_path, &*last_path, &*cache) {
-                (Some(curr), Some(prev), Some(_)) if curr == prev => false,
-                (None, None, Some(_)) => false,
-                _ => true,
-            };
-            let pixel_val = if needs_load {
-                // Path changed (or cleared to None): invalidate any cached
-                // `visual_embeddings` so `Operator::VisualEmbed` re-encodes the
-                // new image instead of silently reusing the previous image's
-                // embeddings, and so text/audio turns don't see stale image state.
-                *self.visual_embeddings.lock() = None;
-                let vision_dtype = self.compute_dtype;
-                let loaded = if let Some(ref path_str) = active_path {
-                    match crate::backends::vision::load_image_with_norm(Path::new(path_str), img_size, img_mean, img_std, &dev) {
-                        Ok(t) => t.to_dtype(vision_dtype)?,
-                        Err(e) => {
-                            return Err(anyhow!("Failed to load image from {path_str}: {e}"));
-                        }
-                    }
-                } else {
-                    Tensor::zeros((1, 1), vision_dtype, &dev)?
-                };
-                *cache = Some(loaded.clone());
-                *last_path = active_path.clone();
-                loaded
-            } else {
-                // `needs_load` is only `false` when the match above matched the
-                // `Some(_)` cache arm, so `cache` is guaranteed to be populated here.
-                cache.as_ref().unwrap().clone()
-            };
-            ctx.insert("pixel_values".to_string(), pixel_val);
+            ctx.insert("pixel_values".to_string(), Tensor::zeros((1, 1), self.compute_dtype, &dev)?);
         }
-
-        // Feed audio_values if audio encoder is present
         if meta.has_audio_encoder {
-            let active_path = crate::backends::ACTIVE_AUDIO_PATH.lock().clone();
-            let mut cache = self.last_audio_values.lock();
-            let mut last_path = self.last_audio_path.lock();
-            let mut cached_valid_frames = self.last_audio_valid_frames.lock();
-            let needs_load = match (&active_path, &*last_path, &*cache) {
-                (Some(curr), Some(prev), Some(_)) if curr == prev => false,
-                (None, None, Some(_)) => false,
-                _ => true,
-            };
-            let audio_val = if needs_load {
-                // Path changed (or cleared to None): invalidate cached audio
-                // embeddings so `Operator::AudioEmbed` re-encodes the new clip.
-                *self.audio_embeddings.lock() = None;
-                let audio_dtype = self.compute_dtype;
-                let architecture = self.audio_encoder.as_ref()
-                    .map(|e| e.architecture)
-                    .unwrap_or(crate::backends::audio::AudioArchitecture::GemmaConformer);
-                let (loaded, valid_frames) = if let Some(ref path_str) = active_path {
-                    match crate::backends::audio::load_audio(Path::new(path_str), &dev, architecture) {
-                        Ok((t, valid_frames)) => (t.to_dtype(audio_dtype)?, valid_frames),
-                        Err(e) => {
-                            return Err(anyhow!("Failed to load audio from {path_str}: {e}"));
-                        }
-                    }
-                } else {
-                    (Tensor::zeros((1, 1), audio_dtype, &dev)?, 0)
-                };
-                *cache = Some(loaded.clone());
-                *last_path = active_path.clone();
-                *cached_valid_frames = Some(valid_frames);
-                loaded
-            } else {
-                // `needs_load` is only `false` when the match above matched the
-                // `Some(_)` cache arm, so `cache` is guaranteed to be populated here.
-                cache.as_ref().unwrap().clone()
-            };
-            ctx.insert("audio_values".to_string(), audio_val);
+            ctx.insert("audio_values".to_string(), Tensor::zeros((1, 1), self.compute_dtype, &dev)?);
         }
+        // Does `embed_scale` reach the media embeddings in the reference model?
+        // The graph applies the scale either BEFORE the splice (PLE models,
+        // e.g. Gemma-4: media untouched) or AFTER it (everything else). After
+        // the splice it is right for µP `embedding_multiplier` models (HF
+        // Granite multiplies the merged `inputs_embeds`, image features
+        // included) but wrong for Gemma-family models, whose HF reference
+        // scales only token embeddings - so only those pre-divide media here
+        // to cancel the later uniform multiply.
+        let media_pre_divide = match meta.embed_scale {
+            Some(s) if meta.ple_dim.is_none() && crate::types::is_gemma_arch(&meta.arch, &[]) => Some(s),
+            _ => None,
+        };
+        let mut visual_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
+        let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
 
         // Compute last use index for each activation tensor to free VRAM immediately
         let mut last_use: HashMap<String, usize> = HashMap::new();
@@ -3400,202 +3378,97 @@ impl LlmBackend for CandleBackend {
                     };
                     ctx.insert(output.clone(), lhs_t.broadcast_add(&rhs_t)?);
                 }
-                Operator::VisualEmbed { pixel_values, output } => {
-                    let active_path = crate::backends::ACTIVE_IMAGE_PATH.lock().clone();
-                    // If no image is provided, emit a dummy embedding and skip
-                    // encoding entirely - mirrors AudioEmbed's identical pattern
-                    // just below. Previously this ran the vision encoder on a
-                    // zero-valued dummy image on EVERY request to any vision-
-                    // capable model (even pure-text or audio-only ones) and
-                    // unconditionally cached the result into
-                    // `self.visual_embeddings`. That cache write is exactly
-                    // what SpliceTensors' "is a real image actually active"
-                    // guard checks (`has_preloaded`) - so the dummy encode on
-                    // the first op of a forward pass silently made every
-                    // later op in that SAME pass believe a real image was
-                    // preloaded, defeating the guard it runs into moments
-                    // later. Confirmed via a real /audio-only request to a
-                    // vision+audio-capable model: the dummy vision embedding
-                    // got spliced into the audio placeholder token run,
-                    // producing a length-mismatch crash unrelated to audio at
-                    // all. Never touching the cache when no image is active
-                    // fixes this at the source rather than patching every
-                    // downstream consumer of `has_preloaded`.
-                    let out = if active_path.is_none() {
-                        // Dummy: (1, 1, embed_dim) so downstream SpliceTensors/
-                        // DeepStackFuse are guaranteed no-ops for this request.
-                        let embed_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
-                        Tensor::zeros((1, 1, embed_dim), self.compute_dtype, &self.device)?
-                    } else if let Some(ref enc) = self.vision_encoder {
-                        let mut cache = self.visual_embeddings.lock();
-                        let mut last_path = self.last_image_path.lock();
-                        let needs_encode = match (&active_path, &*last_path, &*cache) {
-                            (Some(curr), Some(prev), Some(_)) if curr == prev => false,
-                            _ => true,
-                        };
-                        if needs_encode {
-                            let p_val = ctx.get(pixel_values)?;
-                            let encoded = enc.encode(&p_val)?;
-                            *cache = Some(encoded.clone());
-                            *last_path = active_path.clone();
-                            encoded
-                        } else {
-                            // `needs_encode` is only `false` when the match above matched
-                            // the `Some(_)` cache arm, so `cache` is guaranteed populated.
-                            cache.as_ref().unwrap().clone()
+                Operator::VisualEmbed { pixel_values: _, output } => {
+                    let hidden = meta.hidden_dim;
+                    if visual_segs.is_empty() && !image_seqs.is_empty() {
+                        let enc = self.vision_encoder.as_ref()
+                            .ok_or_else(|| anyhow!("vision encoder not loaded"))?;
+                        for (si, sources) in &image_seqs {
+                            let mut encoded = Vec::with_capacity(sources.len());
+                            for src in sources.iter() {
+                                let px = crate::backends::vision::load_image_with_norm(
+                                    src, enc.image_size, enc.image_mean, enc.image_std, &dev,
+                                )
+                                .with_context(|| format!("sequence {}: failed to load image {}", batch.seq_ids[*si], src.describe()))?
+                                .to_dtype(self.compute_dtype)?;
+                                encoded.push(enc.encode(&px)?);
+                            }
+                            visual_segs.push((*si, encoded));
                         }
-                    } else if let Some(ref preloaded) = *self.visual_embeddings.lock() {
-                        preloaded.clone()
-                    } else {
-                        return Err(anyhow!("VisionEncoder / visual_embeddings not loaded for VisualEmbed"));
+                    }
+                    let out = match visual_segs.first().and_then(|(_, v)| v.first()) {
+                        Some(t) => t.clone(),
+                        None => Tensor::zeros((1, 1, hidden), self.compute_dtype, &self.device)?,
                     };
                     ctx.insert(output.clone(), out);
                 }
-                Operator::SpliceTensors { text_embeds, visual_embeds, output } => {
+                Operator::SpliceTensors { text_embeds, visual_embeds: _, output } => {
                     let t_emb = ctx.get(text_embeds)?;
-                    // Only splice if an image is actually attached to this request.
-                    // Mirrors the audio path's SpliceAudioTensors guard below: without this
-                    // check, ordinary text containing a run of >=16 identical token IDs
-                    // (e.g. padding or repeated punctuation) would be silently overwritten
-                    // with a zero-valued dummy visual embedding on every vision-capable model.
-                    let active_image = crate::backends::ACTIVE_IMAGE_PATH.lock().clone();
-                    let has_preloaded = self.visual_embeddings.lock().is_some();
-                    let out = if active_image.is_none() && !has_preloaded {
-                        t_emb.clone()
-                    } else {
-                        let v_emb = ctx.get(visual_embeds)?;
-                        // Unify dtypes: visual embeddings (may be F32 on CPU) must match text embedding dtype
-                        let v_emb = v_emb.to_dtype(t_emb.dtype())?;
-                        // Model-agnostic pre-compensation for `embed_scale` (Gemma-family
-                        // models multiply ALL embeddings by sqrt(hidden_dim) in a single
-                        // graph-wide Scale op applied AFTER this splice - see
-                        // `graph/builder.rs`). The vision encoder's own output is already at
-                        // the correct final magnitude on its own, so without this it would be
-                        // scaled up an extra sqrt(hidden_dim)x (e.g. ~39x for a 1536-dim
-                        // model) relative to what the transformer layers expect, corrupting
-                        // every position from the image tokens onward even though nothing
-                        // crashes - exactly the "runs fine, output is garbage" failure mode
-                        // confirmed via real Gemma-4 vision testing. Dividing here so the
-                        // later uniform multiply brings it back to the encoder's intended
-                        // scale - the same pre-compensation HF's Gemma3/PaliGemma reference
-                        // implementation applies to image features before its own equivalent
-                        // scatter+scale sequence. A no-op (scale absent) for any non-Gemma
-                        // architecture, so this does not affect Qwen2-VL or other models.
-                        let v_emb = if let Some(scale) = meta.embed_scale {
-                            (v_emb / scale as f64)?
-                        } else {
-                            v_emb
-                        };
-                        let v_emb_narrowed = if v_emb.dim(2)? > t_emb.dim(2)? {
-                            v_emb.narrow(2, 0, t_emb.dim(2)?)?
-                        } else {
-                            v_emb.clone()
-                        };
-                        let token_ids = &batch.token_ids;
-                        splice_visual_embeddings(&t_emb, &v_emb_narrowed, token_ids, 0, 0)?
-                    };
+                    // See `media_pre_divide` above for when embed_scale is cancelled.
+                    let out = crate::backends::multimodal::splice_media(
+                        &t_emb, &batch.token_ids, &batch.cu_seqlens, &visual_segs, "image", media_pre_divide,
+                    )?;
                     ctx.insert(output.clone(), out);
                 }
-                Operator::AudioEmbed { audio_values, output } => {
-                    let active_path = crate::backends::ACTIVE_AUDIO_PATH.lock().clone();
-                    // If no audio is provided, emit a dummy embedding and skip encoding.
-                    // This avoids running the conformer on zero tensors when the prompt is text-only.
-                    let out = if active_path.is_none() {
-                        // Dummy: (1, 1, embed_dim) so downstream SpliceAudioTensors is a no-op
-                        let embed_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
-                        Tensor::zeros((1, 1, embed_dim), self.compute_dtype, &self.device)?
-                    } else if let Some(ref enc) = self.audio_encoder {
-                        let mut cache = self.audio_embeddings.lock();
-                        let mut last_path = self.last_audio_path.lock();
-                        let needs_encode = match (&active_path, &*last_path, &*cache) {
-                            (Some(curr), Some(prev), Some(_)) if curr == prev => false,
-                            _ => true,
-                        };
-                        if needs_encode {
-                            let a_val = ctx.get(audio_values)?;
-                            let valid_frames = self.last_audio_valid_frames.lock()
-                                .unwrap_or_else(|| a_val.dim(2).unwrap_or(0));
-                            let encoded = enc.encode(&a_val, valid_frames)?;
-                            *cache = Some(encoded.clone());
-                            *last_path = active_path.clone();
-                            encoded
-                        } else {
-                            // `needs_encode` is only `false` when the match above matched
-                            // the `Some(_)` cache arm, so `cache` is guaranteed populated.
-                            cache.as_ref().unwrap().clone()
+                Operator::AudioEmbed { audio_values: _, output } => {
+                    let hidden = meta.hidden_dim;
+                    if audio_segs.is_empty() && !audio_seqs.is_empty() {
+                        let enc = self.audio_encoder.as_ref()
+                            .ok_or_else(|| anyhow!("audio encoder not loaded"))?;
+                        for (si, sources) in &audio_seqs {
+                            let mut encoded = Vec::with_capacity(sources.len());
+                            for src in sources.iter() {
+                                let (mel, valid_frames) = crate::backends::audio::load_audio(src, &dev, enc.architecture)
+                                    .with_context(|| format!("sequence {}: failed to load audio {}", batch.seq_ids[*si], src.describe()))?;
+                                encoded.push(enc.encode(&mel.to_dtype(self.compute_dtype)?, valid_frames)?);
+                            }
+                            audio_segs.push((*si, encoded));
                         }
-                    } else if let Some(ref preloaded) = *self.audio_embeddings.lock() {
-                        preloaded.clone()
-                    } else {
-                        // No encoder and no preloaded — dummy passthrough
-                        let embed_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
-                        Tensor::zeros((1, 1, embed_dim), self.compute_dtype, &self.device)?
+                    }
+                    let out = match audio_segs.first().and_then(|(_, v)| v.first()) {
+                        Some(t) => t.clone(),
+                        None => Tensor::zeros((1, 1, hidden), self.compute_dtype, &self.device)?,
                     };
                     ctx.insert(output.clone(), out);
                 }
-                Operator::SpliceAudioTensors { text_embeds, audio_embeds, output } => {
+                Operator::SpliceAudioTensors { text_embeds, audio_embeds: _, output } => {
                     let t_emb = ctx.get(text_embeds)?;
-                    // Only splice if audio is actually present in the token sequence.
-                    // When no audio pad tokens exist, pass text embeddings through unchanged.
-                    let active_audio = crate::backends::ACTIVE_AUDIO_PATH.lock().clone();
-                    let out = if active_audio.is_none() {
-                        t_emb.clone()
-                    } else {
-                        let a_emb = ctx.get(audio_embeds)?;
-                        let a_emb = a_emb.to_dtype(t_emb.dtype())?;
-                        // Same `embed_scale` pre-compensation as `SpliceTensors` above - see
-                        // that comment for the full explanation. No-op for non-Gemma models.
-                        let a_emb = if let Some(scale) = meta.embed_scale {
-                            (a_emb / scale as f64)?
-                        } else {
-                            a_emb
-                        };
-                        let a_emb_narrowed = if a_emb.dim(2)? > t_emb.dim(2)? {
-                            a_emb.narrow(2, 0, t_emb.dim(2)?)?
-                        } else {
-                            a_emb.clone()
-                        };
-                        let token_ids = &batch.token_ids;
-                        crate::backends::multimodal::splice_audio_embeddings(&t_emb, &a_emb_narrowed, token_ids)?
-                    };
+                    let out = crate::backends::multimodal::splice_media(
+                        &t_emb, &batch.token_ids, &batch.cu_seqlens, &audio_segs, "audio", media_pre_divide,
+                    )?;
                     ctx.insert(output.clone(), out);
                 }
                 Operator::DeepStackFuse { input, layer_idx, output } => {
                     let in_t = ctx.get(input)?;
-                    let vis_embeds = ctx.get("visual_embeddings")?;
-                    let hidden_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(2560);
-                    
-                    let mut ds_idx = None;
-                    if let Some(ref meta) = self.meta {
-                        if let Some(ref flags) = meta.is_deepstack_layers {
-                            let mut count = 0;
-                            for (idx, &flag) in flags.iter().enumerate() {
-                                if flag {
-                                    if idx == *layer_idx {
-                                        ds_idx = Some(count);
-                                        break;
-                                    }
-                                    count += 1;
-                                }
-                            }
+                    let hidden_dim = meta.hidden_dim;
+                    // Position of this layer among the DeepStack layers.
+                    let ds_idx = meta.is_deepstack_layers.as_ref().and_then(|flags| {
+                        if !flags.get(*layer_idx).copied().unwrap_or(false) {
+                            return None;
                         }
-                    }
-                    
-                    let active_image = crate::backends::ACTIVE_IMAGE_PATH.lock().clone();
-                    let has_preloaded = self.visual_embeddings.lock().is_some();
-                    if active_image.is_none() && !has_preloaded {
-                        // No image attached to this request: DeepStack fusion must not
-                        // splice the (meaningless, zero-input-derived) vision features
-                        // into ordinary text — same guard as SpliceTensors above.
-                        ctx.insert(output.clone(), in_t.clone());
-                    } else if let Some(idx) = ds_idx {
-                        let ds_feat = vis_embeds.narrow(2, (1 + idx) * hidden_dim, hidden_dim)?;
-                        let token_ids = &batch.token_ids;
-                        let fused = splice_visual_embeddings(&in_t, &ds_feat, token_ids, 0, 0)?;
-                        ctx.insert(output.clone(), fused);
-                    } else {
-                        ctx.insert(output.clone(), in_t.clone());
-                    }
+                        Some(flags[..*layer_idx].iter().filter(|&&f| f).count())
+                    });
+                    let out = match ds_idx {
+                        Some(idx) if !visual_segs.is_empty() => {
+                            // DeepStack features are concatenated after the main
+                            // embedding on the channel axis: slice feature `idx`.
+                            let feats: Vec<crate::backends::multimodal::SeqMedia> = visual_segs
+                                .iter()
+                                .map(|(si, es)| {
+                                    let v = es
+                                        .iter()
+                                        .map(|e| e.narrow(2, (1 + idx) * hidden_dim, hidden_dim))
+                                        .collect::<candle_core::Result<Vec<_>>>()?;
+                                    Ok((*si, v))
+                                })
+                                .collect::<Result<_>>()?;
+                            crate::backends::multimodal::splice_media(
+                                &in_t, &batch.token_ids, &batch.cu_seqlens, &feats, "image", None,
+                            )?
+                        }
+                        _ => in_t.clone(),
+                    };
+                    ctx.insert(output.clone(), out);
                 }
                 Operator::Softcap { input, output, cap } => {
                     let in_t = ctx.get(input)?;
@@ -4160,6 +4033,27 @@ impl LlmBackend for CandleBackend {
     }
 }
 
+/// A mono 16-bit PCM WAV of `samples` zero samples at 16 kHz, used only to
+/// probe the audio encoder's output length at load time.
+fn silent_wav_16k(samples: u32) -> Vec<u8> {
+    let data_len = samples * 2;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    w.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    w.extend_from_slice(&1u16.to_le_bytes()); // mono
+    w.extend_from_slice(&16_000u32.to_le_bytes()); // sample rate
+    w.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    w.extend_from_slice(&2u16.to_le_bytes()); // block align
+    w.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    w.resize(44 + data_len as usize, 0);
+    w
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4231,6 +4125,7 @@ mod tests {
             cu_seqlens: vec![0, 3, 7], // wrong: should end at 8
             block_tables: vec![vec![0], vec![1]],
             is_prefill: vec![true, true],
+            media: Vec::new(),
         };
 
         let err = backend.forward_pass(&batch).expect_err(
@@ -4251,6 +4146,7 @@ mod tests {
             cu_seqlens: vec![0, 8], // wrong: needs 3 entries for 2 sequences
             block_tables: vec![vec![0], vec![1]],
             is_prefill: vec![true, true],
+            media: Vec::new(),
         };
         let err = backend.forward_pass(&batch).expect_err(
             "cu_seqlens with the wrong number of entries must be a hard error"

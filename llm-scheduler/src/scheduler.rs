@@ -31,6 +31,9 @@ pub struct ActiveSequence {
     pub max_new_tokens: usize,
     pub tokens_generated: usize,
     pub is_prefill: bool,
+    /// Images/audio for the prompt; handed to the backend on the prefill
+    /// step only, then dropped (decode never re-splices).
+    pub media: std::sync::Arc<MediaInputs>,
 }
 
 pub struct Scheduler {
@@ -185,6 +188,7 @@ impl Scheduler {
                     max_new_tokens: req.max_new_tokens,
                     tokens_generated: 0,
                     is_prefill: true,
+                    media: std::sync::Arc::new(req.media),
                 };
                 self.running_queue.push(active_seq);
             } else {
@@ -207,12 +211,18 @@ impl Scheduler {
         let mut cu_seqlens = vec![0];
         let mut block_tables = Vec::new();
         let mut is_prefill = Vec::new();
+        let mut media = Vec::new();
+        let any_media = self.running_queue.iter().any(|s| s.is_prefill && !s.media.is_empty());
+        let no_media = std::sync::Arc::new(MediaInputs::default());
 
         let mut curr_offset = 0;
         for seq in &self.running_queue {
             seq_ids.push(seq.seq_id);
             block_tables.push(seq.block_table.clone());
             is_prefill.push(seq.is_prefill);
+            if any_media {
+                media.push(if seq.is_prefill { seq.media.clone() } else { no_media.clone() });
+            }
 
             if seq.is_prefill {
                 // Prefill: process all prompt tokens
@@ -233,6 +243,7 @@ impl Scheduler {
             cu_seqlens,
             block_tables,
             is_prefill,
+            media,
         };
 
         // 3. Execute Forward Pass
@@ -295,6 +306,8 @@ impl Scheduler {
                 finished_seqs.push(*seq_id);
             } else {
                 seq.is_prefill = false;
+                // Release decoded image/audio bytes once prefill consumed them.
+                seq.media = Default::default();
 
                 let total_tokens = seq.token_history.len();
                 let capacity = seq.block_table.len() * self.block_size;

@@ -24,6 +24,7 @@ minijinja-contrib = { workspace = true }
 tower-http = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
+base64 = "0.22"
 
 [dev-dependencies]
 tower = { workspace = true }

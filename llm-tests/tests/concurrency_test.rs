@@ -68,6 +68,8 @@ impl LlmBackend for DummyConcurrencyBackend {
             audio_block_count: None,
             audio_embedding_length: None,
             audio_num_mel_bins: None,
+            image_token_count: None,
+            audio_token_count: None,
             shared_kv_layers: None,
             sliding_window_pattern: None,
             sliding_window: None,
@@ -133,6 +135,7 @@ async fn run_concurrency_test(num_concurrent_users: usize) {
                     repetition_penalty: 1.0,
                     max_new_tokens: 10,
                 },
+                media: Default::default(),
             };
 
             engine_clone.add_request(req).expect("Failed to add request");

@@ -159,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
                         repetition_penalty: 1.0,
                         max_new_tokens: max_new,
                     },
+                    media: Default::default(),
                 };
                 engine.add_request(req).expect("add_request failed");
 

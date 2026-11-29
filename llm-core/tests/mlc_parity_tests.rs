@@ -59,6 +59,8 @@ fn test_loader_parity() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,

@@ -61,6 +61,8 @@ impl DummyBackend {
                 audio_block_count: None,
                 audio_embedding_length: None,
                 audio_num_mel_bins: None,
+                image_token_count: None,
+                audio_token_count: None,
                 shared_kv_layers: None,
                 sliding_window_pattern: None,
                 sliding_window: None,
@@ -311,6 +313,8 @@ fn test_graph_builder_softcap() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -404,6 +408,8 @@ fn test_graph_builder_gemma4_ple() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -615,6 +621,8 @@ fn test_llama2_group_quantization() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -671,6 +679,8 @@ fn test_llama2_no_quantization() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_token_count: None,
+        audio_token_count: None,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -1328,6 +1338,7 @@ fn test_engine_generate() {
         cu_seqlens: vec![0, 1],
         block_tables: vec![vec![0]],
         is_prefill: vec![true],
+        media: Vec::new(),
     };
     let res = backend.forward_pass(&input).unwrap();
     outputs.extend(res.next_tokens);
@@ -1368,6 +1379,7 @@ fn test_completion() {
         prompt_tokens: vec![1, 2, 3],
         max_new_tokens: 16,
         sample_params: SampleParams::default(),
+        media: Default::default(),
     };
     assert!(!request.prompt_tokens.is_empty());
 }
@@ -1671,12 +1683,14 @@ fn test_engine_basic() {
         prompt_tokens: vec![1, 2, 3],
         max_new_tokens: 3,
         sample_params: SampleParams::default(),
+        media: Default::default(),
     });
     scheduler.add_request(InferRequest {
         seq_id: 2,
         prompt_tokens: vec![4, 5],
         max_new_tokens: 2,
         sample_params: SampleParams::default(),
+        media: Default::default(),
     });
 
     assert_eq!(scheduler.waiting_tasks(), 2);
@@ -1703,6 +1717,7 @@ async fn test_async_engine() {
         prompt_tokens: vec![1, 2, 3],
         max_new_tokens: 4,
         sample_params: SampleParams::default(),
+        media: Default::default(),
     };
     engine.add_request(req).unwrap();
 

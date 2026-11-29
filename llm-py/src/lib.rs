@@ -328,6 +328,7 @@ impl LLM {
                     repetition_penalty: params.repetition_penalty,
                     max_new_tokens: params.max_tokens,
                 },
+                media: Default::default(),
             });
         }
 

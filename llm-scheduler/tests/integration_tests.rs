@@ -42,6 +42,8 @@ impl LlmBackend for MockBackend {
             audio_block_count: None,
             audio_embedding_length: None,
             audio_num_mel_bins: None,
+            image_token_count: None,
+            audio_token_count: None,
             shared_kv_layers: None,
             sliding_window_pattern: None,
             sliding_window: None,
@@ -158,6 +160,7 @@ fn test_scheduler_orchestration() {
             max_new_tokens: 3,
         },
         max_new_tokens: 3,
+        media: Default::default(),
     };
 
     scheduler.add_request(req1);
@@ -198,6 +201,7 @@ fn test_oom_preemption_sends_terminal_event() {
         prompt_tokens: vec![1, 2, 3, 4], // exactly fills the only block (4 tokens)
         sample_params: SampleParams::default(),
         max_new_tokens: 50, // far more than the pool can ever support
+        media: Default::default(),
     };
     scheduler.add_request(req);
 
@@ -232,12 +236,14 @@ fn test_oversized_request_rejected_without_blocking_queue() {
         prompt_tokens: vec![0; 100], // needs 25 blocks; pool can never provide that
         sample_params: SampleParams::default(),
         max_new_tokens: 5,
+        media: Default::default(),
     };
     let normal_req = InferRequest {
         seq_id: 2,
         prompt_tokens: vec![1, 2],
         sample_params: SampleParams::default(),
         max_new_tokens: 3,
+        media: Default::default(),
     };
 
     scheduler.add_request(oversized_req);
@@ -271,6 +277,7 @@ fn test_zero_max_new_tokens_rejected_upfront() {
         prompt_tokens: vec![1, 2, 3],
         sample_params: SampleParams::default(),
         max_new_tokens: 0,
+        media: Default::default(),
     };
     scheduler.add_request(req);
 
@@ -331,12 +338,14 @@ fn test_one_bad_sequence_does_not_abort_other_concurrent_sequences() {
         prompt_tokens: vec![1, 2, 3],
         sample_params: SampleParams::default(), // top_k = 0, samples fine
         max_new_tokens: 5,
+        media: Default::default(),
     };
     let bad_req = InferRequest {
         seq_id: 200,
         prompt_tokens: vec![4, 5, 6],
         sample_params: SampleParams { top_k: 999, ..SampleParams::default() }, // triggers simulated failure
         max_new_tokens: 5,
+        media: Default::default(),
     };
 
     scheduler.add_request(good_req);

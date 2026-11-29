@@ -99,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
             repetition_penalty: 1.0,
             max_new_tokens: args.max_new_tokens,
         },
+        media: Default::default(),
     };
 
     println!("Sending inference request...");
