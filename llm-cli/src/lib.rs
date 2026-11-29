@@ -106,6 +106,22 @@ pub struct ChatResponseMessage {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(untagged)]
+pub enum StopParam {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopParam {
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            StopParam::Single(s) => vec![s.clone()],
+            StopParam::Multiple(v) => v.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -115,9 +131,18 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f32>,
     pub max_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -134,12 +159,17 @@ pub struct ChatCompletionResponse {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChoice>,
+    pub usage: Usage,
 }
 
 #[derive(Debug, Serialize)]
 pub struct DeltaMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,6 +188,26 @@ pub struct ChatCompletionChunk {
     pub choices: Vec<ChatChunkChoice>,
 }
 
+/// Optional security & operational configuration for the HTTP server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub max_body_bytes: usize,
+    /// Optional Bearer token required on `/v1/*` endpoints (`--api-key` / `LLM_API_KEY`).
+    pub api_key: Option<String>,
+    /// Per-request generation timeout in seconds (default: 300).
+    pub request_timeout_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            api_key: None,
+            request_timeout_secs: 300,
+        }
+    }
+}
+
 pub struct AppState {
     pub engine: Arc<ServingEngine>,
     pub model_name: String,
@@ -169,6 +219,32 @@ pub struct AppState {
     /// Upper bound on a client-requested `max_tokens`; requests above this
     /// are rejected with 400 Bad Request rather than silently clamped.
     pub max_tokens_limit: usize,
+}
+
+/// RAII guard that cancels an in-flight sequence when dropped unless explicitly
+/// disarmed on normal completion — prevents KV-cache leaks on client disconnect
+/// or request timeout for both streaming and non-streaming requests.
+struct CancelGuard {
+    engine: Arc<ServingEngine>,
+    seq_id: u64,
+    armed: bool,
+}
+
+impl CancelGuard {
+    fn new(engine: Arc<ServingEngine>, seq_id: u64) -> Self {
+        Self { engine, seq_id, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.engine.cancel_request(self.seq_id);
+        }
+    }
 }
 
 use axum::routing::get;
@@ -188,25 +264,114 @@ pub struct ModelsResponse {
 }
 
 /// Build the router with the default request body size cap
-/// ([`DEFAULT_MAX_BODY_BYTES`]). Use [`create_router_with_body_limit`] to
-/// override it (e.g. from a `--max-body-bytes` CLI flag).
+/// ([`DEFAULT_MAX_BODY_BYTES`]). Use [`create_router_with_config`] to
+/// configure `--max-body-bytes`, `--api-key`, or `--request-timeout-secs`.
 pub fn create_router(state: Arc<AppState>) -> Router {
-    create_router_with_body_limit(state, DEFAULT_MAX_BODY_BYTES)
+    create_router_with_config(state, ServerConfig::default())
 }
 
 pub fn create_router_with_body_limit(state: Arc<AppState>, max_body_bytes: usize) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    create_router_with_config(state, ServerConfig { max_body_bytes, ..ServerConfig::default() })
+}
+
+pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> Router {
+    let api_key = Arc::new(config.api_key);
+    let timeout_secs = config.request_timeout_secs;
+
+    let v1_routes = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let expected = Arc::clone(&api_key);
+            async move {
+                if let Some(ref key) = *expected {
+                    let authorized = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .map(|tok| tok == key)
+                        .unwrap_or(false);
+                    if !authorized {
+                        return axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "message": "Invalid or missing Bearer API key", "type": "authentication_error" } })),
+                        ));
+                    }
+                }
+                next.run(req).await
+            }
+        }));
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", get(metrics))
+        .merge(v1_routes)
+        .layer(Extension(timeout_secs))
         .layer(Extension(state))
         // Caps request body size so a client can't exhaust server memory
         // with an oversized request. Must sit "outside" body extraction.
-        .layer(RequestBodyLimitLayer::new(max_body_bytes))
+        .layer(RequestBodyLimitLayer::new(config.max_body_bytes))
 }
 
-pub async fn health() -> &'static str {
-    "OK"
+pub async fn health(Extension(state): Extension<Arc<AppState>>) -> axum::response::Response {
+    if state.engine.is_alive() {
+        axum::response::IntoResponse::into_response((axum::http::StatusCode::OK, "OK"))
+    } else {
+        axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "engine thread not running",
+        ))
+    }
+}
+
+pub async fn ready(Extension(state): Extension<Arc<AppState>>) -> axum::response::Response {
+    health(Extension(state)).await
+}
+
+/// Prometheus text exposition endpoint (`/metrics`).
+pub async fn metrics(Extension(state): Extension<Arc<AppState>>) -> axum::response::Response {
+    let m = state.engine.metrics();
+    let body = format!(
+        "# HELP llm_engine_alive 1 if the inference engine thread is alive\n\
+         # TYPE llm_engine_alive gauge\n\
+         llm_engine_alive {}\n\
+         # HELP llm_requests_running Number of currently running sequences\n\
+         # TYPE llm_requests_running gauge\n\
+         llm_requests_running {}\n\
+         # HELP llm_requests_waiting Number of waiting sequences in queue\n\
+         # TYPE llm_requests_waiting gauge\n\
+         llm_requests_waiting {}\n\
+         # HELP llm_kv_blocks_used Used KV cache blocks\n\
+         # TYPE llm_kv_blocks_used gauge\n\
+         llm_kv_blocks_used {}\n\
+         # HELP llm_kv_blocks_capacity Total KV cache block capacity\n\
+         # TYPE llm_kv_blocks_capacity gauge\n\
+         llm_kv_blocks_capacity {}\n\
+         # HELP llm_requests_total Cumulative inference requests received\n\
+         # TYPE llm_requests_total counter\n\
+         llm_requests_total {}\n\
+         # HELP llm_tokens_generated_total Cumulative tokens generated\n\
+         # TYPE llm_tokens_generated_total counter\n\
+         llm_tokens_generated_total {}\n\
+         # HELP llm_errors_total Cumulative inference errors\n\
+         # TYPE llm_errors_total counter\n\
+         llm_errors_total {}\n",
+        if m.alive { 1 } else { 0 },
+        m.running_requests,
+        m.waiting_requests,
+        m.kv_blocks_used,
+        m.kv_blocks_capacity,
+        m.total_requests,
+        m.total_tokens_generated,
+        m.total_errors,
+    );
+    axum::response::IntoResponse::into_response((
+        axum::http::StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        body,
+    ))
 }
 
 pub async fn models(
@@ -233,17 +398,15 @@ fn bad_request_json(message: &str, error_type: &str) -> axum::response::Response
 fn service_unavailable_json(message: &str) -> axum::response::Response {
     axum::response::IntoResponse::into_response((
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": { "message": message, "type": "stream_lagged" } })),
+        Json(json!({ "error": { "message": message, "type": "service_unavailable" } })),
     ))
 }
 
 pub async fn chat_completions(
     Extension(state): Extension<Arc<AppState>>,
+    Extension(timeout_secs): Extension<u64>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> axum::response::Response {
-    // Reject (not silently clamp) requests asking for more tokens than the
-    // configured ceiling: a client requesting `max_tokens: 999999999` would
-    // otherwise tie up engine resources indefinitely.
     if let Some(requested) = req.max_tokens {
         if requested > state.max_tokens_limit {
             return bad_request_json(
@@ -260,6 +423,11 @@ pub async fn chat_completions(
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
         && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let max_new_tokens = req.max_tokens.unwrap_or(128);
+    let stop_seqs: Vec<String> = req
+        .stop
+        .as_ref()
+        .map(|s| s.as_vec().into_iter().filter(|x| !x.is_empty()).collect())
+        .unwrap_or_default();
 
     let prompt = render_prompt_with_tools(&req.messages, req.tools.as_deref(), &state.meta);
     let prompt_tokens = match state.tokenizer.encode(&prompt, true) {
@@ -274,6 +442,19 @@ pub async fn chat_completions(
             );
         }
     };
+    let prompt_token_count = prompt_tokens.len();
+    if prompt_token_count == 0 {
+        return bad_request_json("prompt encoded to zero tokens", "invalid_request_error");
+    }
+    if state.meta.max_seq_len > 0 && prompt_token_count + max_new_tokens > state.meta.max_seq_len {
+        return bad_request_json(
+            &format!(
+                "prompt ({}) + max_tokens ({}) exceeds model context window ({})",
+                prompt_token_count, max_new_tokens, state.meta.max_seq_len
+            ),
+            "invalid_request_error",
+        );
+    }
 
     let infer_req = InferRequest {
         seq_id,
@@ -283,46 +464,101 @@ pub async fn chat_completions(
             top_p: req.top_p.unwrap_or(0.9),
             top_k: 40,
             repetition_penalty: 1.1,
-            max_new_tokens: req.max_tokens.unwrap_or(128),
+            max_new_tokens,
         },
-        max_new_tokens: req.max_tokens.unwrap_or(128),
+        max_new_tokens,
     };
 
-    let mut token_rx = state.engine.subscribe();
+    // Dedicated O(1) per-sequence channel (immune to broadcast lag) + RAII cancel guard.
+    let mut token_rx = match state.engine.add_request_stream(infer_req) {
+        Ok(rx) => rx,
+        Err(e) => {
+            let msg = e.to_string();
+            error!("Failed to enqueue request: {}", msg);
+            return service_unavailable_json(&msg);
+        }
+    };
+    let mut cancel_guard = CancelGuard::new(state.engine.clone(), seq_id);
 
-    if let Err(e) = state.engine.add_request(infer_req) {
-        error!("Failed to add request: {:?}", e);
-        return axum::response::IntoResponse::into_response(
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
-        );
-    }
-
-    // A clock set before the UNIX epoch would make `duration_since` fail; fall back
-    // to 0 rather than panicking the request handler over a misconfigured clock.
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_else(|_| std::time::Duration::from_secs(0))
         .as_secs();
     let model_name = state.model_name.clone();
     let tokenizer = state.tokenizer.clone();
+    let timeout_dur = std::time::Duration::from_secs(timeout_secs.max(1));
 
     if req.stream {
-        let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
-        let engine_cancel = state.engine.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Event>(32);
         tokio::spawn(async move {
+            let mut guard = cancel_guard;
             let mut is_first = true;
-            let mut emitted = 0usize;
+            let mut all_tokens: Vec<u32> = Vec::new();
+            let mut prev_decoded = String::new();
+            let deadline = tokio::time::Instant::now() + timeout_dur;
+
             loop {
-                match token_rx.recv().await {
-                    Ok(event) if event.seq_id == seq_id => {
-                        let text = tokenizer.decode(&[event.token_id], true).unwrap_or_else(|_| " ".to_string());
-                        let is_eos = event.is_eos;
-                        emitted += 1;
-                        let finish_reason = if is_eos {
-                            if emitted >= max_new_tokens { Some("length".to_string()) } else { Some("stop".to_string()) }
+                let recv = tokio::time::timeout_at(deadline, token_rx.recv()).await;
+                match recv {
+                    Ok(Some(event)) => {
+                        if let Some(err_msg) = event.error {
+                            let _ = tx.send(Event::default().event("error").data(
+                                json!({ "error": { "message": err_msg, "type": "server_error" } }).to_string()
+                            )).await;
+                            guard.disarm();
+                            break;
+                        }
+                        all_tokens.push(event.token_id);
+                        // Incremental prefix-diff UTF-8 decode preserves multi-byte chars and BPE spaces.
+                        let full_decoded = tokenizer.decode(&all_tokens, true).unwrap_or_default();
+                        let mut delta_text = if full_decoded.starts_with(&prev_decoded) {
+                            full_decoded[prev_decoded.len()..].to_string()
                         } else {
-                            None
+                            tokenizer.decode(&[event.token_id], true).unwrap_or_default()
                         };
+                        prev_decoded = full_decoded.clone();
+
+                        let hit_stop = stop_seqs.iter().any(|s| full_decoded.ends_with(s));
+                        if hit_stop {
+                            for s in &stop_seqs {
+                                if let Some(stripped) = delta_text.strip_suffix(s) {
+                                    delta_text = stripped.to_string();
+                                    break;
+                                }
+                            }
+                        }
+                        let is_done = event.is_eos || hit_stop;
+
+                        let (delta_content, delta_tools, finish_reason) = if is_done && has_tools {
+                            let (_clean, parsed_calls) = parse_tool_calls(&full_decoded, seq_id);
+                            if !parsed_calls.is_empty() {
+                                (None, Some(parsed_calls), Some("tool_calls".to_string()))
+                            } else {
+                                (
+                                    if delta_text.is_empty() { None } else { Some(delta_text) },
+                                    None,
+                                    event.finish_reason.or_else(|| Some("stop".to_string())),
+                                )
+                            }
+                        } else {
+                            let fr = if is_done {
+                                if hit_stop {
+                                    Some("stop".to_string())
+                                } else {
+                                    event.finish_reason.or_else(|| {
+                                        if all_tokens.len() >= max_new_tokens { Some("length".to_string()) } else { Some("stop".to_string()) }
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                            (
+                                if delta_text.is_empty() && !is_first { None } else { Some(delta_text) },
+                                None,
+                                fr,
+                            )
+                        };
+
                         let chunk = ChatCompletionChunk {
                             id: format!("chatcmpl-{}", seq_id),
                             object: "chat.completion.chunk".to_string(),
@@ -332,38 +568,41 @@ pub async fn chat_completions(
                                 index: 0,
                                 delta: DeltaMessage {
                                     role: if is_first { Some("assistant".to_string()) } else { None },
-                                    content: Some(text),
+                                    content: delta_content,
+                                    tool_calls: delta_tools,
                                 },
                                 finish_reason,
                             }],
                         };
                         is_first = false;
-                        match serde_json::to_string(&chunk) {
-                            Ok(json) => {
-                                if tx.send(Event::default().data(json)).await.is_err() {
-                                    engine_cancel.cancel_request(seq_id);
-                                    break; // client disconnected
-                                }
-                            }
-                            Err(e) => {
-                                error!("Failed to serialize chat completion chunk: {:?}", e);
+                        if let Ok(json_str) = serde_json::to_string(&chunk) {
+                            if tx.send(Event::default().data(json_str)).await.is_err() {
+                                // Client disconnected — `guard` drops and cancels seq_id!
+                                break;
                             }
                         }
-                        if is_eos {
+                        if is_done {
+                            if hit_stop && !event.is_eos {
+                                // Stop sequence hit before engine EOS: cancel remaining work.
+                                drop(guard);
+                            } else {
+                                guard.disarm();
+                            }
                             let _ = tx.send(Event::default().data("[DONE]")).await;
                             break;
                         }
                     }
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("stream for seq_id {} lagged behind by {} events; truncating with an error event", seq_id, n);
-                        engine_cancel.cancel_request(seq_id);
-                        let _ = tx.send(Event::default().event("error").data(
-                            json!({ "error": { "message": "response stream fell behind and was truncated, please retry", "type": "stream_lagged" } }).to_string()
-                        )).await;
+                    Ok(None) => {
+                        guard.disarm();
                         break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(_) => {
+                        warn!("stream for seq_id {} timed out after {}s", seq_id, timeout_secs);
+                        let _ = tx.send(Event::default().event("error").data(
+                            json!({ "error": { "message": "request timed out", "type": "timeout_error" } }).to_string()
+                        )).await;
+                        break; // guard drops and cancels seq_id
+                    }
                 }
             }
         });
@@ -372,26 +611,52 @@ pub async fn chat_completions(
         axum::response::IntoResponse::into_response(Sse::new(stream))
     } else {
         let mut full_tokens = Vec::new();
+        let mut terminal_reason: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + timeout_dur;
+
         loop {
-            match token_rx.recv().await {
-                Ok(event) if event.seq_id == seq_id => {
+            match tokio::time::timeout_at(deadline, token_rx.recv()).await {
+                Ok(Some(event)) => {
+                    if let Some(err_msg) = event.error {
+                        cancel_guard.disarm();
+                        return axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": { "message": err_msg, "type": "server_error" } })),
+                        ));
+                    }
                     full_tokens.push(event.token_id);
+                    if !stop_seqs.is_empty() {
+                        let cur = tokenizer.decode(&full_tokens, true).unwrap_or_default();
+                        if stop_seqs.iter().any(|s| cur.contains(s)) {
+                            terminal_reason = Some("stop".to_string());
+                            break; // cancel_guard drops and frees remaining engine work
+                        }
+                    }
                     if event.is_eos {
+                        terminal_reason = event.finish_reason;
+                        cancel_guard.disarm();
                         break;
                     }
                 }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("non-streaming response for seq_id {} lagged behind by {} events; output truncated", seq_id, n);
-                    return service_unavailable_json(
-                        "response stream fell behind and was truncated, please retry",
-                    );
+                Ok(None) => {
+                    cancel_guard.disarm();
+                    break;
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(_) => {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({ "error": { "message": "request timed out", "type": "timeout_error" } })),
+                    ));
+                }
             }
         }
 
-        let full_text = tokenizer.decode(&full_tokens, true).unwrap_or_else(|_| "".to_string());
+        let mut full_text = tokenizer.decode(&full_tokens, true).unwrap_or_default();
+        for s in &stop_seqs {
+            if let Some(pos) = full_text.find(s) {
+                full_text.truncate(pos);
+            }
+        }
         let (clean_text, parsed_calls) = if has_tools {
             parse_tool_calls(&full_text, seq_id)
         } else {
@@ -408,11 +673,13 @@ pub async fn chat_completions(
                 "tool_calls".to_string(),
             )
         } else {
-            let reason = if full_tokens.len() >= max_new_tokens {
-                "length".to_string()
-            } else {
-                "stop".to_string()
-            };
+            let reason = terminal_reason.unwrap_or_else(|| {
+                if full_tokens.len() >= max_new_tokens {
+                    "length".to_string()
+                } else {
+                    "stop".to_string()
+                }
+            });
             (
                 ChatResponseMessage {
                     role: "assistant".to_string(),
@@ -423,6 +690,7 @@ pub async fn chat_completions(
             )
         };
 
+        let completion_tokens = full_tokens.len();
         let response = ChatCompletionResponse {
             id: format!("chatcmpl-{}", seq_id),
             object: "chat.completion".to_string(),
@@ -433,6 +701,11 @@ pub async fn chat_completions(
                 message,
                 finish_reason,
             }],
+            usage: Usage {
+                prompt_tokens: prompt_token_count,
+                completion_tokens,
+                total_tokens: prompt_token_count + completion_tokens,
+            },
         };
 
         axum::response::IntoResponse::into_response(Json(response))

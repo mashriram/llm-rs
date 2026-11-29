@@ -132,33 +132,65 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
 
         let post_attn = if has_mixer {
             let o_out = format!("layer_{}_o_proj", l_idx);
-            if is_gated_deltanet {
+            if let (
+                Some(qkv_w),
+                Some(gate_w),
+                Some(conv_w),
+                Some(ssm_a_w),
+                Some(alpha_w),
+                Some(beta_w),
+                Some(norm_w),
+                Some(out_w),
+            ) = (
+                &layer.attn_qkv,
+                &layer.attn_gate,
+                &layer.ssm_conv1d,
+                &layer.ssm_a,
+                &layer.ssm_alpha,
+                &layer.ssm_beta,
+                &layer.ssm_norm,
+                &layer.ssm_out,
+            ) {
                 graph.add_op(Operator::GatedDeltaNet {
                     input: pre_norm_out.clone(),
-                    qkv_weight: layer.attn_qkv.clone().unwrap(),
-                    gate_weight: layer.attn_gate.clone().unwrap(),
-                    conv1d_weight: layer.ssm_conv1d.clone().unwrap(),
-                    ssm_a: layer.ssm_a.clone().unwrap(),
+                    qkv_weight: qkv_w.clone(),
+                    gate_weight: gate_w.clone(),
+                    conv1d_weight: conv_w.clone(),
+                    ssm_a: ssm_a_w.clone(),
                     dt_bias: layer.ssm_dt_bias.clone(),
-                    alpha_weight: layer.ssm_alpha.clone().unwrap(),
-                    beta_weight: layer.ssm_beta.clone().unwrap(),
-                    norm_weight: layer.ssm_norm.clone().unwrap(),
-                    out_weight: layer.ssm_out.clone().unwrap(),
+                    alpha_weight: alpha_w.clone(),
+                    beta_weight: beta_w.clone(),
+                    norm_weight: norm_w.clone(),
+                    out_weight: out_w.clone(),
                     layer_idx: l_idx,
                     eps: meta.rms_norm_eps,
                     output: o_out.clone(),
                 });
-            } else if is_mamba2 {
+            } else if let (
+                Some(ssm_in_w),
+                Some(conv_w),
+                Some(ssm_a_w),
+                Some(ssm_d_w),
+                Some(norm_w),
+                Some(out_w),
+            ) = (
+                &layer.ssm_in,
+                &layer.ssm_conv1d,
+                &layer.ssm_a,
+                &layer.ssm_d,
+                &layer.ssm_norm,
+                &layer.ssm_out,
+            ) {
                 graph.add_op(Operator::Mamba2 {
                     input: pre_norm_out.clone(),
-                    ssm_in_weight: layer.ssm_in.clone().unwrap(),
-                    conv1d_weight: layer.ssm_conv1d.clone().unwrap(),
+                    ssm_in_weight: ssm_in_w.clone(),
+                    conv1d_weight: conv_w.clone(),
                     conv1d_bias: layer.ssm_conv1d_bias.clone(),
-                    ssm_a: layer.ssm_a.clone().unwrap(),
-                    ssm_d: layer.ssm_d.clone().unwrap(),
+                    ssm_a: ssm_a_w.clone(),
+                    ssm_d: ssm_d_w.clone(),
                     dt_bias: layer.ssm_dt_bias.clone(),
-                    norm_weight: layer.ssm_norm.clone().unwrap(),
-                    out_weight: layer.ssm_out.clone().unwrap(),
+                    norm_weight: norm_w.clone(),
+                    out_weight: out_w.clone(),
                     layer_idx: l_idx,
                     eps: meta.rms_norm_eps,
                     output: o_out.clone(),
@@ -383,15 +415,14 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                     })
                 })
                 .collect();
-            let packed_experts = if has_packed_moe {
-                Some(crate::backends::moe::PackedMoeExperts {
-                    gate_exps: layer.moe_packed_experts.0.clone().unwrap(),
-                    up_exps: layer.moe_packed_experts.1.clone().unwrap(),
-                    down_exps: layer.moe_packed_experts.2.clone().unwrap(),
+            let packed_experts = match &layer.moe_packed_experts {
+                (Some(g), Some(u), Some(d)) => Some(crate::backends::moe::PackedMoeExperts {
+                    gate_exps: g.clone(),
+                    up_exps: u.clone(),
+                    down_exps: d.clone(),
                     shared_expert_gate: layer.moe_shared_expert_gate.clone(),
-                })
-            } else {
-                None
+                }),
+                _ => None,
             };
             let shared_expert = match &layer.moe_shared_expert {
                 (Some(g), Some(u), Some(d)) => Some(crate::backends::moe::MoeExpertWeights {

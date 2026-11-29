@@ -5,8 +5,9 @@ use tracing::info;
 
 use llm_scheduler::engine::ServingEngine;
 use llm_cli::{
-    create_router_with_body_limit, log_compiled_backend_support, load_candle_backend,
-    resolve_tokenizer_path, AppState, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_TOKENS_LIMIT,
+    create_router_with_config, log_compiled_backend_support, load_candle_backend,
+    resolve_tokenizer_path, AppState, ServerConfig, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_TOKENS_LIMIT,
 };
 
 #[derive(Parser, Debug)]
@@ -52,6 +53,14 @@ struct Args {
     /// Explicit path to multimodal projector (mmproj) GGUF file
     #[arg(long)]
     mmproj_path: Option<String>,
+
+    /// Optional Bearer API key required on /v1/* endpoints (also reads LLM_API_KEY env var).
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Per-request generation timeout in seconds (default: 300).
+    #[arg(long, default_value_t = 300)]
+    request_timeout_secs: u64,
 }
 
 #[tokio::main]
@@ -63,16 +72,22 @@ async fn main() -> anyhow::Result<()> {
     info!("Starting llm-cli with args: {:?}", args);
     log_compiled_backend_support();
 
-    // Security posture disclosure (audit finding #4c): this release has no
-    // authentication and no rate-limiting. Say so loudly at startup instead
-    // of silently having zero protection with no acknowledgment.
-    tracing::warn!(
-        "no authentication/rate-limiting configured on this server; do not expose it \
-         directly to an untrusted network. Only max_tokens ceiling ({}) and request body \
-         size ({} bytes) are enforced.",
-        args.max_tokens_limit,
-        args.max_body_bytes
-    );
+    let api_key = args
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("LLM_API_KEY").ok().filter(|s| !s.is_empty()));
+    if api_key.is_some() {
+        info!(
+            "Bearer API-key authentication enabled on /v1/* (max_tokens={}, max_body_bytes={}, timeout={}s).",
+            args.max_tokens_limit, args.max_body_bytes, args.request_timeout_secs
+        );
+    } else {
+        tracing::warn!(
+            "no --api-key configured on this server; pass --api-key or LLM_API_KEY before exposing \
+             to untrusted networks (max_tokens={}, max_body_bytes={}, timeout={}s).",
+            args.max_tokens_limit, args.max_body_bytes, args.request_timeout_secs
+        );
+    }
 
     let path = std::path::Path::new(&args.model_path);
     if !path.exists() {
@@ -123,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("Tokenizer loaded successfully from {}.", tokenizer_path.display());
 
+    let engine_for_shutdown = Arc::clone(&engine);
     let state = Arc::new(AppState {
         engine,
         model_name,
@@ -131,12 +147,19 @@ async fn main() -> anyhow::Result<()> {
         max_tokens_limit: args.max_tokens_limit,
     });
 
-    let app = create_router_with_body_limit(state, args.max_body_bytes);
+    let app = create_router_with_config(
+        state,
+        ServerConfig {
+            max_body_bytes: args.max_body_bytes,
+            api_key,
+            request_timeout_secs: args.request_timeout_secs,
+        },
+    );
 
     let addr = format!("{}:{}", args.host, args.port).parse::<SocketAddr>().map_err(|e| {
         anyhow::anyhow!("invalid --host/--port combination ({}:{}): {}", args.host, args.port, e)
     })?;
-    info!("Server listening on http://{}", addr);
+    info!("Server listening on http://{} (endpoints: /health, /ready, /metrics, /v1/models, /v1/chat/completions)", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         anyhow::anyhow!("failed to bind {}: {} (is the port already in use?)", addr, e)
@@ -146,7 +169,8 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
-    info!("Server shut down cleanly.");
+    engine_for_shutdown.shutdown();
+    info!("Server and engine thread shut down cleanly.");
     Ok(())
 }
 

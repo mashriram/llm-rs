@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace tests (CPU / x86_64)
+        run: cargo test --workspace --exclude llm-py
+      - name: Check Python bindings (llm-py)
+        run: PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo check -p llm-py
+      - name: Verify HF Graph IR exporter CLI
+        run: python3 scripts/export_hf_ir.py --help
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core & scheduler tests (ARM64 NEON)
+        run: cargo test -p llm-core -p llm-scheduler -p llm-ffi
+
+  macos-metal:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check Metal / Apple Silicon build
+        run: cargo check -p llm-cli --features metal
+      - name: Core & scheduler tests (macOS ARM64)
+        run: cargo test -p llm-core --lib -p llm-scheduler --lib

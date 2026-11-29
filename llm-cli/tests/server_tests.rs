@@ -149,6 +149,7 @@ async fn test_chat_completions_non_streaming() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        stop: None,
         tools: None,
         tool_choice: None,
     };
@@ -191,6 +192,7 @@ async fn test_chat_completions_streaming() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        stop: None,
         tools: None,
         tool_choice: None,
     };
@@ -228,6 +230,7 @@ async fn test_max_tokens_over_limit_is_rejected() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(999_999_999),
+        stop: None,
         tools: None,
         tool_choice: None,
     };
@@ -269,6 +272,7 @@ async fn test_oversized_request_body_is_rejected() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        stop: None,
         tools: None,
         tool_choice: None,
     };
@@ -308,6 +312,70 @@ fn test_qwen_arch_uses_chatml_format() {
     let messages = vec![ChatMessage { role: "user".to_string(), content: "hi".to_string() }];
     let rendered = llm_cli::render_prompt(&messages, &meta);
     assert!(rendered.contains("<|im_start|>user"), "expected ChatML format, got: {}", rendered);
+}
+
+#[tokio::test]
+async fn test_ready_and_prometheus_metrics_endpoints() {
+    let state = build_state("mock", llm_cli::DEFAULT_MAX_TOKENS_LIMIT);
+    let app = llm_cli::create_router(state);
+
+    let ready_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), StatusCode::OK);
+
+    let metrics_resp = app
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(metrics_resp.into_body(), 65536).await.unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("llm_engine_alive 1"), "metrics={text}");
+    assert!(text.contains("llm_kv_blocks_capacity"), "metrics={text}");
+}
+
+#[tokio::test]
+async fn test_api_key_bearer_auth_enforced_on_v1() {
+    let state = build_state("mock", llm_cli::DEFAULT_MAX_TOKENS_LIMIT);
+    let app = llm_cli::create_router_with_config(
+        state,
+        llm_cli::ServerConfig {
+            api_key: Some("secret-prod-key".to_string()),
+            ..llm_cli::ServerConfig::default()
+        },
+    );
+
+    // Missing auth header -> 401
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid Bearer token -> 200
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header(http::header::AUTHORIZATION, "Bearer secret-prod-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // /health remains accessible for k8s probes without auth
+    let health = app
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
 }
 
 #[test]

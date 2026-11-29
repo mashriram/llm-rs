@@ -6,6 +6,21 @@ use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
 use crate::prefix_cache::PrefixCache;
 
+/// Typed per-sequence outcome from a single scheduler step.
+#[derive(Debug, Clone)]
+pub enum StepOutcome {
+    Token {
+        seq_id: SeqId,
+        token_id: TokenId,
+        is_eos: bool,
+        finish_reason: Option<String>,
+    },
+    Error {
+        seq_id: SeqId,
+        message: String,
+    },
+}
+
 /// Represents an active, running sequence in the scheduler.
 #[derive(Debug, Clone)]
 pub struct ActiveSequence {
@@ -64,49 +79,67 @@ impl Scheduler {
         self.waiting_queue.push_back(request);
     }
 
-    /// Execute a single serving engine step.
-    /// Prefills waiting requests if blocks are available, and runs decode for running requests.
+    /// Execute a single serving engine step (legacy tuple API; delegates to `step_events`).
     pub fn step(&mut self) -> Result<Vec<(SeqId, TokenId, bool)>> {
+        let events = self.step_events()?;
+        Ok(events
+            .into_iter()
+            .map(|ev| match ev {
+                StepOutcome::Token { seq_id, token_id, is_eos, .. } => (seq_id, token_id, is_eos),
+                StepOutcome::Error { seq_id, .. } => (seq_id, 0, true),
+            })
+            .collect())
+    }
 
-        // Results for requests that are rejected/completed during admission
-        // (oversized prompts, zero-token requests) before ever entering the
-        // running queue. Collected separately so a single bad request can be
-        // resolved (with a terminal event) without blocking admission of
-        // everything behind it in the waiting queue.
-        let mut admission_results: Vec<(SeqId, TokenId, bool)> = Vec::new();
+    /// Execute a single serving engine step returning typed `StepOutcome` events
+    /// so admission rejections, sampling failures, and KV-cache exhaustion are
+    /// distinguished cleanly from normal EOS tokens.
+    pub fn step_events(&mut self) -> Result<Vec<StepOutcome>> {
+        let mut admission_results: Vec<StepOutcome> = Vec::new();
 
         while let Some(req) = self.waiting_queue.front() {
             let prompt_len = req.prompt_tokens.len();
+            if prompt_len == 0 {
+                let req = self
+                    .waiting_queue
+                    .pop_front()
+                    .expect("waiting_queue was just observed non-empty via front()");
+                admission_results.push(StepOutcome::Error {
+                    seq_id: req.seq_id,
+                    message: "prompt must contain at least 1 token".to_string(),
+                });
+                continue;
+            }
             let needed_blocks = (prompt_len + self.block_size - 1) / self.block_size;
 
-            // A request that needs more blocks than the pool will EVER have
-            // (its total capacity, not just currently-free blocks) can never
-            // be admitted. Reject it immediately instead of `break`-ing the
-            // admission loop forever and head-of-line-blocking every other
-            // waiting request behind it.
             if needed_blocks > self.block_allocator.capacity() {
                 let req = self
                     .waiting_queue
                     .pop_front()
                     .expect("waiting_queue was just observed non-empty via front()");
-                error!(
-                    "Rejecting request {}: prompt requires {} blocks but pool capacity is only {}",
-                    req.seq_id, needed_blocks, self.block_allocator.capacity()
+                let msg = format!(
+                    "prompt requires {} KV blocks ({} tokens) but pool capacity is only {} blocks",
+                    needed_blocks, prompt_len, self.block_allocator.capacity()
                 );
-                admission_results.push((req.seq_id, 0, true));
+                error!("Rejecting request {}: {}", req.seq_id, msg);
+                admission_results.push(StepOutcome::Error {
+                    seq_id: req.seq_id,
+                    message: msg,
+                });
                 continue;
             }
 
-            // A request asking for zero new tokens has nothing to generate;
-            // complete it immediately with a terminal event rather than
-            // silently running one decode step (the old behavior) or
-            // admitting it into the running queue at all.
             if req.max_new_tokens == 0 {
                 let req = self
                     .waiting_queue
                     .pop_front()
                     .expect("waiting_queue was just observed non-empty via front()");
-                admission_results.push((req.seq_id, 0, true));
+                admission_results.push(StepOutcome::Token {
+                    seq_id: req.seq_id,
+                    token_id: 0,
+                    is_eos: true,
+                    finish_reason: Some("length".to_string()),
+                });
                 continue;
             }
 
@@ -232,11 +265,12 @@ impl Scheduler {
                 match self.backend.sample(&logits_vec[i], &seq.sample_params, &seq.token_history) {
                     Ok(token) => token,
                     Err(e) => {
-                        error!(
-                            "Sampling failed for seq {} (isolating failure to this sequence only): {:?}",
-                            seq_id, e
-                        );
-                        step_results.push((*seq_id, 0, true));
+                        let msg = format!("Sampling failed for seq {}: {}", seq_id, e);
+                        error!("{} (isolating failure to this sequence only)", msg);
+                        step_results.push(StepOutcome::Error {
+                            seq_id: *seq_id,
+                            message: msg,
+                        });
                         finished_seqs.push(*seq_id);
                         continue;
                     }
@@ -248,43 +282,49 @@ impl Scheduler {
             seq.token_history.push(next_token);
             seq.tokens_generated += 1;
 
-            // `eos_token_ids()` is empty when the backend couldn't determine
-            // any EOS id (see `LlmBackend::eos_token_ids`'s doc comment) — in
-            // that case no token can match, and generation is bounded solely
-            // by `max_new_tokens` below rather than silently assuming
-            // Llama's `2`. A real checkpoint can declare MORE than one valid
-            // EOS id (e.g. a pretraining EOS and a separate chat-template
-            // turn-end id) - checking only a single value would miss the
-            // others.
             let is_eos = self.eos_token_ids.contains(&next_token);
             let reached_max = seq.tokens_generated >= seq.max_new_tokens;
 
             if is_eos || reached_max {
-                step_results.push((*seq_id, next_token, true));
+                step_results.push(StepOutcome::Token {
+                    seq_id: *seq_id,
+                    token_id: next_token,
+                    is_eos: true,
+                    finish_reason: Some(if is_eos { "stop" } else { "length" }.to_string()),
+                });
                 finished_seqs.push(*seq_id);
             } else {
-                // Transition from prefill to decode
                 seq.is_prefill = false;
 
-                // Allocate a new KV block if we exceeded the capacity of our current block table
                 let total_tokens = seq.token_history.len();
                 let capacity = seq.block_table.len() * self.block_size;
                 if total_tokens >= capacity {
                     if self.block_allocator.free_blocks() > 0 {
                         let new_block = self.block_allocator.allocate()?;
                         seq.block_table.push(new_block);
-                        step_results.push((*seq_id, next_token, false));
+                        step_results.push(StepOutcome::Token {
+                            seq_id: *seq_id,
+                            token_id: next_token,
+                            is_eos: false,
+                            finish_reason: None,
+                        });
                     } else {
-                        // Out of memory: preempt this sequence (abort it for reference
-                        // simplicity). The client must still be told generation has
-                        // ended -- send this token's event with is_eos=true (rather
-                        // than silently dropping the final signal) so no caller is
-                        // left waiting forever for a token that will never arrive.
-                        step_results.push((*seq_id, next_token, true));
+                        // Out of KV blocks: emit the last valid token with finish_reason="length"
+                        step_results.push(StepOutcome::Token {
+                            seq_id: *seq_id,
+                            token_id: next_token,
+                            is_eos: true,
+                            finish_reason: Some("length".to_string()),
+                        });
                         finished_seqs.push(*seq_id);
                     }
                 } else {
-                    step_results.push((*seq_id, next_token, false));
+                    step_results.push(StepOutcome::Token {
+                        seq_id: *seq_id,
+                        token_id: next_token,
+                        is_eos: false,
+                        finish_reason: None,
+                    });
                 }
             }
         }
@@ -349,5 +389,15 @@ impl Scheduler {
 
     pub fn waiting_tasks(&self) -> usize {
         self.waiting_queue.len()
+    }
+
+    pub fn kv_blocks_capacity(&self) -> usize {
+        self.block_allocator.capacity()
+    }
+
+    pub fn kv_blocks_used(&self) -> usize {
+        self.block_allocator
+            .capacity()
+            .saturating_sub(self.block_allocator.free_blocks())
     }
 }

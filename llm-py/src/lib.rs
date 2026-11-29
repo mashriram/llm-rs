@@ -141,7 +141,7 @@ pub struct LLM {
     tokenizer: Arc<LlmTokenizer>,
     runtime: tokio::runtime::Runtime,
     next_seq_id: AtomicU64,
-    eos_token_id: Option<u32>,
+    eos_token_ids: Vec<u32>,
     backend_name: String,
     model_name: String,
     meta: Arc<ModelMeta>,
@@ -222,7 +222,7 @@ impl LLM {
             ))
         })?;
 
-        let eos_token_id = backend.eos_token_id();
+        let eos_token_ids = backend.eos_token_ids();
         let backend_name = backend.name().to_string();
 
         let tokenizer = LlmTokenizer::from_file(&resolved_tokenizer_path).map_err(|e| {
@@ -253,7 +253,7 @@ impl LLM {
             tokenizer: Arc::new(tokenizer),
             runtime,
             next_seq_id: AtomicU64::new(1),
-            eos_token_id,
+            eos_token_ids,
             backend_name,
             model_name,
             meta: Arc::new(meta),
@@ -291,7 +291,7 @@ impl LLM {
 
         let engine = self.engine.clone();
         let tokenizer = self.tokenizer.clone();
-        let eos_token_id = self.eos_token_id;
+        let eos_token_ids = self.eos_token_ids.clone();
 
         // Assign seq_ids and pre-tokenize before entering the async block so
         // tokenizer errors surface as a clean PyErr rather than inside block_on.
@@ -336,7 +336,7 @@ impl LLM {
         let raw: Vec<(SeqId, Vec<TokenId>, String, f64, f64)> = py
             .allow_threads(|| {
                 self.runtime.block_on(async move {
-                    run_batch(&engine, eos_token_id, requests, prompt_lens).await
+                    run_batch(&engine, &eos_token_ids, requests, prompt_lens).await
                 })
             })
             .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
@@ -422,14 +422,15 @@ impl LLM {
 /// of bug.
 async fn run_batch(
     engine: &ServingEngine,
-    eos_token_id: Option<u32>,
+    eos_token_ids: &[u32],
     requests: Vec<InferRequest>,
     prompt_lens: HashMap<SeqId, usize>,
 ) -> anyhow::Result<Vec<(SeqId, Vec<TokenId>, String, f64, f64)>> {
     let mut rx = engine.subscribe();
     let mut pending: std::collections::HashSet<SeqId> =
         requests.iter().map(|r| r.seq_id).collect();
-    let mut tokens: HashMap<SeqId, Vec<TokenId>> = HashMap::new();
+    let mut tokens: HashMap<SeqId, Vec<TokenId>> =
+        requests.iter().map(|r| (r.seq_id, Vec::new())).collect();
     let mut finish_reason: HashMap<SeqId, String> = HashMap::new();
     let mut first_token_at: HashMap<SeqId, Instant> = HashMap::new();
     let mut last_token_at: HashMap<SeqId, Instant> = HashMap::new();
@@ -445,6 +446,8 @@ async fn run_batch(
                 seq_id,
                 token_id,
                 is_eos,
+                finish_reason: ev_reason,
+                error,
             }) => {
                 if !pending.contains(&seq_id) {
                     continue;
@@ -452,18 +455,20 @@ async fn run_batch(
                 let now = Instant::now();
                 first_token_at.entry(seq_id).or_insert(now);
                 last_token_at.insert(seq_id, now);
+                if let Some(err_msg) = error {
+                    finish_reason.insert(seq_id, format!("error: {err_msg}"));
+                    pending.remove(&seq_id);
+                    continue;
+                }
                 tokens.entry(seq_id).or_default().push(token_id);
-                if is_eos || Some(token_id) == eos_token_id {
-                    finish_reason.insert(seq_id, "stop".to_string());
+                if is_eos || eos_token_ids.contains(&token_id) {
+                    finish_reason.insert(seq_id, ev_reason.unwrap_or_else(|| "stop".to_string()));
                     pending.remove(&seq_id);
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                // We fell behind the broadcast channel; any request still
-                // pending may have missed tokens. Report this explicitly
-                // instead of silently returning a (possibly truncated)
-                // "stop" — see doc comment above.
                 for seq_id in pending.drain() {
+                    engine.cancel_request(seq_id);
                     finish_reason.insert(
                         seq_id,
                         "error: response stream lagged, output may be truncated".to_string(),
@@ -473,6 +478,7 @@ async fn run_batch(
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 for seq_id in pending.drain() {
+                    engine.cancel_request(seq_id);
                     finish_reason
                         .entry(seq_id)
                         .or_insert_with(|| "error: engine shut down mid-generation".to_string());

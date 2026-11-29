@@ -64,7 +64,7 @@ fn load_test_tokenizer() -> Arc<LlmTokenizer> {
     let tokenizer_inst = candidates.iter().find_map(|path| {
         LlmTokenizer::from_file(path).ok()
     }).unwrap_or_else(|| {
-        let fallback_json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"vocab":{"<unk>":0,"<s>":1,"</s>":2},"merges":[]}}"#;
+        let fallback_json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"BPE","dropout":null,"unk_token":"<unk>","continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"vocab":{"<unk>":0,"<s>":1,"</s>":2},"merges":[]}}"#;
         LlmTokenizer::from_str(fallback_json).expect("valid fallback tokenizer")
     });
     Arc::new(tokenizer_inst)
@@ -1207,6 +1207,7 @@ async fn test_http_chat_completions_returns_200() {
         temperature: Some(0.5),
         top_p: Some(0.9),
         max_tokens: Some(5),
+        stop: None,
         tools: None,
         tool_choice: None,
     };
@@ -1257,6 +1258,7 @@ async fn test_http_chat_completions_response_has_choices() {
         temperature: None,
         top_p: None,
         max_tokens: Some(3),
+        stop: None,
         tools: None,
         tool_choice: None,
     };

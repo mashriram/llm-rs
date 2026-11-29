@@ -75,11 +75,9 @@ pub struct FfiEngineContext {
     engine: ServingEngine,
     tokenizer: Option<std::sync::Arc<LlmTokenizer>>,
     /// One dedicated per-request receiver per in-flight `seq_id`, populated
-    /// by `send_request` and drained by `poll_token`. Using a dedicated
-    /// channel per sequence (mirroring the HTTP server's per-request
-    /// `engine.subscribe()` pattern in `llm-cli`) means `poll_token` for one
-    /// seq_id can never silently drop another seq_id's tokens.
-    pending: Mutex<HashMap<u64, tokio::sync::mpsc::Receiver<TokenEvent>>>,
+    /// directly by `ServingEngine::add_request_stream` (O(1) delivery, immune
+    /// to broadcast lag) and drained by `poll_token`.
+    pending: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedReceiver<TokenEvent>>>,
 }
 
 fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
@@ -238,8 +236,9 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
     if engine.is_null() {
         return INVALID_SEQ_ID;
     }
-    // SAFETY: caller contract on send_request.
-    let context = unsafe { &mut *(engine as *mut FfiEngineContext) };
+    // SAFETY: caller contract on send_request; shared `&FfiEngineContext` avoids
+    // aliasing `&mut` UB when concurrent C threads call send_request/poll_token.
+    let context = unsafe { &*(engine as *const FfiEngineContext) };
 
     let prompt = match cstr_to_str(request.prompt) {
         Some(s) => s,
@@ -277,43 +276,37 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
         max_new_tokens: request.max_tokens,
     };
 
-    // Subscribe BEFORE add_request so no token can be generated and missed
-    // between subscribing and the request landing in the scheduler.
-    let mut broadcast_rx = context.engine.subscribe();
-    if context.engine.add_request(infer_req).is_err() {
-        return INVALID_SEQ_ID;
-    }
-
-    // Dedicated per-request channel: a background task filters the shared
-    // broadcast stream down to just this seq_id's events. This means
-    // poll_token for a different concurrently in-flight seq_id can never
-    // steal or drop this sequence's tokens (the old shared-mpsc design did).
-    let (tx, rx) = tokio::sync::mpsc::channel::<TokenEvent>(256);
-    context.runtime.spawn(async move {
-        loop {
-            match broadcast_rx.recv().await {
-                Ok(event) if event.seq_id == seq_id => {
-                    let is_eos = event.is_eos;
-                    if tx.send(event).await.is_err() {
-                        break; // receiver side (poll_token) dropped
-                    }
-                    if is_eos {
-                        break;
-                    }
-                }
-                Ok(_) => continue, // a different sequence's token
-                Err(_) => break,   // broadcast closed or this receiver lagged
-            }
-        }
-    });
+    let rx = match context.engine.add_request_stream(infer_req) {
+        Ok(rx) => rx,
+        Err(_) => return INVALID_SEQ_ID,
+    };
 
     if let Ok(mut map) = context.pending.lock() {
         map.insert(seq_id, rx);
     } else {
+        context.engine.cancel_request(seq_id);
         return INVALID_SEQ_ID;
     }
 
     seq_id
+}
+
+/// Cancel an in-flight request and immediately free its KV blocks.
+///
+/// # SAFETY: The caller must pass a valid engine pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cancel_request(engine: *mut c_void, seq_id: u64) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return;
+        }
+        // SAFETY: caller contract on cancel_request; shared reference only.
+        let context = unsafe { &*(engine as *const FfiEngineContext) };
+        if let Ok(mut map) = context.pending.lock() {
+            map.remove(&seq_id);
+        }
+        context.engine.cancel_request(seq_id);
+    }));
 }
 
 /// Poll the next token event for a sequence, blocking the calling thread
@@ -336,22 +329,19 @@ fn poll_token_impl(engine: *mut c_void, seq_id: u64) -> GenerationResult {
     if engine.is_null() {
         return GenerationResult::error();
     }
-    // SAFETY: caller contract on poll_token.
-    let context = unsafe { &mut *(engine as *mut FfiEngineContext) };
+    // SAFETY: caller contract on poll_token; shared `&FfiEngineContext` avoids
+    // aliasing `&mut` UB under concurrent FFI calls.
+    let context = unsafe { &*(engine as *const FfiEngineContext) };
 
     let tokenizer = match &context.tokenizer {
         Some(t) => t.clone(),
         None => return GenerationResult::error(),
     };
 
-    // Take the receiver out of the map for the duration of the blocking
-    // recv rather than holding the mutex locked while blocked: otherwise a
-    // slow/absent producer for seq_id A would stall poll_token calls for an
-    // unrelated seq_id B.
     let mut rx = match context.pending.lock() {
         Ok(mut map) => match map.remove(&seq_id) {
             Some(rx) => rx,
-            None => return GenerationResult::done(), // unknown or already-finished seq_id
+            None => return GenerationResult::done(),
         },
         Err(_) => return GenerationResult::error(),
     };
@@ -360,8 +350,11 @@ fn poll_token_impl(engine: *mut c_void, seq_id: u64) -> GenerationResult {
 
     match recv_result {
         Some(event) => {
+            if let Some(err_msg) = event.error {
+                eprintln!("[llm-ffi] poll_token seq {seq_id} error: {err_msg}");
+                return GenerationResult::error();
+            }
             if !event.is_eos {
-                // Still more tokens coming: put the receiver back.
                 if let Ok(mut map) = context.pending.lock() {
                     map.insert(seq_id, rx);
                 }

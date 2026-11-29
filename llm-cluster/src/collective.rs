@@ -57,16 +57,31 @@ impl CollectiveComm {
         let next_addr = self.peers[next_rank];
         let _prev_addr = self.peers[prev_rank];
 
-        // Connect to next and accept from prev
-        let mut next_stream = timeout(NET_TIMEOUT, TcpStream::connect(next_addr))
-            .await
-            .context("Timed out connecting to next peer in ring")?
-            .context("Failed to connect to next peer in ring")?;
+        // Bind listener FIRST, then concurrently accept from prev and connect (with retry)
+        // to next so all ranks establish the ring simultaneously without deadlocking.
+        let listener = TcpListener::bind(self.peers[self.rank]).await
+            .context("Failed to bind rank listener in ring")?;
 
-        let listener = TcpListener::bind(self.peers[self.rank]).await?;
-        let (mut prev_stream, _) = timeout(NET_TIMEOUT, listener.accept())
-            .await
-            .context("Timed out waiting for previous peer to connect in ring")??;
+        let connect_fut = async {
+            let deadline = tokio::time::Instant::now() + NET_TIMEOUT;
+            loop {
+                match TcpStream::connect(next_addr).await {
+                    Ok(s) => return Ok::<TcpStream, anyhow::Error>(s),
+                    Err(e) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = e;
+                    }
+                    Err(e) => return Err(anyhow::Error::new(e).context("Failed to connect to next peer in ring")),
+                }
+            }
+        };
+        let accept_fut = async {
+            let (s, _) = timeout(NET_TIMEOUT, listener.accept())
+                .await
+                .context("Timed out waiting for previous peer to connect in ring")??;
+            Ok::<TcpStream, anyhow::Error>(s)
+        };
+        let (mut next_stream, mut prev_stream) = tokio::try_join!(connect_fut, accept_fut)?;
 
         // Scatter-Reduce Phase
         for step in 0..(self.world_size - 1) {
@@ -76,26 +91,29 @@ impl CollectiveComm {
             let (send_start, send_end) = chunk_bounds(data.len(), self.world_size, send_chunk_idx);
             let send_slice = &data[send_start..send_end];
 
-            // Convert f32 slice to bytes without relying on raw-pointer alignment
-            // casts (a `Vec<u8>` buffer is not guaranteed to be 4-byte aligned, so
-            // reinterpreting it as `&[f32]` via a pointer cast would be unsound).
             let mut send_bytes = Vec::with_capacity(send_slice.len() * 4);
             for v in send_slice {
                 send_bytes.extend_from_slice(&v.to_le_bytes());
             }
 
-            // Send chunk to next
-            timeout(NET_TIMEOUT, next_stream.write_all(&send_bytes))
-                .await
-                .context("Timed out sending chunk to next peer during scatter-reduce")??;
-
-            // Receive chunk from prev
             let (recv_start, recv_end) = chunk_bounds(data.len(), self.world_size, recv_chunk_idx);
             let recv_len = recv_end - recv_start;
             let mut recv_bytes = vec![0u8; recv_len * 4];
-            timeout(NET_TIMEOUT, prev_stream.read_exact(&mut recv_bytes))
-                .await
-                .context("Timed out receiving chunk from previous peer during scatter-reduce")??;
+
+            // Run send and receive concurrently to avoid TCP send-buffer deadlock on large tensors.
+            let send_fut = async {
+                timeout(NET_TIMEOUT, next_stream.write_all(&send_bytes))
+                    .await
+                    .context("Timed out sending chunk to next peer during scatter-reduce")??;
+                Ok::<(), anyhow::Error>(())
+            };
+            let recv_fut = async {
+                timeout(NET_TIMEOUT, prev_stream.read_exact(&mut recv_bytes))
+                    .await
+                    .context("Timed out receiving chunk from previous peer during scatter-reduce")??;
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(send_fut, recv_fut)?;
 
             // Accumulate locally
             for i in 0..recv_len {

@@ -1,118 +1,316 @@
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender, UnboundedReceiver};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, Receiver, TrySendError};
+use std::sync::Arc;
 use tokio::sync::broadcast;
-use anyhow::Result;
+use tokio::sync::mpsc as tokio_mpsc;
+use anyhow::{anyhow, Result};
 use tracing::{info, error};
 
 use llm_core::backend::LlmBackend;
 use llm_core::types::{InferRequest, TokenId, SeqId};
-use crate::scheduler::Scheduler;
+use crate::scheduler::{Scheduler, StepOutcome};
 
-/// Event sent from the serving engine to subscribers when a token is generated.
+/// Bounded ingress queue depth for backpressure under traffic spikes.
+const MAX_PENDING_COMMANDS: usize = 1024;
+
+/// Event sent from the serving engine to subscribers when a token is generated
+/// or a sequence terminates/fails.
 #[derive(Debug, Clone)]
 pub struct TokenEvent {
     pub seq_id: SeqId,
     pub token_id: TokenId,
     pub is_eos: bool,
+    pub finish_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Snapshot of live engine health and throughput metrics (for `/metrics` & `/ready`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineMetricsSnapshot {
+    pub alive: bool,
+    pub running_requests: usize,
+    pub waiting_requests: usize,
+    pub kv_blocks_used: usize,
+    pub kv_blocks_capacity: usize,
+    pub total_requests: u64,
+    pub total_tokens_generated: u64,
+    pub total_errors: u64,
+}
+
+#[derive(Default)]
+struct EngineMetrics {
+    alive: AtomicBool,
+    running_requests: AtomicUsize,
+    waiting_requests: AtomicUsize,
+    kv_blocks_used: AtomicUsize,
+    kv_blocks_capacity: AtomicUsize,
+    total_requests: AtomicU64,
+    total_tokens_generated: AtomicU64,
+    total_errors: AtomicU64,
 }
 
 enum EngineCommand {
-    Add(InferRequest),
+    Add {
+        request: InferRequest,
+        direct_tx: Option<tokio_mpsc::UnboundedSender<TokenEvent>>,
+    },
     Cancel(SeqId),
+    Shutdown,
 }
 
 /// Thread-safe orchestrator for the LLM inference engine.
-/// Spawns a background task that drives the scheduler step loop.
+///
+/// Runs the synchronous GPU/CPU scheduler loop on a **dedicated OS thread**
+/// (`llm-engine`) rather than a Tokio async worker thread, so heavy prefill/decode
+/// steps never starve HTTP accept, SSE flushing, or health checks.
 pub struct ServingEngine {
-    request_tx: UnboundedSender<EngineCommand>,
+    request_tx: SyncSender<EngineCommand>,
     event_tx: broadcast::Sender<TokenEvent>,
+    metrics: Arc<EngineMetrics>,
 }
 
 impl ServingEngine {
     pub fn new(backend: Box<dyn LlmBackend>, block_pool_size: usize) -> Self {
-        let (request_tx, request_rx) = unbounded_channel();
+        let (request_tx, request_rx) = mpsc::sync_channel(MAX_PENDING_COMMANDS);
         let (event_tx, _) = broadcast::channel(32768);
+        let metrics = Arc::new(EngineMetrics::default());
+        metrics.alive.store(true, Ordering::SeqCst);
+        metrics.kv_blocks_capacity.store(block_pool_size, Ordering::Relaxed);
 
         let event_tx_clone = event_tx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = Self::run_engine_loop(backend, block_pool_size, request_rx, event_tx_clone).await {
-                error!("ServingEngine background loop failed: {:?}", e);
-            }
-        });
+        let metrics_clone = Arc::clone(&metrics);
+        let spawn_res = std::thread::Builder::new()
+            .name("llm-engine".to_string())
+            .spawn(move || {
+                if let Err(e) = Self::run_engine_loop(
+                    backend,
+                    block_pool_size,
+                    request_rx,
+                    event_tx_clone,
+                    Arc::clone(&metrics_clone),
+                ) {
+                    error!("ServingEngine background thread failed: {:?}", e);
+                }
+                metrics_clone.alive.store(false, Ordering::SeqCst);
+            });
+        if let Err(e) = spawn_res {
+            error!("Failed to spawn llm-engine thread: {:?}", e);
+            metrics.alive.store(false, Ordering::SeqCst);
+        }
 
         Self {
             request_tx,
             event_tx,
+            metrics,
         }
     }
 
-    /// Add a request to the serving engine.
+    /// Add a request to the serving engine (broadcast-based delivery).
+    /// Returns an error if the bounded command queue is full (backpressure)
+    /// or the engine thread has exited.
     pub fn add_request(&self, request: InferRequest) -> Result<()> {
-        self.request_tx.send(EngineCommand::Add(request))
-            .map_err(|_| anyhow::anyhow!("Failed to send request to ServingEngine background task"))
+        self.enqueue(EngineCommand::Add { request, direct_tx: None })
     }
 
-    /// Cancel an in-flight request (e.g. on HTTP/SSE client disconnect or stream lag)
+    /// Add a request with a dedicated per-sequence channel (O(1) delivery,
+    /// immune to broadcast lag and O(N^2) wakeups under high concurrency).
+    pub fn add_request_stream(
+        &self,
+        request: InferRequest,
+    ) -> Result<tokio_mpsc::UnboundedReceiver<TokenEvent>> {
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        self.enqueue(EngineCommand::Add {
+            request,
+            direct_tx: Some(tx),
+        })?;
+        Ok(rx)
+    }
+
+    fn enqueue(&self, cmd: EngineCommand) -> Result<()> {
+        if !self.is_alive() {
+            return Err(anyhow!("ServingEngine background thread is not running"));
+        }
+        self.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+        match self.request_tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                Err(anyhow!("ServingEngine queue is full (backpressure: try again later)"))
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.metrics.alive.store(false, Ordering::SeqCst);
+                Err(anyhow!("ServingEngine background thread disconnected"))
+            }
+        }
+    }
+
+    /// Cancel an in-flight request (e.g. on HTTP/SSE client disconnect or timeout)
     /// so its KV blocks and GPU compute are freed immediately.
     pub fn cancel_request(&self, seq_id: SeqId) {
-        let _ = self.request_tx.send(EngineCommand::Cancel(seq_id));
+        let _ = self.request_tx.try_send(EngineCommand::Cancel(seq_id));
     }
 
-    /// Subscribe to the token generation events.
+    /// Signal the engine thread to drain and exit cleanly (for SIGTERM shutdown).
+    pub fn shutdown(&self) {
+        let _ = self.request_tx.try_send(EngineCommand::Shutdown);
+    }
+
+    /// Returns `true` while the dedicated `llm-engine` thread is alive and healthy.
+    pub fn is_alive(&self) -> bool {
+        self.metrics.alive.load(Ordering::SeqCst)
+    }
+
+    /// Live snapshot of queue depth, KV cache usage, and cumulative counters.
+    pub fn metrics(&self) -> EngineMetricsSnapshot {
+        EngineMetricsSnapshot {
+            alive: self.metrics.alive.load(Ordering::SeqCst),
+            running_requests: self.metrics.running_requests.load(Ordering::Relaxed),
+            waiting_requests: self.metrics.waiting_requests.load(Ordering::Relaxed),
+            kv_blocks_used: self.metrics.kv_blocks_used.load(Ordering::Relaxed),
+            kv_blocks_capacity: self.metrics.kv_blocks_capacity.load(Ordering::Relaxed),
+            total_requests: self.metrics.total_requests.load(Ordering::Relaxed),
+            total_tokens_generated: self.metrics.total_tokens_generated.load(Ordering::Relaxed),
+            total_errors: self.metrics.total_errors.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Subscribe to the broadcast token generation events (legacy/CLI compatibility).
     pub fn subscribe(&self) -> broadcast::Receiver<TokenEvent> {
         self.event_tx.subscribe()
     }
 
-    async fn run_engine_loop(
+    fn run_engine_loop(
         backend: Box<dyn LlmBackend>,
         block_pool_size: usize,
-        mut request_rx: UnboundedReceiver<EngineCommand>,
+        request_rx: Receiver<EngineCommand>,
         event_tx: broadcast::Sender<TokenEvent>,
+        metrics: Arc<EngineMetrics>,
     ) -> Result<()> {
         let mut scheduler = Scheduler::new(backend, block_pool_size)?;
-        info!("ServingEngine background loop started.");
+        let mut direct_senders: HashMap<SeqId, tokio_mpsc::UnboundedSender<TokenEvent>> = HashMap::new();
+        info!("ServingEngine dedicated OS thread started.");
+
+        let emit = |ev: TokenEvent,
+                    senders: &mut HashMap<SeqId, tokio_mpsc::UnboundedSender<TokenEvent>>,
+                    bcast: &broadcast::Sender<TokenEvent>| {
+            let seq_id = ev.seq_id;
+            let terminal = ev.is_eos || ev.error.is_some();
+            if let Some(tx) = senders.get(&seq_id) {
+                let _ = tx.send(ev.clone());
+            }
+            if terminal {
+                senders.remove(&seq_id);
+            }
+            let _ = bcast.send(ev);
+        };
 
         loop {
-            // 1. Handle incoming commands
+            // 1. Handle incoming commands (blocking when idle, non-blocking drain when busy)
             if scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0 {
-                match request_rx.recv().await {
-                    Some(EngineCommand::Add(req)) => scheduler.add_request(req),
-                    Some(EngineCommand::Cancel(seq_id)) => scheduler.cancel_sequence(seq_id),
-                    None => break,
+                match request_rx.recv() {
+                    Ok(EngineCommand::Add { request, direct_tx }) => {
+                        if let Some(tx) = direct_tx {
+                            direct_senders.insert(request.seq_id, tx);
+                        }
+                        scheduler.add_request(request);
+                    }
+                    Ok(EngineCommand::Cancel(seq_id)) => {
+                        direct_senders.remove(&seq_id);
+                        scheduler.cancel_sequence(seq_id);
+                    }
+                    Ok(EngineCommand::Shutdown) | Err(_) => break,
                 }
             } else {
+                let mut shutdown_requested = false;
                 while let Ok(cmd) = request_rx.try_recv() {
                     match cmd {
-                        EngineCommand::Add(req) => scheduler.add_request(req),
-                        EngineCommand::Cancel(seq_id) => scheduler.cancel_sequence(seq_id),
+                        EngineCommand::Add { request, direct_tx } => {
+                            if let Some(tx) = direct_tx {
+                                direct_senders.insert(request.seq_id, tx);
+                            }
+                            scheduler.add_request(request);
+                        }
+                        EngineCommand::Cancel(seq_id) => {
+                            direct_senders.remove(&seq_id);
+                            scheduler.cancel_sequence(seq_id);
+                        }
+                        EngineCommand::Shutdown => {
+                            shutdown_requested = true;
+                        }
                     }
+                }
+                if shutdown_requested {
+                    break;
                 }
             }
 
             // 2. Step the scheduler
             if scheduler.running_tasks() > 0 || scheduler.waiting_tasks() > 0 {
-                match scheduler.step() {
-                    Ok(results) => {
-                        for (seq_id, token_id, is_eos) in results {
-                            let event = TokenEvent { seq_id, token_id, is_eos };
-                            let _ = event_tx.send(event);
+                match scheduler.step_events() {
+                    Ok(outcomes) => {
+                        for outcome in outcomes {
+                            match outcome {
+                                StepOutcome::Token { seq_id, token_id, is_eos, finish_reason } => {
+                                    metrics.total_tokens_generated.fetch_add(1, Ordering::Relaxed);
+                                    emit(
+                                        TokenEvent {
+                                            seq_id,
+                                            token_id,
+                                            is_eos,
+                                            finish_reason,
+                                            error: None,
+                                        },
+                                        &mut direct_senders,
+                                        &event_tx,
+                                    );
+                                }
+                                StepOutcome::Error { seq_id, message } => {
+                                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                    emit(
+                                        TokenEvent {
+                                            seq_id,
+                                            token_id: 0,
+                                            is_eos: true,
+                                            finish_reason: Some("error".to_string()),
+                                            error: Some(message),
+                                        },
+                                        &mut direct_senders,
+                                        &event_tx,
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(e) => {
+                        let msg = format!("Backend forward pass failed: {e}");
                         error!("Error during scheduler step: {:?}", e);
+                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         for seq_id in scheduler.running_sequence_ids() {
-                            let event = TokenEvent { seq_id, token_id: 0, is_eos: true };
-                            let _ = event_tx.send(event);
+                            emit(
+                                TokenEvent {
+                                    seq_id,
+                                    token_id: 0,
+                                    is_eos: true,
+                                    finish_reason: Some("error".to_string()),
+                                    error: Some(msg.clone()),
+                                },
+                                &mut direct_senders,
+                                &event_tx,
+                            );
                         }
                         scheduler.abort_all_running();
                     }
                 }
-
-                // Yield to the executor to prevent starving other tasks in the async runtime
-                tokio::task::yield_now().await;
             }
+
+            // Update live gauges
+            metrics.running_requests.store(scheduler.running_tasks(), Ordering::Relaxed);
+            metrics.waiting_requests.store(scheduler.waiting_tasks(), Ordering::Relaxed);
+            metrics.kv_blocks_used.store(scheduler.kv_blocks_used(), Ordering::Relaxed);
         }
 
-        info!("ServingEngine background loop shutting down.");
+        info!("ServingEngine dedicated OS thread shutting down.");
         Ok(())
     }
 }
