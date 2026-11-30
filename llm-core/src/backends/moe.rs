@@ -37,7 +37,40 @@ fn apply_act(t: &Tensor, act: HiddenAct) -> Result<Tensor> {
     }
 }
 
+/// Pure-device (zero host sync, CUDA-graph capture-safe) Top-K routing mask.
+/// Given softmax probabilities `probs` of shape `[T, E]`, returns `[T, E]` where
+/// only each token's Top-K entries are non-zero (optionally renormalized to sum to 1).
+fn device_topk_weights(probs: &Tensor, k: usize, norm_topk_prob: bool) -> Result<Tensor> {
+    let (t, e) = probs.dims2()?;
+    let dev = probs.device();
+    let e_range = Tensor::arange(0u32, e as u32, dev)?.unsqueeze(0)?; // [1, E]
+    let mut remaining = probs.clone();
+    let mut mask = Tensor::zeros((t, e), DType::F32, dev)?;
+    let ones = Tensor::ones((t, e), DType::F32, dev)?;
+
+    for _ in 0..k {
+        let best_idx = remaining.argmax_keepdim(1)?; // [T, 1] u32
+        let one_hot = e_range.broadcast_eq(&best_idx)?.to_dtype(DType::F32)?; // [T, E]
+        mask = (mask + &one_hot)?;
+        let inv = (&ones - &one_hot)?;
+        remaining = (remaining * inv)?;
+    }
+
+    let selected = (probs * mask)?;
+    if norm_topk_prob {
+        let denom = (selected.sum_keepdim(1)? + 1e-9f64)?;
+        Ok(selected.broadcast_div(&denom)?)
+    } else {
+        Ok(selected)
+    }
+}
+
 /// Execute a sparse Top-K Mixture-of-Experts block on `x` of shape `[1, T, H]`.
+///
+/// For `experts.len() <= 8` (e.g. Mixtral-8x7B), runs a 100% on-device static-shape
+/// Top-K path with zero CPU-GPU syncs so the entire MoE layer is CUDA-graph capture-safe.
+/// For larger expert counts (`> 8`, e.g. 60-expert Qwen-MoE), dispatches only active
+/// experts sparsely while piecewise CUDA graphs capture all surrounding attention/norm blocks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_moe<FProj>(
     x: &Tensor,
@@ -58,51 +91,63 @@ where
     let total_tokens = b_sz * seq_len;
     let x_flat = x.reshape((total_tokens, hidden))?;
 
-    // 1. Router logits [1, T, E] -> softmax probabilities on CPU for exact Top-K dispatch
+    // 1. Router logits [1, T, E] -> softmax probabilities
     let router_logits = run_proj(x, router_weight)?
         .to_dtype(DType::F32)?
         .reshape((total_tokens, experts.len()))?;
     let probs = candle_nn::ops::softmax(&router_logits, candle_core::D::Minus1)?;
-    let probs_vec: Vec<f32> = probs.flatten_all()?.to_vec1()?;
     let n_experts = experts.len();
     let k = top_k.clamp(1, n_experts.max(1));
 
-    // Group active (token_idx, weight) pairs per expert so each active expert runs
-    // a single batched matmul over all tokens routed to it.
-    let mut expert_tokens: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
-    for t in 0..total_tokens {
-        let row = &probs_vec[t * n_experts..(t + 1) * n_experts];
-        let mut idx_val: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
-        idx_val.sort_by(|a, b| b.1.total_cmp(&a.1));
-        idx_val.truncate(k);
-        let sum: f32 = idx_val.iter().map(|(_, v)| *v).sum();
-        for (e_idx, prob) in idx_val {
-            let w = if norm_topk_prob && sum > 1e-9 { prob / sum } else { prob };
-            expert_tokens[e_idx].push((t, w));
-        }
-    }
-
     // 2. Accumulate weighted expert outputs in F32
     let mut acc = Tensor::zeros((total_tokens, hidden), DType::F32, &dev)?;
-    for (e_idx, assignments) in expert_tokens.iter().enumerate() {
-        if assignments.is_empty() {
-            continue;
+    if n_experts <= 8 {
+        // Zero-sync pure-device Top-K MoE (100% CUDA-graph capture-safe)
+        let route_w = device_topk_weights(&probs, k, norm_topk_prob)?; // [T, E]
+        for (e_idx, expert) in experts.iter().enumerate() {
+            let gate = run_proj(x, &expert.gate_proj)?;
+            let up = run_proj(x, &expert.up_proj)?;
+            let inter = (apply_act(&gate, act)? * up)?;
+            let down = run_proj(&inter, &expert.down_proj)?
+                .reshape((total_tokens, hidden))?
+                .to_dtype(DType::F32)?;
+            let w_col = route_w.narrow(1, e_idx, 1)?; // [T, 1]
+            acc = (acc + down.broadcast_mul(&w_col)?)?;
         }
-        let tok_indices: Vec<u32> = assignments.iter().map(|(t, _)| *t as u32).collect();
-        let tok_weights: Vec<f32> = assignments.iter().map(|(_, w)| *w).collect();
-        let idx_t = Tensor::from_vec(tok_indices, (assignments.len(),), &dev)?;
-        let w_t = Tensor::from_vec(tok_weights, (assignments.len(), 1), &dev)?;
+    } else {
+        let probs_vec: Vec<f32> = probs.flatten_all()?.to_vec1()?;
+        let mut expert_tokens: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+        for t in 0..total_tokens {
+            let row = &probs_vec[t * n_experts..(t + 1) * n_experts];
+            let mut idx_val: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            idx_val.sort_by(|a, b| b.1.total_cmp(&a.1));
+            idx_val.truncate(k);
+            let sum: f32 = idx_val.iter().map(|(_, v)| *v).sum();
+            for (e_idx, prob) in idx_val {
+                let w = if norm_topk_prob && sum > 1e-9 { prob / sum } else { prob };
+                expert_tokens[e_idx].push((t, w));
+            }
+        }
+        for (e_idx, assignments) in expert_tokens.iter().enumerate() {
+            if assignments.is_empty() {
+                continue;
+            }
+            let tok_indices: Vec<u32> = assignments.iter().map(|(t, _)| *t as u32).collect();
+            let tok_weights: Vec<f32> = assignments.iter().map(|(_, w)| *w).collect();
+            let idx_t = Tensor::from_vec(tok_indices, (assignments.len(),), &dev)?;
+            let w_t = Tensor::from_vec(tok_weights, (assignments.len(), 1), &dev)?;
 
-        let x_sel = x_flat.index_select(&idx_t, 0)?.unsqueeze(0)?; // [1, M, H]
-        let expert = &experts[e_idx];
-        let gate = run_proj(&x_sel, &expert.gate_proj)?;
-        let up = run_proj(&x_sel, &expert.up_proj)?;
-        let inter = (apply_act(&gate, act)? * up)?;
-        let down = run_proj(&inter, &expert.down_proj)?
-            .squeeze(0)?
-            .to_dtype(DType::F32)?; // [M, H]
-        let weighted = down.broadcast_mul(&w_t)?;
-        acc = acc.index_add(&idx_t, &weighted, 0)?;
+            let x_sel = x_flat.index_select(&idx_t, 0)?.unsqueeze(0)?; // [1, M, H]
+            let expert = &experts[e_idx];
+            let gate = run_proj(&x_sel, &expert.gate_proj)?;
+            let up = run_proj(&x_sel, &expert.up_proj)?;
+            let inter = (apply_act(&gate, act)? * up)?;
+            let down = run_proj(&inter, &expert.down_proj)?
+                .squeeze(0)?
+                .to_dtype(DType::F32)?; // [M, H]
+            let weighted = down.broadcast_mul(&w_t)?;
+            acc = acc.index_add(&idx_t, &weighted, 0)?;
+        }
     }
 
     // 3. Optional shared expert residual (DeepSeek-V2/V3, Qwen2/3-MoE)

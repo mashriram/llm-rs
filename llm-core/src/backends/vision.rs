@@ -647,6 +647,45 @@ impl VisionEncoder {
         // Determine working dtype from the patch embedding weight
         let work_dtype = patch_emb_w.dtype();
 
+        // Generic 2D spatial RoPE for ViT encoders that have no learned absolute
+        // position embedding table (e.g. Qwen2-VL, Qwen2.5-VL, Pixtral).
+        let rope_2d: Option<(Tensor, Tensor)> = if !self.weights.contains_key("vision.pos_embed.weight")
+            && head_dim >= 4
+            && head_dim % 4 == 0
+        {
+            let half_d = head_dim / 2;
+            let quarter_d = half_d / 2;
+            let theta = 10000.0f32;
+            let inv_freq: Vec<f32> = (0..quarter_d)
+                .map(|k| 1.0 / theta.powf((2 * k) as f32 / half_d as f32))
+                .collect();
+            let mut cos_v = Vec::with_capacity(num_patches * head_dim);
+            let mut sin_v = Vec::with_capacity(num_patches * head_dim);
+            for r in 0..h {
+                for col in 0..w {
+                    let mut angles = Vec::with_capacity(half_d);
+                    for &f in &inv_freq {
+                        angles.push(r as f32 * f);
+                    }
+                    for &f in &inv_freq {
+                        angles.push(col as f32 * f);
+                    }
+                    // NeoX half-split layout: [cos(a), cos(a)], [sin(a), sin(a)]
+                    for &a in angles.iter().chain(angles.iter()) {
+                        cos_v.push(a.cos());
+                        sin_v.push(a.sin());
+                    }
+                }
+            }
+            let cos_t = Tensor::from_vec(cos_v, (1, 1, num_patches, head_dim), x.device())?
+                .to_dtype(work_dtype)?;
+            let sin_t = Tensor::from_vec(sin_v, (1, 1, num_patches, head_dim), x.device())?
+                .to_dtype(work_dtype)?;
+            Some((cos_t, sin_t))
+        } else {
+            None
+        };
+
         // HF `hidden_states` tuple convention (confirmed against
         // transformers' `LlavaNextModel.get_image_features`): index 0 is the
         // embedding output before any block, index `i` is the RAW output
@@ -693,6 +732,21 @@ impl VisionEncoder {
                 if has_post_norm_vit {
                     v = rms_norm_no_scale(&v, 1e-6)?;
                 }
+            }
+
+            // Apply generic 2D spatial RoPE (NeoX half-split) when no learned pos_embed is present
+            if let Some((ref cos_2d, ref sin_2d)) = rope_2d {
+                let half_d = head_dim / 2;
+                let rotate_half = |t: &Tensor| -> Result<Tensor> {
+                    let t1 = t.narrow(3, 0, half_d)?;
+                    let t2 = t.narrow(3, half_d, half_d)?;
+                    Ok(Tensor::cat(&[&t2.neg()?, &t1], 3)?)
+                };
+                let q_dt = q.dtype();
+                let cos_a = cos_2d.to_dtype(q_dt)?;
+                let sin_a = sin_2d.to_dtype(q_dt)?;
+                q = (q.broadcast_mul(&cos_a)? + rotate_half(&q)?.broadcast_mul(&sin_a)?)?;
+                k = (k.broadcast_mul(&cos_a)? + rotate_half(&k)?.broadcast_mul(&sin_a)?)?;
             }
 
             let attn_weights = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;

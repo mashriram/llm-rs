@@ -12,8 +12,48 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
-**Current release candidate: `v1.1.0-rc1`** (see `CHANGELOG.md`'s top entry
-for the full verified-since-`v1.0.0` summary and known gaps).
+**Current release: `v2026.11.30`** — single unified `llm` binary, universal
+Hugging Face ATen IR + native fusion, whole-graph & piecewise CUDA Graphs,
+32-token paged KV cache with fused FlashAttention, and chunked prefill.
+
+## Why `llm-rs`?
+
+- **True model-agnosticism (zero per-model Rust code for new HF architectures):**
+  Loads GGUF and Hugging Face safetensors directly via weight-driven graph
+  construction, and automatically exports any unrecognized HF architecture via
+  `torch.export` ATen IR (`scripts/export_aten_ir.py text|vision|audio`) and
+  fuses `SDPA → PagedAttention`, `Linear → MatMul`, `RMSNorm`, and `SiLU` into
+  the same fast serving runtime.
+- **One hardware-aware codebase across CUDA, Metal, and CPU (x86 AVX2/AVX-512 & ARM64 NEON):**
+  `HardwareProfile::get()` inspects live GPU VRAM / unified memory, system RAM,
+  and CPU SIMD at startup and dispatches cleanly with zero silent degradation.
+- **Single-stream & high-concurrency CUDA Graph engine:**
+  Captures whole-graph decode steps (dense transformers, Mamba-2 SSM, GatedDeltaNet,
+  small-E MoE, multimodal VLMs, and fused ATen IR graphs) and piecewise CUDA graph
+  segments around barrier ops (large-E MoE, CPU-offloaded PLE tables).
+- **Single native Rust binary (`llm`) — zero Python runtime required:**
+  `llm serve`, `llm chat`, `llm run`, `llm pull`, `llm devices`, `llm bench`,
+  and `llm graph` ship in one static-friendly CLI with an OpenAI-compatible HTTP
+  server (Bearer auth, SSE streaming, `/health`, `/ready`, `/metrics`, graceful
+  SIGTERM shutdown).
+
+## Live-Verified Models & Benchmarks (RTX 2000 Ada Laptop GPU, 8 GB VRAM)
+
+| Model | Architecture | Format | CUDA Graph Mode | Verified Result |
+|---|---|---|---|---|
+| **Qwen-0.5B** | Dense GQA Transformer | GGUF `Q4_K_M` | Whole-graph | **232 tok/s @1** (TTFT 12.7 ms — beats llama.cpp & vLLM), **684 tok/s @8**, **2,022 tok/s @32**, **2,462 tok/s @64** |
+| **Qwen2-0.5B** | Dense GQA Transformer | HF `BF16` | Whole-graph | **135.6 tok/s @1**, **912 tok/s @8**, **2,974 tok/s @32**, **4,407 tok/s @64** (beats llama.cpp `4,176`) |
+| **Qwen2-0.5B (Universal ATen IR)** | Exported HF `torch.export` (0 per-model Rust) | HF + `graph.ir.json` | Whole-graph | **1,840+ tok/s @64** with auto-fused `PagedAttention` + `MatMul` + `RMSNorm` + `SiLU` |
+| **Qwen2.5-1.5B-AWQ** | Dense GQA + AWQ INT4 | HF `AWQ` | Whole-graph | Coherent generation, `Q4_0` packed |
+| **Qwen2-1.5B-GPTQ** | Dense GQA + GPTQ INT4 | HF `GPTQ` | Whole-graph | **99.9 tok/s @1**, coherent generation |
+| **Qwen3-4B-Instruct** | 36-layer GQA + QK-Norm | GGUF `Q4_K_M` | Whole-graph | **56.1 tok/s @1**, coherent generation |
+| **Qwen3.5-2B** | 18-layer **GatedDeltaNet** + 6 Full Attention | GGUF `Q4_K_M` | Whole-graph (`SsmStatePool`) | **65.6 tok/s @1**, coherent generation |
+| **Nemotron-3-Nano-4B** | 23-layer **Mamba-2 SSM** + Attention | GGUF `Q4_K_M` | Whole-graph (`SsmStatePool`) | Coherent generation, fixed GPU state pool |
+| **Granite Vision 3.3 2B** | Multimodal VLM (`mmproj` VisionEncoder) | GGUF `Q4_K_M` + `F16` | Whole-graph (text decode) | Coherent text & image captioning |
+| **Gemma-4-E2B** | **PLE + SWA + Shared KV + Vision + Audio** | GGUF `Q4_0` + `Q8_0` | Piecewise (719/720 ops) | **82.0 tok/s @1** (CPU PLE + GPU 35-layer graph); HF safetensors & ATen Vision verified |
+| **TimesFM** | 515-op Time-Series Transformer | Declarative `graph.ir.json` | ATen/IR CUDA graph | Finite forecast tensors, zero model-specific Rust |
+
+*Also covered structurally & unit-tested: Llama 2/3, Mistral, Mixtral (pure-GPU Top-K MoE), OLMo 2/3 (post-norm), Phi 3/4 (fused QKV/gate_up), SmolLM, Qwen2-VL (2D spatial RoPE), MLX / BitsAndBytes NF4 / FP8 checkpoints.*
 
 ## Status at a glance
 
@@ -97,21 +137,47 @@ Useful environment variables:
 | `LLM_ALLOW_CPU_FALLBACK` | Opt into a silent CPU fallback instead of erroring on a backend/kernel mismatch. |
 | `LLM_PROFILE_STEP=1` | Print a per-operator-category timing breakdown for one forward pass (matmul/norm/rope/attention/...) — used throughout this project's own perf work. |
 
-## Building
+## Building & Installing by Hardware
 
 No `build.rs`/special setup required beyond a working Rust toolchain (and,
 for GPU features, a working CUDA toolkit or macOS with Metal).
 
 ```bash
-# CPU only (default)
-cargo build --release --workspace --exclude llm-py
+# NVIDIA CUDA (Linux / Windows — enables FlashAttention, BF16 Tensor Cores & CUDA Graphs)
+cargo build --release --features cuda -p llm-cli --bin llm
 
-# CUDA
-cargo build --release --features cuda --workspace --exclude llm-py
+# Apple Silicon (macOS M1/M2/M3/M4 — enables Metal GPU & unified memory)
+cargo build --release --features metal -p llm-cli --bin llm
 
-# Metal (macOS)
-cargo build --release --features metal --workspace --exclude llm-py
+# CPU-only (x86_64 AVX2/AVX-512 or ARM64 NEON — Raspberry Pi, servers, laptops)
+cargo build --release -p llm-cli --bin llm
 ```
+
+Optionally install the unified `llm` binary onto your `PATH`:
+
+```bash
+cargo install --path llm-cli --features cuda   # or --features metal, or omit for CPU
+```
+
+### Downloading Models for Best Results by Hardware
+
+`llm pull <repo>` automatically inspects your machine's `HardwareProfile`
+(free VRAM / unified memory / system RAM) and recommends the largest quant that
+fits cleanly without swapping. You can also inspect variants first with `--list`:
+
+```bash
+llm pull Qwen/Qwen2.5-3B-Instruct-GGUF --list
+llm pull Qwen/Qwen2.5-3B-Instruct-GGUF
+```
+
+| Hardware | Recommended Build | Best Model Format & Quant | Tips for Best Results |
+|---|---|---|---|
+| **NVIDIA GPU (6–8 GB VRAM)** | `--features cuda` | GGUF `Q4_K_M` (0.5B–7B) or HF `BF16` (0.5B–3B) | CUDA Graphs & 32-token paged KV are ON by default. Use `LLM_KV_DTYPE=q8` for long contexts. |
+| **NVIDIA GPU (12–24+ GB VRAM)** | `--features cuda` | GGUF `Q4_K_M`/`Q8_0` (7B–32B) or HF `BF16`/`AWQ`/`GPTQ` | Pass `--use-vram-embeddings` for PLE models (e.g. Gemma-4) to unlock whole-graph CUDA capture. |
+| **Apple Silicon (16–64+ GB Unified)** | `--features metal` | GGUF `Q4_K_M`/`Q8_0` or `mlx-community/*` safetensors | Unified memory lets large models (8B–32B+) run fully on Metal without PCIe transfers. |
+| **x86_64 CPU (AVX2 / AVX-512)** | default (CPU) | GGUF `Q4_K_M` or `Q4_0` (0.5B–8B) | `RAYON_NUM_THREADS` auto-tunes to physical cores; keep models within ~70% of free RAM. |
+| **ARM64 CPU (NEON — Pi / Graviton)** | default (CPU) | GGUF `Q4_0` / `Q4_K_M` (0.5B–3B) | Use `llm devices` to confirm `NEON=true` and available RAM before pulling. |
+| **Any brand-new HF architecture** | any of the above | HF safetensors directory | Unrecognized HF architectures auto-export via `scripts/export_aten_ir.py text` (or force with `LLM_USE_ATEN_IR=1`). |
 
 `llm-py` (Python bindings) builds separately via `maturin` — see
 `llm-py/README.md`.
@@ -191,7 +257,4 @@ read it before assuming a feature works as described elsewhere.
 
 ## License
 
-No license file is currently present in this repository (the `llm-py`
-Python package's `pyproject.toml` names MIT, but there is no corresponding
-top-level `LICENSE` backing that yet). Treat this repository as unlicensed
-until that's resolved.
+Licensed under the MIT License — see [LICENSE](LICENSE).

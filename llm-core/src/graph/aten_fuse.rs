@@ -266,6 +266,31 @@ fn match_silu(
     }
 }
 
+/// If `name` is produced by `aten.view.default(x3d, [SYM_SEQ_LEN, k])` (2D flatten
+/// of `[1, S, K]` -> `[S, K]`), return `Some(x3d)` so `Operator::MatMul` can consume
+/// the 3D tensor directly without redundant view ops.
+fn unwrap_2d_flatten(
+    name: &str,
+    ops: &[Operator],
+    producer: &HashMap<String, usize>,
+) -> Option<String> {
+    let &idx = producer.get(name)?;
+    let Operator::Aten { target, args, .. } = &ops[idx] else {
+        return None;
+    };
+    if target != "aten.view.default" && target != "aten._unsafe_view.default" && target != "aten.reshape.default" {
+        return None;
+    }
+    match (args.first(), args.get(1)) {
+        (Some(AtenArg::Act(x3d)), Some(AtenArg::Ints(dims)))
+            if dims.len() == 2 && dims[0] == SYM_SEQ_LEN && dims[1] > 0 =>
+        {
+            Some(x3d.clone())
+        }
+        _ => None,
+    }
+}
+
 /// Fuse an ATen-based `causal_lm` `GraphIr` into `PagedAttention`, `MatMul`, `Embed`,
 /// `RMSNorm`, `Activation(SiLU)`, and run dead-code elimination.
 pub fn fuse_causal_lm(ir: &mut GraphIr, meta: &ModelMeta) -> FuseStats {
@@ -300,6 +325,7 @@ fn fuse_causal_lm_with_head_dim(
     }
 
     let mut fused_ops: Vec<Operator> = Vec::with_capacity(orig_ops.len());
+    let mut unwrapped_3d_matmuls: HashSet<String> = HashSet::new();
     let mut stats = FuseStats {
         ops_before,
         ..Default::default()
@@ -307,6 +333,40 @@ fn fuse_causal_lm_with_head_dim(
 
     for (idx, op) in orig_ops.iter().enumerate() {
         if let Operator::Aten { target, args, outputs, .. } = op {
+            // 0. Fold trailing `aten.view.default(mm_out, [1, SYM_SEQ_LEN, N])` after a
+            //    3D-unwrapped MatMul into zero-cost `aten.alias.default` (and if output is
+            //    `"logits"`, rename the MatMul output directly so prefill last-token slicing fires).
+            if (target == "aten.view.default"
+                || target == "aten._unsafe_view.default"
+                || target == "aten.reshape.default")
+                && outputs.len() == 1
+            {
+                if let (Some(AtenArg::Act(src)), Some(AtenArg::Ints(dims))) =
+                    (args.first(), args.get(1))
+                {
+                    if unwrapped_3d_matmuls.contains(src)
+                        && dims.len() == 3
+                        && dims[0] == 1
+                        && dims[1] == SYM_SEQ_LEN
+                    {
+                        if outputs[0] == "logits" {
+                            if let Some(Operator::MatMul { output, .. }) = fused_ops.last_mut() {
+                                if output == src {
+                                    *output = "logits".to_string();
+                                    continue;
+                                }
+                            }
+                        }
+                        fused_ops.push(aten_op(
+                            "aten.alias.default",
+                            vec![AtenArg::Act(src.clone())],
+                            outputs[0].clone(),
+                        ));
+                        continue;
+                    }
+                }
+            }
+
             // 1. Fuse `aten.embedding.default(Weight(w), Act(ids))` -> `Operator::Embed`
             if target == "aten.embedding.default" && outputs.len() == 1 {
                 if let (Some(AtenArg::Weight(w)), Some(AtenArg::Act(ids))) =
@@ -330,8 +390,14 @@ fn fuse_causal_lm_with_head_dim(
                     (args.first(), args.get(1))
                 {
                     if let Some(w) = match_transposed_weight(wt, &orig_ops, &producer) {
+                        let mat_in = if let Some(x3d) = unwrap_2d_flatten(x, &orig_ops, &producer) {
+                            unwrapped_3d_matmuls.insert(outputs[0].clone());
+                            x3d
+                        } else {
+                            x.clone()
+                        };
                         fused_ops.push(Operator::MatMul {
-                            input: x.clone(),
+                            input: mat_in,
                             weight: w,
                             bias: None,
                             output: outputs[0].clone(),
@@ -348,8 +414,14 @@ fn fuse_causal_lm_with_head_dim(
                     (args.first(), args.get(1), args.get(2))
                 {
                     if let Some(w) = match_transposed_weight(wt, &orig_ops, &producer) {
+                        let mat_in = if let Some(x3d) = unwrap_2d_flatten(x, &orig_ops, &producer) {
+                            unwrapped_3d_matmuls.insert(outputs[0].clone());
+                            x3d
+                        } else {
+                            x.clone()
+                        };
                         fused_ops.push(Operator::MatMul {
-                            input: x.clone(),
+                            input: mat_in,
                             weight: w,
                             bias: Some(b.clone()),
                             output: outputs[0].clone(),

@@ -541,18 +541,77 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     print("ATen ops:", " ".join(targets))
 
 
+def export_audio(model_dir: Path, out_dir: Path) -> None:
+    """Export ANY HF audio-language model's audio encoder (`get_audio_features`) to `audio.ir.json`."""
+    import torch
+    import transformers
+    from safetensors.torch import save_file
+
+    torch.manual_seed(0)
+    model = transformers.AutoModelForImageTextToText.from_pretrained(
+        model_dir, dtype=torch.float32, low_cpu_mem_usage=True
+    ).eval()
+    feat_fn = getattr(model, "get_audio_features", None)
+    if feat_fn is None and hasattr(model, "model"):
+        feat_fn = getattr(model.model, "get_audio_features", None)
+    if feat_fn is None:
+        _fail(f"{type(model).__name__} has no get_audio_features method")
+
+    cfg = getattr(model.config, "audio_config", model.config)
+    mel_bins = int(getattr(cfg, "num_mel_bins", getattr(cfg, "input_feat_size", 128)) or 128)
+    probe_frames = int(getattr(cfg, "max_source_positions", 300) or 300)
+    probe = torch.randn(1, mel_bins, min(probe_frames, 300), dtype=torch.float32)
+
+    class AudioPath(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = model
+
+        def forward(self, audio):
+            sig = inspect.signature(feat_fn)
+            if "input_features" in sig.parameters:
+                return _features_tensor(feat_fn(input_features=audio))
+            return _features_tensor(feat_fn(audio))
+
+    wrapper = AudioPath().eval()
+    with torch.no_grad():
+        ref = wrapper(probe)
+    ep = torch.export.export(wrapper, (probe,), strict=False)
+    ep = ep.run_decompositions()
+    ops, outputs, weights = lower_exported_program(ep, ["audio"], "audio")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ir = {
+        "version": GRAPH_IR_VERSION,
+        "model_type": getattr(model.config, "model_type", "unknown"),
+        "task": "audio_encoder",
+        "inputs": ["audio"],
+        "outputs": outputs,
+        "meta": {"num_mel_bins": mel_bins, "hidden": int(ref.shape[-1])},
+        "graph": {"ops": ops},
+    }
+    (out_dir / "audio.ir.json").write_text(json.dumps(ir, allow_nan=False))
+    save_file(weights, str(out_dir / "audio.ir.safetensors"))
+    print(f"wrote {out_dir / 'audio.ir.json'}: {len(ops)} ops, {len(weights)} weights")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     v = sub.add_parser("vision", help="export the image-feature path of a vision-language model")
     v.add_argument("--model", required=True, type=Path, help="local HF model directory")
     v.add_argument("--out", type=Path, help="output directory (default: the model directory)")
+    a = sub.add_parser("audio", help="export the audio-feature path of an audio-language model")
+    a.add_argument("--model", required=True, type=Path, help="local HF model directory")
+    a.add_argument("--out", type=Path, help="output directory (default: the model directory)")
     t = sub.add_parser("text", help="export any HF CausalLM text model to universal ATen Graph IR")
     t.add_argument("--model", required=True, type=Path, help="local HF model directory")
     t.add_argument("--out", type=Path, help="output directory (default: the model directory)")
     args = ap.parse_args()
     if args.cmd == "vision":
         export_vision(args.model, args.out or args.model)
+    elif args.cmd == "audio":
+        export_audio(args.model, args.out or args.model)
     elif args.cmd == "text":
         export_text(args.model, args.out or args.model)
     return 0

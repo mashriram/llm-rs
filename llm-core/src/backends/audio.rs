@@ -65,11 +65,41 @@ pub struct AudioEncoder {
     pub num_heads: usize,
     pub projection_dim: usize,
     pub num_mel_bins: usize,
+    /// Optional HF-exported ATen IR audio encoder (`audio.ir.json` + `audio.ir.safetensors`).
+    /// When present, `encode` runs this graph directly (zero per-model Rust code, CUDA-graph cached).
+    ir_graph: Option<crate::backends::aten::AtenGraph>,
+}
+
+fn find_audio_ir(path: &Path) -> Option<std::path::PathBuf> {
+    let dir = if path.is_dir() { Some(path) } else { path.parent() };
+    dir.map(|d| d.join("audio.ir.json")).filter(|p| p.is_file())
 }
 
 impl AudioEncoder {
     pub fn load(path: &Path, device: &Device) -> Result<Self> {
         tracing::info!("Loading audio encoder from {:?}", path);
+
+        if let Some(json) = find_audio_ir(path) {
+            let g = crate::backends::aten::AtenGraph::load(&json, device)?;
+            let hidden_dim = g.meta_usize("hidden").unwrap_or(0);
+            let num_mel_bins = g.meta_usize("num_mel_bins").unwrap_or(128);
+            tracing::info!(
+                "Using exported audio ATen IR graph {} ({} ops, {} mel bins)",
+                json.display(),
+                g.ir.graph.ops.len(),
+                num_mel_bins
+            );
+            return Ok(Self {
+                weights: HashMap::new(),
+                architecture: AudioArchitecture::GemmaConformer,
+                hidden_dim,
+                num_layers: 0,
+                num_heads: 0,
+                projection_dim: hidden_dim,
+                num_mel_bins,
+                ir_graph: Some(g),
+            });
+        }
 
         let mut raw_weights = HashMap::new();
         let mut hidden_dim_override: Option<usize> = None;
@@ -192,6 +222,7 @@ impl AudioEncoder {
             num_heads,
             projection_dim,
             num_mel_bins,
+            ir_graph: None,
         })
     }
 
@@ -201,6 +232,20 @@ impl AudioEncoder {
     /// normalization; ignored by Whisper (see `load_audio`'s doc comment
     /// for why that path isn't masked).
     pub fn encode(&self, audio_values: &Tensor, valid_frames: usize) -> Result<Tensor> {
+        if let Some(ref g) = self.ir_graph {
+            let mut inputs = HashMap::new();
+            let inp_name = g
+                .ir
+                .inputs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "audio".to_string());
+            inputs.insert(inp_name, audio_values.to_dtype(DType::F32)?);
+            let mut outs = g.run(inputs)?;
+            return outs
+                .pop()
+                .ok_or_else(|| anyhow!("audio ATen IR graph produced no output"));
+        }
         // Compute in the encoder's own weight dtype, independent of the text
         // model's activation dtype.
         let audio_values = &match self.weights.values().find(|w| w.dtype().is_float()).map(|w| w.dtype()) {
