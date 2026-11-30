@@ -37,6 +37,29 @@ Hugging Face ATen IR + native fusion, whole-graph & piecewise CUDA Graphs,
   server (Bearer auth, SSE streaming, `/health`, `/ready`, `/metrics`, graceful
   SIGTERM shutdown).
 
+## Head-to-Head Comparison: `llm-rs` vs `llama.cpp` vs `vLLM`
+
+Measured on the **same machine** (NVIDIA RTX 2000 Ada Laptop GPU, 8 GB VRAM,
+Linux), **Qwen-0.5B** (24 layers, 896 hidden), **128 generated tokens per sequence**:
+
+| Concurrent Sequences | `llm-rs` (`Q4_K_M`) | `llm-rs` (`BF16`) | `llama.cpp` (Vulkan `Q4_K_M` / `FP16`) | `vLLM` (`FP16/BF16`) |
+|---:|---:|---:|---:|---:|
+| **1 (single-stream)** | **232 tok/s** *(TTFT 12.7 ms)* | 135.6 tok/s *(TTFT 9.4 ms)* | 208–228 / 173.1 tok/s | 163.0 tok/s |
+| **8 concurrent** | **684 tok/s** | **912 tok/s** | 513 / 466 tok/s | 1,371 tok/s |
+| **32 concurrent** | **2,022 tok/s** | **2,974 tok/s** | 1,223 tok/s | 4,839 tok/s |
+| **64 concurrent** | **2,462 tok/s** | **4,407 tok/s** | 4,176 tok/s | 8,334 tok/s |
+
+**Architectural comparison:**
+
+| Capability | `llm-rs` | `llama.cpp` | `vLLM` |
+|---|---|---|---|
+| **Runtime** | Single native Rust binary (`llm`), zero Python runtime | C++ binary | Python + PyTorch + CUDA extensions |
+| **Hardware** | CUDA, Metal, x86 AVX2/AVX-512, ARM64 NEON (one binary) | CUDA, Vulkan, Metal, CPU | Primarily NVIDIA/AMD datacenter GPUs |
+| **New HF architecture onboarding** | Weight-driven native graph + automatic `torch.export` ATen IR + generic fusion | Hand-written C++ per model family | Hand-written Python per model family |
+| **Paged KV + FlashAttention + Chunked Prefill** | ✅ Yes | Partial (continuous batching, no paged flash-attn) | ✅ Yes |
+| **Whole-graph & Piecewise CUDA Graphs** | ✅ Yes (dense, SSM, DeltaNet, VLM, ATen IR) | ❌ No | ✅ Yes |
+| **OpenAI-compatible HTTP server** | ✅ Built-in (`llm serve`: auth, SSE, `/metrics`, SIGTERM) | ✅ Built-in | ✅ Built-in |
+
 ## Live-Verified Models & Benchmarks (RTX 2000 Ada Laptop GPU, 8 GB VRAM)
 
 | Model | Architecture | Format | CUDA Graph Mode | Verified Result |
