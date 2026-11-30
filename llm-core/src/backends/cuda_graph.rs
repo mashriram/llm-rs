@@ -45,12 +45,21 @@ pub(crate) fn max_blocks_bucket(used_blocks: usize) -> usize {
 
 /// Purely structural check: returns `true` iff every operator in `graph` can be
 /// safely captured inside a CUDA graph (no CPU-GPU syncs or host-side control flow).
+///
+/// Multimodal ops (`VisualEmbed`, `SpliceTensors`, `AudioEmbed`, `SpliceAudioTensors`,
+/// `DeepStackFuse`) are included because `is_cuda_graph_step` only runs on pure text
+/// decode steps where `batch.media` is empty, making all five zero-sync pass-throughs.
 pub(crate) fn graph_ops_capture_safe(graph: &ComputeGraph) -> bool {
     !graph.ops.is_empty()
         && graph.ops.iter().all(|op| {
             matches!(
                 op,
                 Operator::Embed { .. }
+                    | Operator::VisualEmbed { .. }
+                    | Operator::SpliceTensors { .. }
+                    | Operator::AudioEmbed { .. }
+                    | Operator::SpliceAudioTensors { .. }
+                    | Operator::DeepStackFuse { .. }
                     | Operator::RMSNorm { .. }
                     | Operator::LayerNorm { .. }
                     | Operator::MatMul { .. }
