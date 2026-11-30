@@ -1201,6 +1201,24 @@ pub fn load_candle_backend(
     use_vram_embeddings: bool,
     mmproj_path: Option<PathBuf>,
 ) -> anyhow::Result<(Box<dyn LlmBackend>, ModelMeta)> {
+    load_candle_backend_on_device(
+        model_path,
+        explicit_dequantize,
+        use_vram_embeddings,
+        mmproj_path,
+        0,
+    )
+}
+
+/// Load a `CandleBackend` pinned to a specific CUDA GPU ordinal (used by multi-GPU
+/// tensor-parallel serving ranks in `llm serve --tp-size N --tp-rank R`).
+pub fn load_candle_backend_on_device(
+    model_path: &Path,
+    explicit_dequantize: bool,
+    use_vram_embeddings: bool,
+    mmproj_path: Option<PathBuf>,
+    cuda_device_id: usize,
+) -> anyhow::Result<(Box<dyn LlmBackend>, ModelMeta)> {
     if !model_path.exists() {
         anyhow::bail!(
             "model file not found at {}: pass a valid --model-path",
@@ -1208,6 +1226,7 @@ pub fn load_candle_backend(
         );
     }
     let mut backend = Box::new(CandleBackend::new());
+    backend.set_cuda_device_id(cuda_device_id);
     if explicit_dequantize {
         backend.set_explicit_dequantize(true);
     }

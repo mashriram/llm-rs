@@ -4,8 +4,10 @@ use clap::Args;
 use tracing::info;
 
 use llm_scheduler::engine::ServingEngine;
+use llm_cluster::collective::CollectiveComm;
+use llm_cluster::tensor_parallel::TensorParallelConfig;
 use llm_cli::{
-    create_router_with_config, log_compiled_backend_support, load_candle_backend,
+    create_router_with_config, log_compiled_backend_support, load_candle_backend_on_device,
     resolve_tokenizer_path, AppState, ServerConfig, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_TOKENS_LIMIT,
 };
@@ -59,6 +61,23 @@ pub struct ServeArgs {
     /// Per-request generation timeout in seconds (default: 300).
     #[arg(long, default_value_t = 300)]
     pub request_timeout_secs: u64,
+
+    /// Tensor-parallel world size (number of GPUs/ranks; default: 1).
+    #[arg(long, default_value_t = 1)]
+    pub tp_size: usize,
+
+    /// Tensor-parallel rank of this server process in `0..tp_size` (default: 0).
+    #[arg(long, default_value_t = 0)]
+    pub tp_rank: usize,
+
+    /// Comma-separated `host:port` ring addresses for all `tp_size` ranks
+    /// (required when `--tp-size > 1`, e.g. `127.0.0.1:29500,127.0.0.1:29501`).
+    #[arg(long, value_delimiter = ',')]
+    pub tp_peers: Vec<SocketAddr>,
+
+    /// Explicit CUDA GPU ordinal to bind this rank to (defaults to `--tp-rank`).
+    #[arg(long)]
+    pub gpu_id: Option<usize>,
 }
 
 pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
@@ -90,12 +109,28 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         );
     }
 
-    info!("Loading weights from {}...", args.model_path);
-    let (backend, meta) = load_candle_backend(
+    let gpu_id = args.gpu_id.unwrap_or(args.tp_rank);
+    let tp_cfg = TensorParallelConfig::new(
+        args.tp_size,
+        args.tp_rank,
+        gpu_id,
+        args.tp_peers.clone(),
+    )?;
+    if tp_cfg.is_distributed() {
+        let _comm = CollectiveComm::new(tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.peers.clone())?;
+        info!(
+            "Tensor-parallel serving enabled: rank {}/{} on GPU {} (peers={:?})",
+            tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.device_id, tp_cfg.peers
+        );
+    }
+
+    info!("Loading weights from {} (gpu_id={})...", args.model_path, gpu_id);
+    let (backend, meta) = load_candle_backend_on_device(
         path,
         args.explicit_dequantize,
         args.use_vram_embeddings,
         args.mmproj_path.map(std::path::PathBuf::from),
+        gpu_id,
     )?;
     info!(
         "Weights loaded successfully. arch: {} | hidden: {} | layers: {}",

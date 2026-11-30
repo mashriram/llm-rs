@@ -36,6 +36,7 @@ pub struct FuseStats {
     pub layernorm_fused: usize,
     pub silu_fused: usize,
     pub gelu_fused: usize,
+    pub rope_fused: usize,
     pub ops_before: usize,
     pub ops_after: usize,
     /// Counts of remaining unfused ATen op targets after fusion + DCE.
@@ -279,6 +280,128 @@ fn match_silu(
     }
 }
 
+/// Match HF NeoX `rotate_half` RoPE:
+///   `add(mul(x, cos), mul(cat([neg(slice(x, dim, half, end)), slice(x, dim, 0, half)], -1|3), sin))`
+/// (in any commutative order of `add` or `mul`).
+/// Returns `Some((x, cos, sin))` so it can be fused into `aten._fused_rope_neox.default`.
+fn match_neox_rope(
+    args: &[AtenArg],
+    ops: &[Operator],
+    producer: &HashMap<String, usize>,
+) -> Option<(String, String, String)> {
+    let (Some(AtenArg::Act(lhs)), Some(AtenArg::Act(rhs))) = (args.first(), args.get(1)) else {
+        return None;
+    };
+
+    let get_mul_pair = |name: &str| -> Option<(&str, &str)> {
+        let &idx = producer.get(name)?;
+        let Operator::Aten { target, args, .. } = &ops[idx] else {
+            return None;
+        };
+        if target != "aten.mul.Tensor" {
+            return None;
+        }
+        match (args.first(), args.get(1)) {
+            (Some(AtenArg::Act(a)), Some(AtenArg::Act(b))) => Some((a.as_str(), b.as_str())),
+            _ => None,
+        }
+    };
+
+    // Check if `cat_name` is `cat([neg(slice(x, d, half, end)), slice(x, d, 0, half)], -1|3)`
+    // and return `Some(x)`.
+    let match_rotate_half = |cat_name: &str| -> Option<&str> {
+        let &c_idx = producer.get(cat_name)?;
+        let Operator::Aten { target, args, .. } = &ops[c_idx] else {
+            return None;
+        };
+        if target != "aten.cat.default" {
+            return None;
+        }
+        let dim = match args.get(1) {
+            Some(AtenArg::Int(d)) => *d,
+            _ => return None,
+        };
+        if dim != -1 && dim != 3 {
+            return None;
+        }
+        let Some(AtenArg::Acts(items)) = args.first() else {
+            return None;
+        };
+        if items.len() != 2 {
+            return None;
+        }
+        let (AtenArg::Act(neg_name), AtenArg::Act(first_half_name)) = (&items[0], &items[1]) else {
+            return None;
+        };
+        // neg(second_half)
+        let &n_idx = producer.get(neg_name.as_str())?;
+        let Operator::Aten { target: nt, args: na, .. } = &ops[n_idx] else {
+            return None;
+        };
+        if nt != "aten.neg.default" {
+            return None;
+        }
+        let Some(AtenArg::Act(second_half_name)) = na.first() else {
+            return None;
+        };
+        // slice(x, d, 0, half)
+        let parse_slice = |s_name: &str| -> Option<(&str, i64, i64, i64)> {
+            let &s_idx = producer.get(s_name)?;
+            let Operator::Aten { target: st, args: sa, .. } = &ops[s_idx] else {
+                return None;
+            };
+            if st != "aten.slice.Tensor" {
+                return None;
+            }
+            match (sa.first(), sa.get(1), sa.get(2), sa.get(3)) {
+                (
+                    Some(AtenArg::Act(src)),
+                    Some(AtenArg::Int(sd)),
+                    Some(AtenArg::Int(start)),
+                    Some(AtenArg::Int(end)),
+                ) => Some((src.as_str(), *sd, *start, *end)),
+                _ => None,
+            }
+        };
+        let (x1, d1, st1, en1) = parse_slice(first_half_name.as_str())?;
+        let (x2, d2, st2, en2) = parse_slice(second_half_name.as_str())?;
+        if x1 != x2 || d1 != d2 || (d1 != -1 && d1 != 3) {
+            return None;
+        }
+        if st1 != 0 || en1 <= 0 || st2 != en1 {
+            return None;
+        }
+        if en2 != i64::MAX && en2 != en1 * 2 {
+            return None;
+        }
+        Some(x1)
+    };
+
+    let (l0, l1) = get_mul_pair(lhs)?;
+    let (r0, r1) = get_mul_pair(rhs)?;
+
+    // Try (lhs = x * cos, rhs = rot(x) * sin) and swapped.
+    let try_match = |xc: (&str, &str), rs: (&str, &str)| -> Option<(String, String, String)> {
+        let (rot_x, sin_name) = if let Some(rx) = match_rotate_half(rs.0) {
+            (rx, rs.1)
+        } else if let Some(rx) = match_rotate_half(rs.1) {
+            (rx, rs.0)
+        } else {
+            return None;
+        };
+        let cos_name = if xc.0 == rot_x {
+            xc.1
+        } else if xc.1 == rot_x {
+            xc.0
+        } else {
+            return None;
+        };
+        Some((rot_x.to_string(), cos_name.to_string(), sin_name.to_string()))
+    };
+
+    try_match((l0, l1), (r0, r1)).or_else(|| try_match((r0, r1), (l0, l1)))
+}
+
 /// If `name` is produced by `aten.view.default(x3d, [SYM_SEQ_LEN, k])` (2D flatten
 /// of `[1, S, K]` -> `[S, K]`), return `Some(x3d)` so `Operator::MatMul` can consume
 /// the 3D tensor directly without redundant view ops.
@@ -441,6 +564,27 @@ fn fuse_causal_lm_with_head_dim(
                 }
             }
 
+            // 1c-bis. Fuse native `aten.rms_norm.default(Act(x), _shape, Weight(w), [Float(eps)])`
+            //         -> `Operator::RMSNorm` (PyTorch 2.4+ F.rms_norm)
+            if target == "aten.rms_norm.default" && outputs.len() == 1 {
+                if let (Some(AtenArg::Act(x)), Some(AtenArg::Weight(w))) =
+                    (args.first(), args.get(2))
+                {
+                    let eps = match args.get(3) {
+                        Some(AtenArg::Float(e)) => *e as f32,
+                        _ => 1e-6,
+                    };
+                    fused_ops.push(Operator::RMSNorm {
+                        input: x.clone(),
+                        weight: w.clone(),
+                        eps,
+                        output: outputs[0].clone(),
+                    });
+                    stats.rmsnorm_fused += 1;
+                    continue;
+                }
+            }
+
             // 1d. Fuse native `aten.silu.default` / `aten.gelu.default` -> `Operator::Activation`
             if target == "aten.silu.default" && outputs.len() == 1 {
                 if let Some(AtenArg::Act(x)) = args.first() {
@@ -550,8 +694,19 @@ fn fuse_causal_lm_with_head_dim(
                 }
             }
 
-            // 3e. Lower pure tensor-tensor `aten.add.Tensor(Act(a), Act(b))` (alpha=1) -> `Operator::Add`
+            // 3e. Fuse HF NeoX `rotate_half` RoPE (`add(mul(x, cos), mul(rotate_half(x), sin))`)
+            //     -> single `aten._fused_rope_neox.default(x, cos, sin)` kernel, otherwise lower
+            //     pure tensor-tensor `aten.add.Tensor(Act(a), Act(b))` -> `Operator::Add`.
             if target == "aten.add.Tensor" && outputs.len() == 1 {
+                if let Some((x, cos, sin)) = match_neox_rope(args, &orig_ops, &producer) {
+                    fused_ops.push(aten_op(
+                        "aten._fused_rope_neox.default",
+                        vec![AtenArg::Act(x), AtenArg::Act(cos), AtenArg::Act(sin)],
+                        outputs[0].clone(),
+                    ));
+                    stats.rope_fused += 1;
+                    continue;
+                }
                 if let (Some(AtenArg::Act(lhs)), Some(AtenArg::Act(rhs))) =
                     (args.first(), args.get(1))
                 {
@@ -865,5 +1020,68 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "fused vs unfused ATen mismatch: max_diff={max_diff} ref={ref_out:?} fused={fused_out:?}");
+    }
+
+    #[test]
+    fn fuses_neox_rotate_half_rope_numerically_equivalent() {
+        use candle_core::{Device, Tensor, D};
+
+        let dev = Device::Cpu;
+        let x = Tensor::arange(1f32, 25., &dev).unwrap().reshape((1, 2, 3, 4)).unwrap();
+        let freqs = Tensor::new(&[0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6], &dev).unwrap().reshape((1, 1, 3, 2)).unwrap();
+        let cos = Tensor::cat(&[&freqs.cos().unwrap(), &freqs.cos().unwrap()], D::Minus1).unwrap();
+        let sin = Tensor::cat(&[&freqs.sin().unwrap(), &freqs.sin().unwrap()], D::Minus1).unwrap();
+
+        let mut g = ComputeGraph::new();
+        g.add_op(aten_op("aten.mul.Tensor", vec![AtenArg::Act("x".into()), AtenArg::Act("cos".into())], "m1".into()));
+        g.add_op(aten_op("aten.slice.Tensor", vec![AtenArg::Act("x".into()), AtenArg::Int(3), AtenArg::Int(0), AtenArg::Int(2)], "s1".into()));
+        g.add_op(aten_op("aten.slice.Tensor", vec![AtenArg::Act("x".into()), AtenArg::Int(3), AtenArg::Int(2), AtenArg::Int(i64::MAX)], "s2".into()));
+        g.add_op(aten_op("aten.neg.default", vec![AtenArg::Act("s2".into())], "neg".into()));
+        g.add_op(aten_op("aten.cat.default", vec![AtenArg::Acts(vec![AtenArg::Act("neg".into()), AtenArg::Act("s1".into())]), AtenArg::Int(-1)], "rot".into()));
+        g.add_op(aten_op("aten.mul.Tensor", vec![AtenArg::Act("rot".into()), AtenArg::Act("sin".into())], "m2".into()));
+        g.add_op(aten_op("aten.add.Tensor", vec![AtenArg::Act("m1".into()), AtenArg::Act("m2".into())], "logits".into()));
+
+        let mut ir = GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "rope_test".into(),
+            task: "causal_lm".into(),
+            inputs: vec!["x".into(), "cos".into(), "sin".into()],
+            outputs: vec!["logits".into()],
+            meta: Default::default(),
+            graph: g,
+        };
+
+        // Run unfused reference
+        let mut ref_acts = HashMap::new();
+        ref_acts.insert("x".into(), x.clone());
+        ref_acts.insert("cos".into(), cos.clone());
+        ref_acts.insert("sin".into(), sin.clone());
+        for op in &ir.graph.ops {
+            if let Operator::Aten { target, args, kwargs, outputs } = op {
+                crate::backends::aten::execute(target, args, kwargs, outputs, &mut ref_acts, &dev, 3, |_| {
+                    anyhow::bail!("unexpected weight")
+                }).unwrap();
+            }
+        }
+        let ref_out: Vec<f32> = ref_acts.get("logits").unwrap().flatten_all().unwrap().to_vec1().unwrap();
+
+        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 4);
+        assert_eq!(stats.rope_fused, 1);
+        assert_eq!(stats.ops_after, 1, "7-op rotate_half chain should fuse to 1 op");
+
+        let mut fused_acts = HashMap::new();
+        fused_acts.insert("x".into(), x);
+        fused_acts.insert("cos".into(), cos);
+        fused_acts.insert("sin".into(), sin);
+        for op in &ir.graph.ops {
+            if let Operator::Aten { target, args, kwargs, outputs } = op {
+                crate::backends::aten::execute(target, args, kwargs, outputs, &mut fused_acts, &dev, 3, |_| {
+                    anyhow::bail!("unexpected weight")
+                }).unwrap();
+            }
+        }
+        let fused_out: Vec<f32> = fused_acts.get("logits").unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let max_diff = ref_out.iter().zip(fused_out.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "fused RoPE mismatch: max_diff={max_diff}");
     }
 }

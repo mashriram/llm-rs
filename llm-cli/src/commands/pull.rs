@@ -438,6 +438,7 @@ fn sanitize_dirname(name: &str) -> String {
 fn print_hardware_summary(profile: &HardwareProfile) {
     let (label, free) = match profile.backend {
         BackendChoice::Cpu => ("System RAM", profile.system_ram_free_bytes),
+        BackendChoice::Vulkan => ("System/GPU Memory", profile.gpu_vram_free_bytes.unwrap_or(profile.system_ram_free_bytes)),
         BackendChoice::Cuda => ("Free VRAM", profile.gpu_vram_free_bytes.unwrap_or(profile.system_ram_free_bytes)),
         BackendChoice::Metal => ("Free Unified Memory", profile.gpu_vram_free_bytes.unwrap_or(profile.system_ram_free_bytes)),
     };

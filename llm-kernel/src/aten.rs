@@ -1047,6 +1047,50 @@ where
             let x = c.t(0, "self")?;
             single(x)
         }
+        "_fused_rope_neox" => {
+            // Fused NeoX half-split rotary embedding:
+            //   out = x * cos + cat([-x[..., D/2:], x[..., :D/2]], -1) * sin
+            // Uses Candle's fused rotary_emb::rope kernel (single CUDA kernel on GPU)
+            // when `x` is 4D [B, H, T, D] and `cos`/`sin` have matching [B, 1, T, D] layout.
+            let x = c.t(0, "x")?;
+            let cos = c.t(1, "cos")?;
+            let sin = c.t(2, "sin")?;
+            let fallback = |x: &Tensor, cos: &Tensor, sin: &Tensor| -> Result<Tensor> {
+                let d = x.dim(D::Minus1)?;
+                let half = d / 2;
+                let x1 = x.narrow(D::Minus1, 0, half)?;
+                let x2 = x.narrow(D::Minus1, half, d - half)?;
+                let rot = Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)?;
+                let dt = promote(promote(x.dtype(), cos.dtype()), sin.dtype());
+                let xd = x.to_dtype(dt)?;
+                let rd = rot.to_dtype(dt)?;
+                let cd = cos.to_dtype(dt)?;
+                let sd = sin.to_dtype(dt)?;
+                Ok(xd.broadcast_mul(&cd)?.broadcast_add(&rd.broadcast_mul(&sd)?)?)
+            };
+            if x.rank() == 4 {
+                let (b, _h, t, d) = x.dims4()?;
+                let half = d / 2;
+                if d % 2 == 0
+                    && cos.dim(D::Minus1)? == d
+                    && sin.dim(D::Minus1)? == d
+                    && cos.elem_count() == b * t * d
+                    && sin.elem_count() == b * t * d
+                {
+                    let c_half = cos.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
+                    let s_half = sin.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
+                    let c_half = if b == 1 { c_half.squeeze(0)? } else { c_half };
+                    let s_half = if b == 1 { s_half.squeeze(0)? } else { s_half };
+                    let c_half = c_half.to_dtype(x.dtype())?.contiguous()?;
+                    let s_half = s_half.to_dtype(x.dtype())?.contiguous()?;
+                    single(candle_nn::rotary_emb::rope(&x.contiguous()?, &c_half, &s_half)?)
+                } else {
+                    single(fallback(&x, &cos, &sin)?)
+                }
+            } else {
+                single(fallback(&x, &cos, &sin)?)
+            }
+        }
         _ => bail!("aten op `{target}` is not implemented in llm-rs's ATen executor"),
     };
 
@@ -1105,6 +1149,28 @@ mod tests {
         assert_eq!(o.len(), 3);
         let y = o[0].to_vec2::<f32>()?;
         assert!((y[0][0] + 1.0).abs() < 1e-4 && (y[0][1] - 1.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn fused_rope_neox_matches_rotate_half() -> Result<()> {
+        // [B=1, H=2, T=3, D=4]
+        let x = Tensor::arange(1f32, 25., &Device::Cpu)?.reshape((1, 2, 3, 4))?;
+        let freqs = Tensor::new(&[0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6], &Device::Cpu)?.reshape((1, 1, 3, 2))?;
+        let cos = Tensor::cat(&[&freqs.cos()?, &freqs.cos()?], D::Minus1)?;
+        let sin = Tensor::cat(&[&freqs.sin()?, &freqs.sin()?], D::Minus1)?;
+        let out = run(
+            "aten._fused_rope_neox.default",
+            vec![AtenArg::Act("x".into()), AtenArg::Act("cos".into()), AtenArg::Act("sin".into())],
+            &[("x", x.clone()), ("cos", cos.clone()), ("sin", sin.clone())],
+            1,
+        )?;
+        let x1 = x.narrow(D::Minus1, 0, 2)?;
+        let x2 = x.narrow(D::Minus1, 2, 2)?;
+        let rot = Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)?;
+        let expected = (x.broadcast_mul(&cos)? + rot.broadcast_mul(&sin)?)?;
+        let max_diff = (out[0].clone() - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(max_diff < 1e-5, "max_diff={max_diff}");
         Ok(())
     }
 

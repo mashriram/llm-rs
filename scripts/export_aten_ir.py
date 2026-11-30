@@ -439,12 +439,29 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         _fail(f"no .safetensors weight files found in {model_dir}")
 
     print(f"loading HF CausalLM from {model_dir} ({len(reuse_keys)} checkpoint tensors)...")
-    model = transformers.AutoModelForCausalLM.from_pretrained(
-        model_dir,
-        dtype=torch.float32,
-        attn_implementation="sdpa",
-        low_cpu_mem_usage=True,
-    ).eval()
+    try:
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=torch.float32,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+        ).eval()
+    except ValueError as e:
+        if "scaled_dot_product_attention" not in str(e):
+            raise
+        print("  note: a multimodal sub-tower rejected SDPA; loading eager and enabling SDPA on text_config...")
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=torch.float32,
+            attn_implementation="eager",
+            low_cpu_mem_usage=True,
+        ).eval()
+        for sub in (
+            getattr(model.config, "text_config", None),
+            getattr(getattr(getattr(model, "model", None), "language_model", None), "config", None),
+        ):
+            if sub is not None and hasattr(sub, "_attn_implementation"):
+                sub._attn_implementation = "sdpa"
 
     class CausalLmWrapper(torch.nn.Module):
         def __init__(self, inner):

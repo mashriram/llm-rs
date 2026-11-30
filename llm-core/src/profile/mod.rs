@@ -25,6 +25,7 @@ use sysinfo::System;
 pub enum BackendChoice {
     Cuda,
     Metal,
+    Vulkan,
     Cpu,
 }
 
@@ -168,6 +169,9 @@ impl HardwareProfile {
                 total as f64 / 1024.0 / 1024.0,
                 free as f64 / 1024.0 / 1024.0
             );
+        } else if let Some(vk) = llm_kernel::VulkanContext::detect_adapter() {
+            backend = BackendChoice::Vulkan;
+            info!("GPU: {} ({}, vendor 0x{:04x}) via Vulkan/WGSL", vk.name, vk.backend, vk.vendor);
         } else {
             info!("Running on CPU.");
         }
@@ -194,16 +198,37 @@ impl HardwareProfile {
             return Ok(BackendChoice::Cpu);
         }
 
+        if !matches!(std::env::var("LLM_FORCE_VULKAN").as_deref(), Err(_) | Ok("") | Ok("0") | Ok("false")) {
+            if let Some(vk) = llm_kernel::VulkanContext::detect_adapter() {
+                info!("LLM_FORCE_VULKAN is set → forcing Vulkan GPU ({}).", vk.name);
+                return Ok(BackendChoice::Vulkan);
+            }
+            warn!("LLM_FORCE_VULKAN is set but no Vulkan adapter was detected (was llm-rs built with --features vulkan?).");
+        }
+
         // 15% headroom for KV cache growth and fragmentation.
         let required = (estimated_bytes as f64 * 1.15) as u64;
 
+        let force_cuda = !matches!(
+            std::env::var("LLM_FORCE_CUDA").as_deref(),
+            Err(_) | Ok("") | Ok("0") | Ok("false")
+        );
+
         if self.backend == BackendChoice::Cuda || self.backend == BackendChoice::Metal {
             if let Some(free_bytes) = self.gpu_vram_free_bytes {
-                if required < free_bytes {
-                    info!(
-                        "Model: {:.2} MB (with 15% headroom: {:.2} MB). Free VRAM/Unified Memory: {:.2} MB. → {:?}.",
-                        mb(estimated_bytes), mb(required), mb(free_bytes), self.backend
-                    );
+                if required < free_bytes || (force_cuda && self.backend == BackendChoice::Cuda) {
+                    if required >= free_bytes {
+                        warn!(
+                            "Model: {:.2} MB (with 15% headroom: {:.2} MB) exceeds free VRAM ({:.2} MB), \
+                             but LLM_FORCE_CUDA is set → using hybrid GPU + host layer streaming.",
+                            mb(estimated_bytes), mb(required), mb(free_bytes)
+                        );
+                    } else {
+                        info!(
+                            "Model: {:.2} MB (with 15% headroom: {:.2} MB). Free VRAM/Unified Memory: {:.2} MB. → {:?}.",
+                            mb(estimated_bytes), mb(required), mb(free_bytes), self.backend
+                        );
+                    }
                     return Ok(self.backend);
                 }
                 warn!(
@@ -222,6 +247,10 @@ impl HardwareProfile {
             ));
         }
 
+        if self.backend == BackendChoice::Vulkan {
+            return Ok(BackendChoice::Vulkan);
+        }
+
         Ok(BackendChoice::Cpu)
     }
 
@@ -233,7 +262,7 @@ impl HardwareProfile {
                 .map_err(|e| format!("CUDA device 0 init failed: {e}")),
             BackendChoice::Metal => candle_core::Device::new_metal(0)
                 .map_err(|e| format!("Metal device 0 init failed: {e}")),
-            BackendChoice::Cpu => Ok(candle_core::Device::Cpu),
+            BackendChoice::Vulkan | BackendChoice::Cpu => Ok(candle_core::Device::Cpu),
         }
     }
 }

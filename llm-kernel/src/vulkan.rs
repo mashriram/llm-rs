@@ -446,6 +446,22 @@ mod imp {
                 "Vulkan backend was not compiled in; rebuild with `--features vulkan`"
             ))
         }
+
+        pub fn matmul(&self, _a: &[f32], _b: &[f32], _m: usize, _k: usize, _n: usize) -> Result<Vec<f32>> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
+
+        pub fn rmsnorm(&self, _x: &[f32], _w: &[f32], _rows: usize, _cols: usize, _eps: f32) -> Result<Vec<f32>> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
+
+        pub fn silu(&self, _x: &[f32]) -> Result<Vec<f32>> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
+
+        pub fn softmax(&self, _x: &[f32], _rows: usize, _cols: usize) -> Result<Vec<f32>> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 pub mod candle;
+pub mod vulkan_backend;
 pub mod vision;
 pub mod audio;
 pub mod aten;

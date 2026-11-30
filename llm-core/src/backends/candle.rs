@@ -452,6 +452,11 @@ pub struct CandleBackend {
     /// Fixed-address GPU state pools for `Mamba2` and `GatedDeltaNet` layers
     /// (indexed by sequence slot, 100% CUDA-graph capture-safe).
     ssm_pool: Mutex<crate::backends::ssm_pool::SsmStatePool>,
+    /// Optional Vulkan/WGSL compute context (`llm-kernel::VulkanContext`) for
+    /// portable GPU execution on AMD, Intel, Qualcomm, and NVIDIA Vulkan ICDs.
+    vulkan: Option<std::sync::Arc<llm_kernel::VulkanContext>>,
+    /// CUDA device ordinal for multi-GPU / tensor-parallel serving (default: 0).
+    cuda_device_id: usize,
 }
 
 
@@ -528,7 +533,22 @@ impl CandleBackend {
             rope_dim: None,
             use_neox_rope: false,
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
+            vulkan: None,
+            cuda_device_id: 0,
         }
+    }
+
+    /// Select the CUDA GPU ordinal this backend will bind to (used by multi-GPU TP ranks).
+    pub fn set_cuda_device_id(&mut self, device_id: usize) {
+        self.cuda_device_id = device_id;
+    }
+
+    /// Construct a backend bound to a `llm_kernel::VulkanContext` for portable
+    /// Vulkan/WGSL GPU compute (`VulkanBackend` delegates here).
+    pub fn new_vulkan(vk: std::sync::Arc<llm_kernel::VulkanContext>) -> Self {
+        let mut s = Self::new();
+        s.vulkan = Some(vk);
+        s
     }
 
     /// Execute any declarative `GraphIr` (e.g. exported from HF/PyTorch for
@@ -697,7 +717,7 @@ impl CandleBackend {
                 d
             }
             crate::profile::BackendChoice::Metal => Device::new_metal(0)?,
-            crate::profile::BackendChoice::Cpu => Device::Cpu,
+            crate::profile::BackendChoice::Vulkan | crate::profile::BackendChoice::Cpu => Device::Cpu,
         };
         self.device = dev.clone();
         self.compute_dtype = DType::F32;
@@ -1050,7 +1070,7 @@ impl LlmBackend for CandleBackend {
         let allow_cpu_fallback = std::env::var("LLM_ALLOW_CPU_FALLBACK").is_ok();
         let dev = match target_backend {
             crate::profile::BackendChoice::Cuda => {
-                match Device::new_cuda_with_stream(0) {
+                match Device::new_cuda_with_stream(self.cuda_device_id) {
                     Ok(d) => {
                         #[cfg(feature = "cuda")]
                         if let Device::Cuda(cd) = &d {
@@ -1094,6 +1114,17 @@ impl LlmBackend for CandleBackend {
                         ));
                     }
                 }
+            }
+            crate::profile::BackendChoice::Vulkan => {
+                if self.vulkan.is_none() {
+                    let vk = std::sync::Arc::new(llm_kernel::VulkanContext::try_new()?);
+                    println!(
+                        "  [vulkan] executing compute kernels on '{}' ({})",
+                        vk.info.name, vk.info.backend
+                    );
+                    self.vulkan = Some(vk);
+                }
+                Device::Cpu
             }
             crate::profile::BackendChoice::Cpu => Device::Cpu,
         };
@@ -1860,7 +1891,13 @@ impl LlmBackend for CandleBackend {
                 }
             }
 
-            if raw_tensors.keys().any(|k| k.starts_with("model.language_model.")) {
+            let will_use_aten_ir = model_dir.join("graph.ir.json").exists()
+                || matches!(
+                    std::env::var("LLM_USE_ATEN_IR").as_deref(),
+                    Ok("1") | Ok("true") | Ok("yes")
+                );
+
+            if !will_use_aten_ir && raw_tensors.keys().any(|k| k.starts_with("model.language_model.")) {
                 let renamed: Vec<(String, String)> = raw_tensors.keys()
                     .filter(|k| k.starts_with("model.language_model."))
                     .map(|k| (k.clone(), format!("model.{}", k.strip_prefix("model.language_model.").unwrap())))
@@ -1888,7 +1925,7 @@ impl LlmBackend for CandleBackend {
             // `AudioEncoder` already load and filter them independently by
             // their own prefix conventions (confirmed working against this
             // same checkpoint).
-            if raw_tensors.keys().any(|k| k.starts_with("language_model.")) {
+            if !will_use_aten_ir && raw_tensors.keys().any(|k| k.starts_with("language_model.")) {
                 let renamed: Vec<(String, String)> = raw_tensors.keys()
                     .filter(|k| k.starts_with("language_model."))
                     .map(|k| (k.clone(), k.strip_prefix("language_model.").unwrap().to_string()))
@@ -2278,9 +2315,10 @@ impl LlmBackend for CandleBackend {
                     .flat_map(|t| [t.to_string(), t.trim_end_matches("_text").to_string()])
                     .collect()
             }).unwrap_or_default();
-            let zero_centered_norms = declared_types
-                .iter()
-                .any(|t| crate::model::norm_conventions::ONE_PLUS_WEIGHT_NORM_MODEL_TYPES.contains(&t.as_str()));
+            let zero_centered_norms = !will_use_aten_ir
+                && declared_types
+                    .iter()
+                    .any(|t| crate::model::norm_conventions::ONE_PLUS_WEIGHT_NORM_MODEL_TYPES.contains(&t.as_str()));
             if zero_centered_norms {
                 tracing::info!("Detected zero-centered RMSNorm weights from layer 0 stats; baking +1.0 offset once at load time.");
                 for (name, tensor) in cpu_tensors.iter_mut() {
@@ -2455,8 +2493,8 @@ impl LlmBackend for CandleBackend {
             let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
-                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
-                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.layernorm_fused, stats.silu_fused, stats.gelu_fused, stats.embed_fused
+                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} RoPE, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
+                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.rope_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.layernorm_fused, stats.silu_fused, stats.gelu_fused, stats.embed_fused
                 );
                 if std::env::var_os("LLM_ATEN_FUSE_REPORT").is_some() && !stats.unfused_aten_counts.is_empty() {
                     println!("  [aten-ir] remaining unfused ATen ops: {:?}", stats.unfused_aten_counts);
@@ -3255,7 +3293,11 @@ impl LlmBackend for CandleBackend {
                             w
                         }
                     };
-                    let out = RmsNorm::new(w_t, *eps as f64, false).forward(&in_t)?;
+                    let out = if let Some(ref vk) = self.vulkan {
+                        crate::backends::vulkan_backend::vulkan_rmsnorm(vk, &in_t, &w_t, *eps)?
+                    } else {
+                        RmsNorm::new(w_t, *eps as f64, false).forward(&in_t)?
+                    };
                     ctx.insert(output.clone(), out);
                 }
                 Operator::MatMul { input, weight, bias, output } => {
@@ -3383,7 +3425,9 @@ impl LlmBackend for CandleBackend {
                         };
 
                         let rank_in = in_t_aligned.rank();
-                        let res = if rank_in == 3 {
+                        let res = if let Some(ref vk) = self.vulkan {
+                            crate::backends::vulkan_backend::vulkan_matmul(vk, &in_t_aligned, &w_t_final)?
+                        } else if rank_in == 3 {
                             let (b, m, k) = in_t_aligned.dims3()?;
                             let in_t_2d = in_t_aligned.reshape((b * m, k))?;
                             let res_2d = in_t_2d.matmul(&w_t_final)?;
@@ -3951,7 +3995,13 @@ impl LlmBackend for CandleBackend {
                 Operator::Activation { input, output, act } => {
                     let in_t = ctx.get(input)?;
                     let out = match act {
-                        HiddenAct::SiLU => candle_nn::ops::silu(&in_t)?,
+                        HiddenAct::SiLU => {
+                            if let Some(ref vk) = self.vulkan {
+                                crate::backends::vulkan_backend::vulkan_silu(vk, &in_t)?
+                            } else {
+                                candle_nn::ops::silu(&in_t)?
+                            }
+                        }
                         HiddenAct::GeLU => in_t.gelu()?,
                         HiddenAct::ReLU2 => in_t.relu()?.sqr()?,
                     };
