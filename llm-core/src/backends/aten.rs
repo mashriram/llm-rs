@@ -190,7 +190,17 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     Ok(out)
 }
 
+/// Sentinel integer emitted by `scripts/export_aten_ir.py text` for the dynamic
+/// sequence-length dimension (`input_ids.dim(1)`), resolved at runtime with zero GPU sync.
+pub const SYM_SEQ_LEN: i64 = -1000001;
+
 fn scalar_like(v: f64, like: &Tensor) -> Result<Tensor> {
+    if matches!(like.device(), Device::Cuda(_)) && is_float(like.dtype()) {
+        // Pure on-GPU scalar creation (zero H2D copy, 100% CUDA-graph capture-safe).
+        return Ok(Tensor::ones((), DType::F32, like.device())?
+            .affine(v, 0.0)?
+            .to_dtype(like.dtype())?);
+    }
     Ok(Tensor::new(&[v], &Device::Cpu)?.to_dtype(like.dtype())?.to_device(like.device())?.reshape(())?)
 }
 
@@ -279,6 +289,7 @@ fn as_u8(x: Tensor) -> Result<Tensor> {
 }
 
 /// Execute one ATen op, writing its result(s) into `tensors`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute<FW>(
     target: &str,
     args: &[AtenArg],
@@ -286,14 +297,17 @@ pub(crate) fn execute<FW>(
     outputs: &[String],
     tensors: &mut HashMap<String, Tensor>,
     device: &Device,
+    sym_seq_len: usize,
     mut get_weight: FW,
 ) -> Result<()>
 where
     FW: FnMut(&str) -> Result<Tensor>,
 {
+    let sym_seq_len = sym_seq_len as i64;
     fn resolve<FW: FnMut(&str) -> Result<Tensor>>(
         a: &AtenArg,
         tensors: &HashMap<String, Tensor>,
+        sym_seq_len: i64,
         gw: &mut FW,
     ) -> Result<V> {
         Ok(match a {
@@ -301,7 +315,7 @@ where
             AtenArg::Weight(n) => V::T(gw(n)?),
             AtenArg::Acts(v) => V::Ts(
                 v.iter()
-                    .map(|x| match resolve(x, tensors, gw)? {
+                    .map(|x| match resolve(x, tensors, sym_seq_len, gw)? {
                         V::T(t) => Ok(t),
                         o => Err(anyhow!("aten: tensor list holds {o:?}")),
                     })
@@ -311,15 +325,19 @@ where
                 v.iter()
                     .map(|x| match x {
                         None => Ok(None),
-                        Some(x) => match resolve(x, tensors, gw)? {
+                        Some(x) => match resolve(x, tensors, sym_seq_len, gw)? {
                             V::T(t) => Ok(Some(t)),
                             o => Err(anyhow!("aten: tensor list holds {o:?}")),
                         },
                     })
                     .collect::<Result<_>>()?,
             ),
-            AtenArg::Int(i) => V::I(*i),
-            AtenArg::Ints(v) => V::Is(v.clone()),
+            AtenArg::Int(i) => V::I(if *i == SYM_SEQ_LEN { sym_seq_len } else { *i }),
+            AtenArg::Ints(v) => V::Is(
+                v.iter()
+                    .map(|&x| if x == SYM_SEQ_LEN { sym_seq_len } else { x })
+                    .collect(),
+            ),
             AtenArg::Float(f) => V::F(*f),
             AtenArg::Floats(v) => V::Fs(v.clone()),
             AtenArg::Bool(b) => V::B(*b),
@@ -331,10 +349,13 @@ where
     }
     let c = Call {
         target,
-        args: args.iter().map(|a| resolve(a, tensors, &mut get_weight)).collect::<Result<_>>()?,
+        args: args
+            .iter()
+            .map(|a| resolve(a, tensors, sym_seq_len, &mut get_weight))
+            .collect::<Result<_>>()?,
         kwargs: kwargs
             .iter()
-            .map(|(k, a)| Ok((k.as_str(), resolve(a, tensors, &mut get_weight)?)))
+            .map(|(k, a)| Ok((k.as_str(), resolve(a, tensors, sym_seq_len, &mut get_weight)?)))
             .collect::<Result<_>>()?,
     };
     let op = target.strip_prefix("aten.").unwrap_or(target);
@@ -980,7 +1001,7 @@ mod tests {
     fn run(target: &str, args: Vec<AtenArg>, inputs: &[(&str, Tensor)], n_out: usize) -> Result<Vec<Tensor>> {
         let mut map: HashMap<String, Tensor> = inputs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
         let outs: Vec<String> = (0..n_out).map(|i| format!("o{i}")).collect();
-        execute(target, &args, &BTreeMap::new(), &outs, &mut map, &Device::Cpu, |w| Err(anyhow!("no weight {w}")))?;
+        execute(target, &args, &BTreeMap::new(), &outs, &mut map, &Device::Cpu, 1, |w| Err(anyhow!("no weight {w}")))?;
         Ok(outs.iter().map(|o| map[o].clone()).collect())
     }
 
@@ -1087,14 +1108,18 @@ pub fn run_graph(
         }
     }
     let keep: std::collections::HashSet<&String> = ir.outputs.iter().collect();
-    let mut acts = inputs;
-    for (i, op) in ir.graph.ops.iter().enumerate() {
-        let crate::graph::Operator::Aten { target, args, kwargs, outputs } = op else {
-            bail!("run_graph: non-ATen op {op:?}");
-        };
-        execute(target, args, kwargs, outputs, &mut acts, device, |w| {
-            weights.get(w).cloned().ok_or_else(|| anyhow!("graph weight `{w}` missing"))
-        })
+        let sym_seq_len = inputs
+            .get("input_ids")
+            .and_then(|t| t.dims().last().copied())
+            .unwrap_or(1);
+        let mut acts = inputs;
+        for (i, op) in ir.graph.ops.iter().enumerate() {
+            let crate::graph::Operator::Aten { target, args, kwargs, outputs } = op else {
+                bail!("run_graph: non-ATen op {op:?}");
+            };
+            execute(target, args, kwargs, outputs, &mut acts, device, sym_seq_len, |w| {
+                weights.get(w).cloned().ok_or_else(|| anyhow!("graph weight `{w}` missing"))
+            })
         .map_err(|e| anyhow!("op #{i} {target}: {e}"))?;
         for n in op.input_names() {
             if last_use.get(&n) == Some(&i) && !keep.contains(&n) {

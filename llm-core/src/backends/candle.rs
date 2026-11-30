@@ -566,8 +566,12 @@ impl CandleBackend {
         for op in &ir.graph.ops {
             if let Operator::Aten { target, args, kwargs, outputs } = op {
                 let dev = self.device.clone();
+                let seq_len = activations
+                    .get("input_ids")
+                    .and_then(|t| t.dims().last().copied())
+                    .unwrap_or(1);
                 crate::backends::aten::execute(
-                    target, args, kwargs, outputs, &mut activations, &dev,
+                    target, args, kwargs, outputs, &mut activations, &dev, seq_len,
                     |w| Ok(self.get_weight(w, &mut local_cache)?.to_device(&dev)?),
                 )?;
                 continue;
@@ -2385,23 +2389,102 @@ impl LlmBackend for CandleBackend {
             self.qmatmul_cache.lock().extend(packed_qmatmuls);
         }
         // Check for a declarative Graph IR sidecar (`graph.ir.json`) exported from
-        // HF/PyTorch/ONNX before falling back to weight-name scanning + build_graph.
-        // This allows any novel architecture (TimesFM, Diffusion, custom HF models)
-        // to run natively without per-model Rust graph-builder code.
+        // HF/PyTorch/ONNX, or automatically export via `scripts/export_aten_ir.py text`
+        // when `LLM_USE_ATEN_IR=1` or when native `scan_tensors` does not recognize a
+        // novel HF architecture. Any ATen `causal_lm` graph is fused into our native
+        // `PagedAttention` + `MatMul` + `Embed` ops with zero per-model Rust code.
         let ir_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
         let ir_path = ir_dir.join(crate::graph::GRAPH_IR_FILENAME);
-        let graph = if ir_path.exists() {
-            let ir = crate::graph::GraphIr::from_file(&ir_path)?;
+        let force_aten_ir = matches!(
+            std::env::var("LLM_USE_ATEN_IR").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+        );
+
+        let try_auto_export_aten = |model_dir: &Path| -> Result<()> {
+            let script = Path::new("scripts/export_aten_ir.py");
+            if !script.exists() {
+                return Err(anyhow!(
+                    "cannot auto-export HF ATen IR: {} not found; run `python scripts/export_aten_ir.py text --model {}`",
+                    script.display(),
+                    model_dir.display()
+                ));
+            }
+            let python = if Path::new(".venv/bin/python").exists() {
+                ".venv/bin/python"
+            } else {
+                "python3"
+            };
+            println!(
+                "  [aten-ir] exporting universal HF graph via `{python} scripts/export_aten_ir.py text --model {}`...",
+                model_dir.display()
+            );
+            let status = std::process::Command::new(python)
+                .arg(script)
+                .arg("text")
+                .arg("--model")
+                .arg(model_dir)
+                .status()
+                .map_err(|e| anyhow!("failed to spawn {python} for ATen IR export: {e}"))?;
+            if !status.success() {
+                return Err(anyhow!(
+                    "ATen IR export failed (exit status: {status}) for {}",
+                    model_dir.display()
+                ));
+            }
+            Ok(())
+        };
+
+        if force_aten_ir && !ir_path.exists() && !is_gguf && path.is_dir() {
+            try_auto_export_aten(path)?;
+        }
+
+        let load_and_fuse_ir = |ir_file: &Path,
+                                weights_map: &mut HashMap<String, Tensor>,
+                                dev: &Device,
+                                meta_ref: &ModelMeta|
+         -> Result<ComputeGraph> {
+            let consts_path = ir_file.with_file_name("graph.ir.constants.safetensors");
+            if consts_path.exists() {
+                let consts = crate::loader::safetensors::load_filtered(&consts_path, dev, |_| true)
+                    .map_err(|e| anyhow!("loading IR constants {}: {e}", consts_path.display()))?;
+                for (k, v) in consts {
+                    weights_map.insert(k, v);
+                }
+            }
+            let mut ir = crate::graph::GraphIr::from_file(ir_file)?;
+            let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
+            if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
+                println!(
+                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} MatMul, {} RMSNorm, {} SiLU, {} Embed)",
+                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.silu_fused, stats.embed_fused
+                );
+            }
             tracing::info!(
                 "Loaded declarative Graph IR from {} (model_type='{}', task='{}', {} operators)",
-                ir_path.display(), ir.model_type, ir.task, ir.graph.ops.len()
+                ir_file.display(), ir.model_type, ir.task, ir.graph.ops.len()
             );
-            ir.graph
+            Ok(ir.graph)
+        };
+
+        let graph = if ir_path.exists() {
+            load_and_fuse_ir(&ir_path, &mut self.weights, &self.device, &meta)?
         } else {
-            let group = scan_tensors(&names)?;
-            let g = build_graph(&meta, &group);
-            tracing::info!("Compute graph built: {} operators", g.ops.len());
-            g
+            match scan_tensors(&names) {
+                Ok(group) => {
+                    let g = build_graph(&meta, &group);
+                    tracing::info!("Compute graph built: {} operators", g.ops.len());
+                    g
+                }
+                Err(scan_err) if !is_gguf && path.is_dir() => {
+                    tracing::warn!(
+                        "Native graph scanner did not recognize {} ({scan_err}); falling back to universal HF ATen IR export",
+                        path.display()
+                    );
+                    try_auto_export_aten(path)?;
+                    load_and_fuse_ir(&ir_path, &mut self.weights, &self.device, &meta)?
+                }
+                Err(scan_err) => return Err(scan_err),
+            }
         };
 
         // Pre-transpose dense MatMul weights ONCE here, at load time, instead of
@@ -3080,6 +3163,11 @@ impl LlmBackend for CandleBackend {
         };
         let has_dump = dump_acts.is_some();
 
+        let graph_needs_position_ids = graph
+            .ops
+            .iter()
+            .any(|o| matches!(o, Operator::Aten { .. }));
+
         // Shared op-range runner used by eager prefill/decode, whole-graph CUDA capture,
         // and piecewise/segmented CUDA capture.
         let mut run_op_range = |ctx: &mut ExecContext,
@@ -3088,6 +3176,23 @@ impl LlmBackend for CandleBackend {
                                 paged_step: Option<&flash_paged::PagedStep>,
                                 decode_seq_slots: Option<&Tensor>|
          -> Result<()> {
+            if graph_needs_position_ids && !ctx.activations_mut().contains_key("position_ids") {
+                let pos_t = if let Some(pos) = decode_positions {
+                    // Pure on-GPU cast from captured decode positions (zero host sync).
+                    pos.unsqueeze(0)?.to_dtype(DType::I64)?
+                } else {
+                    let mut pos_vec = Vec::with_capacity(total_tokens);
+                    for (i, &sid) in batch.seq_ids.iter().enumerate() {
+                        let start_pos = kv_cache.get_seq_len(sid) as i64;
+                        let len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as i64;
+                        for offset in 0..len {
+                            pos_vec.push(start_pos + offset);
+                        }
+                    }
+                    Tensor::from_vec(pos_vec, (1, total_tokens), &dev)?
+                };
+                ctx.insert("position_ids".to_string(), pos_t);
+            }
             let mut visual_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
             let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
             let mut media_spans: Vec<(usize, usize)> = Vec::new();
@@ -4410,6 +4515,18 @@ impl LlmBackend for CandleBackend {
                         )?
                     };
                     ctx.insert(output.clone(), out);
+                }
+                Operator::Aten { target, args, kwargs, outputs } => {
+                    crate::backends::aten::execute(
+                        target,
+                        args,
+                        kwargs,
+                        outputs,
+                        ctx.activations_mut(),
+                        &dev,
+                        total_tokens,
+                        |w_name| Ok(self.get_weight(w_name, &mut local_cache)?.to_device(&dev)?),
+                    )?;
                 }
                 ir_op => {
                     let handled = crate::backends::ir_ops::try_execute_ir_op(

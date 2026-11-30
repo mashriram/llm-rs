@@ -1,0 +1,569 @@
+//! Generic, model-agnostic pattern-matching fusion pass for Hugging Face ATen IR graphs.
+//!
+//! Turns any `torch.export`-ed CausalLM (`scripts/export_aten_ir.py text`) into our
+//! fast fused serving runtime with ZERO per-model Rust code:
+//!
+//! 1. **SDPA → `Operator::PagedAttention` + GQA `repeat_kv` unwrap**:
+//!    Rewrites every `aten.scaled_dot_product_attention.default` (and `_scaled_dot_product_*`)
+//!    into `Operator::PagedAttention`, unwrapping any preceding `unsqueeze(2) -> expand -> [clone] -> view`
+//!    GQA repeat so the KV cache stores `n_kv_heads` directly and uses `flash_attn_varlen_paged` +
+//!    continuous batching + CUDA graphs automatically.
+//! 2. **Linear (`aten.mm` / `aten.addmm` + `permute([1, 0])`) → `Operator::MatMul`**:
+//!    Routes every linear projection through our pre-transposed BF16 Tensor-Core GEMM / `QMatMul`
+//!    path and unlocks last-token prefill slicing on `lm_head`.
+//! 3. **Embedding (`aten.embedding.default(W, input_ids)`) → `Operator::Embed`**:
+//!    Preserves CPU-offload / VRAM-budget placement and `embed_on_gpu` CUDA-graph checks.
+//! 4. **Dead-Code Elimination (DCE)**:
+//!    Walks backwards from `ir.outputs` (`["logits"]`), stripping all causal-mask construction ops
+//!    (`cumsum`, `arange`, `ne`, `eq`, `le`, `bitwise_and`, `index`), unused GQA repeats, and
+//!    unused weight transposes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::backends::aten::SYM_SEQ_LEN;
+use crate::graph::ir::GraphIr;
+use crate::graph::ops::{AtenArg, Operator};
+use crate::types::{HiddenAct, ModelMeta};
+
+/// Summary of rewrites performed by `fuse_causal_lm`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FuseStats {
+    pub sdpa_fused: usize,
+    pub matmul_fused: usize,
+    pub embed_fused: usize,
+    pub rmsnorm_fused: usize,
+    pub silu_fused: usize,
+    pub ops_before: usize,
+    pub ops_after: usize,
+}
+
+fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
+    Operator::Aten {
+        target: target.to_string(),
+        args,
+        kwargs: BTreeMap::new(),
+        outputs: vec![output],
+    }
+}
+
+/// If `name` is the output of a standard HF GQA `repeat_kv` chain
+/// (`unsqueeze(2) -> expand -> [clone] -> view`), return the original `[B, H_kv, S, D]`
+/// activation name so `PagedAttention` stores `H_kv` heads instead of `H_q` heads.
+fn unwrap_repeat_kv(
+    name: &str,
+    ops: &[Operator],
+    producer: &HashMap<String, usize>,
+) -> String {
+    let Some(&v_idx) = producer.get(name) else {
+        return name.to_string();
+    };
+    let Operator::Aten { target: vt, args: va, .. } = &ops[v_idx] else {
+        return name.to_string();
+    };
+    if vt != "aten.view.default" && vt != "aten._unsafe_view.default" && vt != "aten.reshape.default" {
+        return name.to_string();
+    }
+    let Some(AtenArg::Act(first_arg)) = va.first() else {
+        return name.to_string();
+    };
+    let mut cur = first_arg.as_str();
+    // Optional `aten.clone.default`
+    if let Some(&c_idx) = producer.get(cur) {
+        if let Operator::Aten { target, args, .. } = &ops[c_idx] {
+            if target == "aten.clone.default" {
+                if let Some(AtenArg::Act(prev)) = args.first() {
+                    cur = prev.as_str();
+                }
+            }
+        }
+    }
+    // `aten.expand.default(u, [1, H_kv, G, S, D])`
+    let Some(&e_idx) = producer.get(cur) else {
+        return name.to_string();
+    };
+    let Operator::Aten { target: et, args: ea, .. } = &ops[e_idx] else {
+        return name.to_string();
+    };
+    if et != "aten.expand.default" {
+        return name.to_string();
+    }
+    let Some(AtenArg::Act(u_name)) = ea.first() else {
+        return name.to_string();
+    };
+    // `aten.unsqueeze.default(orig_kv, 2)`
+    let Some(&u_idx) = producer.get(u_name) else {
+        return name.to_string();
+    };
+    let Operator::Aten { target: ut, args: ua, .. } = &ops[u_idx] else {
+        return name.to_string();
+    };
+    if ut != "aten.unsqueeze.default" {
+        return name.to_string();
+    }
+    let (Some(AtenArg::Act(orig_kv)), Some(AtenArg::Int(2))) = (ua.first(), ua.get(1)) else {
+        return name.to_string();
+    };
+    orig_kv.clone()
+}
+
+/// If `act_name` is produced by `aten.permute.default(Weight(w), [1, 0])` or
+/// `aten.t.default(Weight(w))`, return `Some(w)`.
+fn match_transposed_weight(
+    act_name: &str,
+    ops: &[Operator],
+    producer: &HashMap<String, usize>,
+) -> Option<String> {
+    let &idx = producer.get(act_name)?;
+    let Operator::Aten { target, args, .. } = &ops[idx] else {
+        return None;
+    };
+    match target.as_str() {
+        "aten.t.default" => match args.first() {
+            Some(AtenArg::Weight(w)) => Some(w.clone()),
+            _ => None,
+        },
+        "aten.permute.default" => match (args.first(), args.get(1)) {
+            (Some(AtenArg::Weight(w)), Some(AtenArg::Ints(dims))) if dims == &[1, 0] => {
+                Some(w.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unwrap_to_copy<'a>(
+    name: &'a str,
+    ops: &'a [Operator],
+    producer: &HashMap<String, usize>,
+) -> &'a str {
+    if let Some(&idx) = producer.get(name) {
+        if let Operator::Aten { target, args, .. } = &ops[idx] {
+            if target == "aten._to_copy.default" {
+                if let Some(AtenArg::Act(prev)) = args.first() {
+                    return prev.as_str();
+                }
+            }
+        }
+    }
+    name
+}
+
+/// Match `mul(Weight(w), [_to_copy](mul(x, rsqrt(add(mean(pow(x, 2), [-1], true), eps)))))`
+/// -> `(orig_input, weight, eps)`.
+fn match_rmsnorm(
+    args: &[AtenArg],
+    ops: &[Operator],
+    producer: &HashMap<String, usize>,
+) -> Option<(String, String, f32)> {
+    let (w, mul_act) = match (args.first(), args.get(1)) {
+        (Some(AtenArg::Weight(w)), Some(AtenArg::Act(a))) => (w.clone(), a.as_str()),
+        (Some(AtenArg::Act(a)), Some(AtenArg::Weight(w))) => (w.clone(), a.as_str()),
+        _ => return None,
+    };
+    let mul_act = unwrap_to_copy(mul_act, ops, producer);
+    let &m_idx = producer.get(mul_act)?;
+    let Operator::Aten { target: mt, args: ma, .. } = &ops[m_idx] else {
+        return None;
+    };
+    if mt != "aten.mul.Tensor" {
+        return None;
+    }
+    let (Some(AtenArg::Act(a0)), Some(AtenArg::Act(a1))) = (ma.first(), ma.get(1)) else {
+        return None;
+    };
+    // Try both operand orders `(x, rsqrt)` and `(rsqrt, x)`.
+    let try_order = |x_name: &str, r_name: &str| -> Option<(String, f32)> {
+        let &r_idx = producer.get(r_name)?;
+        let Operator::Aten { target: rt, args: ra, .. } = &ops[r_idx] else {
+            return None;
+        };
+        if rt != "aten.rsqrt.default" {
+            return None;
+        }
+        let Some(AtenArg::Act(add_name)) = ra.first() else {
+            return None;
+        };
+        let &add_idx = producer.get(add_name)?;
+        let Operator::Aten { target: at, args: aa, .. } = &ops[add_idx] else {
+            return None;
+        };
+        if at != "aten.add.Tensor" {
+            return None;
+        }
+        let (mean_name, eps) = match (aa.first(), aa.get(1)) {
+            (Some(AtenArg::Act(m)), Some(AtenArg::Float(e))) => (m.as_str(), *e as f32),
+            (Some(AtenArg::Float(e)), Some(AtenArg::Act(m))) => (m.as_str(), *e as f32),
+            _ => return None,
+        };
+        let &mn_idx = producer.get(mean_name)?;
+        let Operator::Aten { target: mnt, args: mna, .. } = &ops[mn_idx] else {
+            return None;
+        };
+        if mnt != "aten.mean.dim" {
+            return None;
+        }
+        let (Some(AtenArg::Act(pow_name)), Some(AtenArg::Ints(dims)), Some(AtenArg::Bool(true))) =
+            (mna.first(), mna.get(1), mna.get(2))
+        else {
+            return None;
+        };
+        if dims != &[-1] {
+            return None;
+        }
+        let &p_idx = producer.get(pow_name)?;
+        let Operator::Aten { target: pt, args: pa, .. } = &ops[p_idx] else {
+            return None;
+        };
+        let sq_in = match pt.as_str() {
+            "aten.pow.Tensor_Scalar" => match (pa.first(), pa.get(1)) {
+                (Some(AtenArg::Act(s)), Some(AtenArg::Int(2))) => s.as_str(),
+                (Some(AtenArg::Act(s)), Some(AtenArg::Float(f))) if (*f - 2.0).abs() < 1e-6 => s.as_str(),
+                _ => return None,
+            },
+            "aten.mul.Tensor" => match (pa.first(), pa.get(1)) {
+                (Some(AtenArg::Act(s0)), Some(AtenArg::Act(s1))) if s0 == s1 => s0.as_str(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if sq_in != x_name {
+            return None;
+        }
+        Some((unwrap_to_copy(x_name, ops, producer).to_string(), eps))
+    };
+
+    let (x_orig, eps) = try_order(a0, a1).or_else(|| try_order(a1, a0))?;
+    Some((x_orig, w, eps))
+}
+
+/// Match `mul(x, sigmoid(x))` or `mul(sigmoid(x), x)` -> `x`.
+fn match_silu(
+    args: &[AtenArg],
+    ops: &[Operator],
+    producer: &HashMap<String, usize>,
+) -> Option<String> {
+    let (Some(AtenArg::Act(a0)), Some(AtenArg::Act(a1))) = (args.first(), args.get(1)) else {
+        return None;
+    };
+    let is_sig_of = |sig_name: &str, x_name: &str| -> bool {
+        let Some(&idx) = producer.get(sig_name) else {
+            return false;
+        };
+        matches!(
+            &ops[idx],
+            Operator::Aten { target, args, .. }
+                if target == "aten.sigmoid.default"
+                    && matches!(args.first(), Some(AtenArg::Act(s)) if s == x_name)
+        )
+    };
+    if is_sig_of(a1, a0) {
+        Some(a0.clone())
+    } else if is_sig_of(a0, a1) {
+        Some(a1.clone())
+    } else {
+        None
+    }
+}
+
+/// Fuse an ATen-based `causal_lm` `GraphIr` into `PagedAttention`, `MatMul`, `Embed`,
+/// `RMSNorm`, `Activation(SiLU)`, and run dead-code elimination.
+pub fn fuse_causal_lm(ir: &mut GraphIr, meta: &ModelMeta) -> FuseStats {
+    fuse_causal_lm_with_head_dim(ir, |layer_idx| meta.get_head_dim(layer_idx))
+}
+
+fn fuse_causal_lm_with_head_dim(
+    ir: &mut GraphIr,
+    get_head_dim: impl Fn(usize) -> usize,
+) -> FuseStats {
+    let has_aten = ir
+        .graph
+        .ops
+        .iter()
+        .any(|o| matches!(o, Operator::Aten { .. }));
+    if !has_aten || ir.task != "causal_lm" {
+        return FuseStats {
+            ops_before: ir.graph.ops.len(),
+            ops_after: ir.graph.ops.len(),
+            ..Default::default()
+        };
+    }
+
+    let orig_ops = std::mem::take(&mut ir.graph.ops);
+    let ops_before = orig_ops.len();
+
+    let mut producer: HashMap<String, usize> = HashMap::with_capacity(orig_ops.len());
+    for (i, op) in orig_ops.iter().enumerate() {
+        for out in op.output_names() {
+            producer.insert(out, i);
+        }
+    }
+
+    let mut fused_ops: Vec<Operator> = Vec::with_capacity(orig_ops.len());
+    let mut stats = FuseStats {
+        ops_before,
+        ..Default::default()
+    };
+
+    for (idx, op) in orig_ops.iter().enumerate() {
+        if let Operator::Aten { target, args, outputs, .. } = op {
+            // 1. Fuse `aten.embedding.default(Weight(w), Act(ids))` -> `Operator::Embed`
+            if target == "aten.embedding.default" && outputs.len() == 1 {
+                if let (Some(AtenArg::Weight(w)), Some(AtenArg::Act(ids))) =
+                    (args.first(), args.get(1))
+                {
+                    fused_ops.push(Operator::Embed {
+                        input_ids: ids.clone(),
+                        weight: w.clone(),
+                        output: outputs[0].clone(),
+                    });
+                    stats.embed_fused += 1;
+                    continue;
+                }
+            }
+
+            // 2. Fuse `aten.mm.default(Act(x), Act(wt))` -> `Operator::MatMul`
+            if target == "aten.mm.default" && outputs.len() == 1 {
+                if let (Some(AtenArg::Act(x)), Some(AtenArg::Act(wt))) =
+                    (args.first(), args.get(1))
+                {
+                    if let Some(w) = match_transposed_weight(wt, &orig_ops, &producer) {
+                        fused_ops.push(Operator::MatMul {
+                            input: x.clone(),
+                            weight: w,
+                            bias: None,
+                            output: outputs[0].clone(),
+                        });
+                        stats.matmul_fused += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // 3. Fuse `aten.addmm.default(Weight(bias), Act(x), Act(wt))` -> `Operator::MatMul`
+            if target == "aten.addmm.default" && outputs.len() == 1 {
+                if let (Some(AtenArg::Weight(b)), Some(AtenArg::Act(x)), Some(AtenArg::Act(wt))) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    if let Some(w) = match_transposed_weight(wt, &orig_ops, &producer) {
+                        fused_ops.push(Operator::MatMul {
+                            input: x.clone(),
+                            weight: w,
+                            bias: Some(b.clone()),
+                            output: outputs[0].clone(),
+                        });
+                        stats.matmul_fused += 1;
+                        continue;
+                    }
+                }
+            }
+
+            // 3b. Fuse `mul(W, mul(x, rsqrt(add(mean(pow(x, 2)), eps))))` -> `Operator::RMSNorm`
+            if target == "aten.mul.Tensor" && outputs.len() == 1 {
+                if let Some((input, weight, eps)) = match_rmsnorm(args, &orig_ops, &producer) {
+                    fused_ops.push(Operator::RMSNorm {
+                        input,
+                        weight,
+                        eps,
+                        output: outputs[0].clone(),
+                    });
+                    stats.rmsnorm_fused += 1;
+                    continue;
+                }
+                // 3c. Fuse `mul(x, sigmoid(x))` -> `Operator::Activation(SiLU)`
+                if let Some(input) = match_silu(args, &orig_ops, &producer) {
+                    fused_ops.push(Operator::Activation {
+                        input,
+                        act: HiddenAct::SiLU,
+                        output: outputs[0].clone(),
+                    });
+                    stats.silu_fused += 1;
+                    continue;
+                }
+            }
+
+            // 4. Fuse `aten.scaled_dot_product_attention.default(q, k, v, ...)` -> `Operator::PagedAttention`
+            if (target.starts_with("aten.scaled_dot_product_attention")
+                || target.starts_with("aten._scaled_dot_product_"))
+                && !outputs.is_empty()
+            {
+                if let (Some(AtenArg::Act(q)), Some(AtenArg::Act(k)), Some(AtenArg::Act(v))) =
+                    (args.first(), args.get(1), args.get(2))
+                {
+                    let layer_idx = stats.sdpa_fused;
+                    let head_dim = get_head_dim(layer_idx) as i64;
+                    let k_raw = unwrap_repeat_kv(k, &orig_ops, &producer);
+                    let v_raw = unwrap_repeat_kv(v, &orig_ops, &producer);
+
+                    let pfx = format!("__fused_pa_l{layer_idx}_{idx}");
+                    let q_bsd = format!("{pfx}_q_bsd");
+                    let q_flat = format!("{pfx}_q_flat");
+                    let k_bsd = format!("{pfx}_k_bsd");
+                    let k_flat = format!("{pfx}_k_flat");
+                    let v_bsd = format!("{pfx}_v_bsd");
+                    let v_flat = format!("{pfx}_v_flat");
+                    let pa_out = format!("{pfx}_out");
+                    let pa_4d = format!("{pfx}_out_4d");
+
+                    // [1, H, S, D] -> [1, S, H, D] -> [1, S, H*D]
+                    fused_ops.push(aten_op(
+                        "aten.permute.default",
+                        vec![AtenArg::Act(q.clone()), AtenArg::Ints(vec![0, 2, 1, 3])],
+                        q_bsd.clone(),
+                    ));
+                    fused_ops.push(aten_op(
+                        "aten.view.default",
+                        vec![AtenArg::Act(q_bsd), AtenArg::Ints(vec![1, SYM_SEQ_LEN, -1])],
+                        q_flat.clone(),
+                    ));
+
+                    fused_ops.push(aten_op(
+                        "aten.permute.default",
+                        vec![AtenArg::Act(k_raw), AtenArg::Ints(vec![0, 2, 1, 3])],
+                        k_bsd.clone(),
+                    ));
+                    fused_ops.push(aten_op(
+                        "aten.view.default",
+                        vec![AtenArg::Act(k_bsd), AtenArg::Ints(vec![1, SYM_SEQ_LEN, -1])],
+                        k_flat.clone(),
+                    ));
+
+                    fused_ops.push(aten_op(
+                        "aten.permute.default",
+                        vec![AtenArg::Act(v_raw), AtenArg::Ints(vec![0, 2, 1, 3])],
+                        v_bsd.clone(),
+                    ));
+                    fused_ops.push(aten_op(
+                        "aten.view.default",
+                        vec![AtenArg::Act(v_bsd), AtenArg::Ints(vec![1, SYM_SEQ_LEN, -1])],
+                        v_flat.clone(),
+                    ));
+
+                    fused_ops.push(Operator::PagedAttention {
+                        q: q_flat,
+                        k: k_flat,
+                        v: v_flat,
+                        output: pa_out.clone(),
+                        layer_idx,
+                        n_heads: 0,
+                        n_kv_heads: 0,
+                        head_dim: 0,
+                    });
+
+                    // [1, S, H*D] -> [1, S, H, D] -> [1, H, S, D]
+                    fused_ops.push(aten_op(
+                        "aten.view.default",
+                        vec![
+                            AtenArg::Act(pa_out),
+                            AtenArg::Ints(vec![1, SYM_SEQ_LEN, -1, head_dim]),
+                        ],
+                        pa_4d.clone(),
+                    ));
+                    fused_ops.push(aten_op(
+                        "aten.permute.default",
+                        vec![AtenArg::Act(pa_4d), AtenArg::Ints(vec![0, 2, 1, 3])],
+                        outputs[0].clone(),
+                    ));
+
+                    stats.sdpa_fused += 1;
+                    continue;
+                }
+            }
+        }
+
+        fused_ops.push(op.clone());
+    }
+
+    // 5. Dead-Code Elimination backwards from declared `ir.outputs` (strips causal mask & GQA repeats).
+    let mut live: HashSet<String> = ir.outputs.iter().cloned().collect();
+    let mut keep = vec![false; fused_ops.len()];
+    for i in (0..fused_ops.len()).rev() {
+        let is_used = fused_ops[i]
+            .output_names()
+            .iter()
+            .any(|o| live.contains(o));
+        if is_used {
+            keep[i] = true;
+            for inp in fused_ops[i].input_names() {
+                live.insert(inp);
+            }
+        }
+    }
+
+    ir.graph.ops = fused_ops
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(op, k)| k.then_some(op))
+        .collect();
+    stats.ops_after = ir.graph.ops.len();
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::ir::GRAPH_IR_VERSION;
+    use crate::graph::ops::ComputeGraph;
+
+    #[test]
+    fn fuses_sdpa_matmul_embed_and_eliminates_causal_mask() {
+        let mut g = ComputeGraph::new();
+        // Causal mask ops (should be DCE'd once SDPA is fused)
+        g.add_op(aten_op(
+            "aten.arange.start_step",
+            vec![AtenArg::Int(0), AtenArg::Int(SYM_SEQ_LEN)],
+            "mask_arange".into(),
+        ));
+        // Embed
+        g.add_op(aten_op(
+            "aten.embedding.default",
+            vec![AtenArg::Weight("model.embed_tokens.weight".into()), AtenArg::Act("input_ids".into())],
+            "emb".into(),
+        ));
+        // GQA repeat_kv on k
+        g.add_op(aten_op("aten.unsqueeze.default", vec![AtenArg::Act("k_raw".into()), AtenArg::Int(2)], "k_u".into()));
+        g.add_op(aten_op("aten.expand.default", vec![AtenArg::Act("k_u".into()), AtenArg::Ints(vec![1, 2, 7, SYM_SEQ_LEN, 64])], "k_e".into()));
+        g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("k_e".into()), AtenArg::Ints(vec![1, 14, SYM_SEQ_LEN, 64])], "k_rep".into()));
+        // SDPA consuming emb/k_rep/v_raw + mask_arange
+        g.add_op(aten_op(
+            "aten.scaled_dot_product_attention.default",
+            vec![
+                AtenArg::Act("emb".into()),
+                AtenArg::Act("k_rep".into()),
+                AtenArg::Act("emb".into()),
+                AtenArg::Act("mask_arange".into()),
+            ],
+            "attn".into(),
+        ));
+        // Linear lm_head via permute + mm
+        g.add_op(aten_op(
+            "aten.permute.default",
+            vec![AtenArg::Weight("lm_head.weight".into()), AtenArg::Ints(vec![1, 0])],
+            "lm_w_t".into(),
+        ));
+        g.add_op(aten_op(
+            "aten.mm.default",
+            vec![AtenArg::Act("attn".into()), AtenArg::Act("lm_w_t".into())],
+            "logits".into(),
+        ));
+
+        let mut ir = GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "test_arch".into(),
+            task: "causal_lm".into(),
+            inputs: vec!["input_ids".into(), "position_ids".into()],
+            outputs: vec!["logits".into()],
+            meta: Default::default(),
+            graph: g,
+        };
+        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 64);
+        assert_eq!(stats.embed_fused, 1);
+        assert_eq!(stats.sdpa_fused, 1);
+        assert_eq!(stats.matmul_fused, 1);
+        // Causal mask op and repeat_kv ops and permute(lm_head) must be eliminated!
+        assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.arange.start_step")));
+        assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.expand.default")));
+        assert!(ir.graph.ops.iter().any(|o| matches!(o, Operator::PagedAttention { layer_idx: 0, .. })));
+        assert!(ir.graph.ops.iter().any(|o| matches!(o, Operator::MatMul { output, .. } if output == "logits")));
+    }
+}

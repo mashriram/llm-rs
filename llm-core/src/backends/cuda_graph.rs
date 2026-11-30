@@ -86,7 +86,8 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::TensorScale { .. }
         | Operator::Softcap { .. }
         | Operator::Slice { .. }
-        | Operator::PleLayer { .. } => true,
+        | Operator::PleLayer { .. }
+        | Operator::Aten { .. } => true,
         _ => false,
     }
 }
@@ -146,6 +147,7 @@ pub(crate) fn partition_graph_segments(
     let mut i = 0usize;
     let mut produced_before: HashSet<String> = HashSet::new();
     produced_before.insert("input_ids".to_string());
+    produced_before.insert("position_ids".to_string());
     produced_before.insert("pixel_values".to_string());
     produced_before.insert("audio_values".to_string());
 

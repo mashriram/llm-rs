@@ -43,11 +43,22 @@ def _fail(msg: str) -> "NoReturn":  # type: ignore[name-defined]
 # FX (core ATen) -> llm-rs IR
 # --------------------------------------------------------------------------
 
-def lower_exported_program(ep, input_names, prefix):
+def lower_exported_program(
+    ep,
+    input_names,
+    prefix,
+    *,
+    strip_prefix: str = "",
+    reuse_weights: set[str] | None = None,
+    sym_seq_name: str | None = None,
+):
     """Lower a decomposed `torch.export.ExportedProgram` to IR ops.
 
     Returns (ops, outputs, weights) where `weights` maps IR weight names to
-    tensors that must be saved alongside the graph.
+    tensors that must be saved alongside the graph. When `reuse_weights` is
+    provided, parameters whose checkpoint name (after `strip_prefix`) already
+    exists in the model's `.safetensors` files are referenced directly with
+    zero weight duplication.
     """
     import torch
 
@@ -58,7 +69,7 @@ def lower_exported_program(ep, input_names, prefix):
     param_map.update(sig.inputs_to_buffers)
     const_map = dict(getattr(sig, "inputs_to_lifted_tensor_constants", {}) or {})
 
-    refs = {}        # fx node name -> ("act"|"weight", ir name)
+    refs = {}        # fx node name -> ("act"|"weight"|"const"|"sym_seq", ir name)
     weights = {}
     ops = []
     user_inputs = list(sig.user_inputs)
@@ -68,19 +79,57 @@ def lower_exported_program(ep, input_names, prefix):
         refs[fx_name] = ("act", ir_name)
 
     def weight_ref(src_name, tensor):
-        name = f"{prefix}.{src_name}"
+        stripped = src_name[len(strip_prefix):] if (strip_prefix and src_name.startswith(strip_prefix)) else src_name
+        if reuse_weights is not None:
+            if stripped in reuse_weights:
+                return ("weight", stripped)
+            # Tied embeddings: PyTorch's state_dict often names the shared tensor
+            # `lm_head.weight` while the safetensors file stores `model.embed_tokens.weight`.
+            if stripped == "lm_head.weight" and "model.embed_tokens.weight" in reuse_weights:
+                return ("weight", "model.embed_tokens.weight")
+        name = f"{prefix}.{stripped}"
         weights[name] = tensor.detach().contiguous().clone()
         return ("weight", name)
 
-    def conv(a):
+    def is_sym_seq(x) -> bool:
+        if sym_seq_name is None:
+            return False
+        if isinstance(x, torch.fx.Node):
+            return refs.get(x.name, (None, None))[0] == "sym_seq"
+        return isinstance(x, torch.SymInt) and str(x) == sym_seq_name
+
+    def conv(a, *, target: str = ""):
         if isinstance(a, torch.fx.Node):
             kind, name = refs[a.name]
             if kind == "const":
-                return conv(name)
+                return conv(name, target=target)
+            if kind == "sym_seq":
+                # Dynamic sequence length sentinel (-1000001) resolved at runtime from input_ids.dim(1).
+                return {"kind": "Int", "v": -1000001}
             return {"kind": "Weight" if kind == "weight" else "Act", "v": name}
+        if isinstance(a, torch.SymInt):
+            if sym_seq_name is not None and str(a) == sym_seq_name:
+                return {"kind": "Int", "v": -1000001}
+            if hasattr(a, "node") and hasattr(a.node, "hint"):
+                return {"kind": "Int", "v": int(a.node.hint)}
+            _fail(f"unsupported SymInt {a!r} in {target}")
         if isinstance(a, (list, tuple)):
+            if any(is_sym_seq(x) for x in a):
+                out_ints = []
+                for x in a:
+                    if is_sym_seq(x):
+                        out_ints.append(-1000001)
+                    elif isinstance(x, torch.fx.Node) and refs.get(x.name, (None,))[0] == "const":
+                        out_ints.append(int(refs[x.name][1]))
+                    elif isinstance(x, int):
+                        out_ints.append(int(x))
+                    elif isinstance(x, torch.SymInt) and hasattr(x, "node") and hasattr(x.node, "hint"):
+                        out_ints.append(int(x.node.hint))
+                    else:
+                        _fail(f"unsupported mixed sym list element {x!r} in {target}")
+                return {"kind": "Ints", "v": out_ints}
             if all(isinstance(x, torch.fx.Node) for x in a) and a:
-                return {"kind": "Acts", "v": [conv(x) for x in a]}
+                return {"kind": "Acts", "v": [conv(x, target=target) for x in a]}
             if all(isinstance(x, bool) for x in a) and a:
                 return {"kind": "Bools", "v": list(a)}
             if all(isinstance(x, int) and not isinstance(x, bool) for x in a):
@@ -88,7 +137,7 @@ def lower_exported_program(ep, input_names, prefix):
             if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in a):
                 return {"kind": "Floats", "v": [float(x) for x in a]}
             if all(x is None or isinstance(x, torch.fx.Node) for x in a):
-                return {"kind": "OptActs", "v": [None if x is None else conv(x) for x in a]}
+                return {"kind": "OptActs", "v": [None if x is None else conv(x, target=target) for x in a]}
             _fail(f"unsupported list argument {a!r}")
         if a is None:
             return {"kind": "None"}
@@ -135,10 +184,24 @@ def lower_exported_program(ep, input_names, prefix):
             # aten._assert_tensor_metadata) are compile-time shape checks.
             if not node.users and any(k in target for k in ("_assert", "_check", "constrain")):
                 continue
+            # Track dynamic seq_len SymInt (e.g. aten.sym_size.int(input_ids, 1)).
+            val = node.meta.get("val")
+            if target == "aten.sym_size.int":
+                if sym_seq_name is not None and isinstance(val, torch.SymInt) and str(val) == sym_seq_name:
+                    refs[node.name] = ("sym_seq", sym_seq_name)
+                elif isinstance(val, int):
+                    refs[node.name] = ("const", int(val))
+                elif hasattr(val, "node") and hasattr(val.node, "hint"):
+                    refs[node.name] = ("const", int(val.node.hint))
+                else:
+                    _fail(f"unsupported sym_size.int val={val!r}")
+                continue
             # Scalar Python/SymInt ops (e.g. operator.ge/add/mul on shape ints)
             # that evaluate to a concrete Python scalar during export.
-            val = node.meta.get("val")
             if not target.startswith("aten."):
+                if sym_seq_name is not None and isinstance(val, torch.SymInt) and str(val) == sym_seq_name:
+                    refs[node.name] = ("sym_seq", sym_seq_name)
+                    continue
                 if isinstance(val, (bool, int, float)):
                     refs[node.name] = ("const", val)
                     continue
@@ -148,8 +211,8 @@ def lower_exported_program(ep, input_names, prefix):
                 if not node.users:
                     continue
                 _fail(f"non-ATen op after decomposition: {target} (val={val!r})")
-            args = [conv(a) for a in node.args]
-            kwargs = {k: conv(v) for k, v in node.kwargs.items()}
+            args = [conv(a, target=target) for a in node.args]
+            kwargs = {k: conv(v, target=target) for k, v in node.kwargs.items()}
             multi = isinstance(val, (tuple, list))
             outs = [f"{node.name}.{i}" for i in range(len(val))] if multi else [node.name]
             ops.append({"op": "Aten", "target": target, "args": args, "kwargs": kwargs, "outputs": outs})
@@ -338,15 +401,160 @@ def export_vision(model_dir: Path, out_dir: Path) -> None:
     print("ATen ops:", " ".join(targets))
 
 
+# --------------------------------------------------------------------------
+# Universal CausalLM text export (any Hugging Face architecture)
+# --------------------------------------------------------------------------
+
+def _safetensor_keys(model_dir: Path) -> set[str]:
+    from safetensors import safe_open
+    keys: set[str] = set()
+    for p in sorted(model_dir.glob("*.safetensors")):
+        if p.name.endswith(".ir.safetensors") or p.name.endswith(".constants.safetensors") or ".check." in p.name:
+            continue
+        with safe_open(str(p), framework="pt", device="cpu") as f:
+            keys.update(f.keys())
+    return keys
+
+
+def export_text(model_dir: Path, out_dir: Path) -> None:
+    """Export ANY Hugging Face CausalLM to universal ATen Graph IR (`graph.ir.json`).
+
+    - Dynamic `seq_len` (`-1000001` sentinel) so one graph serves arbitrary prefill
+      lengths and decode batch sizes.
+    - Preserves `aten.scaled_dot_product_attention.default` so llm-rs's generic
+      Rust fusion pass (`aten_fuse.rs`) rewrites every attention block into fused
+      `PagedAttention` + paged KV cache + CUDA graphs with zero per-model code.
+    - Zero weight duplication: references the model's existing `.safetensors` keys
+      directly; only lifted non-checkpoint buffers (e.g. `inv_freq`) are written to
+      `graph.ir.constants.safetensors`.
+    """
+    import torch
+    import transformers
+    from safetensors.torch import save_file
+    from torch._decomp import core_aten_decompositions
+
+    torch.manual_seed(0)
+    reuse_keys = _safetensor_keys(model_dir)
+    if not reuse_keys:
+        _fail(f"no .safetensors weight files found in {model_dir}")
+
+    print(f"loading HF CausalLM from {model_dir} ({len(reuse_keys)} checkpoint tensors)...")
+    model = transformers.AutoModelForCausalLM.from_pretrained(
+        model_dir,
+        dtype=torch.float32,
+        attn_implementation="sdpa",
+        low_cpu_mem_usage=True,
+    ).eval()
+
+    class CausalLmWrapper(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.model = inner
+
+        def forward(self, input_ids, position_ids):
+            return self.model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                return_dict=True,
+            ).logits
+
+    wrapper = CausalLmWrapper(model).eval()
+    probe_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    probe_pos = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+
+    max_pos = int(getattr(model.config, "max_position_embeddings", 8192) or 8192)
+    seq_dim = torch.export.Dim("seq_len", min=1, max=max(max_pos, 16))
+    dynamic_shapes = {"input_ids": {1: seq_dim}, "position_ids": {1: seq_dim}}
+
+    print("tracing with torch.export (dynamic seq_len)...")
+    ep = torch.export.export(wrapper, (probe_ids, probe_pos), dynamic_shapes=dynamic_shapes, strict=False)
+
+    # Preserve scaled_dot_product_attention so llm-rs fuses it into PagedAttention + KV cache.
+    decomps = dict(core_aten_decompositions())
+    for k in list(decomps.keys()):
+        if "scaled_dot_product" in str(k):
+            del decomps[k]
+    ep = ep.run_decompositions(decomps)
+
+    # Detect the symbolic name assigned to seq_len (typically "s0" or "s1").
+    sym_seq_name = None
+    for node in ep.graph.nodes:
+        if node.op == "placeholder" and node.name == ep.graph_signature.user_inputs[0]:
+            val = node.meta.get("val")
+            if val is not None and len(val.shape) >= 2 and isinstance(val.shape[1], torch.SymInt):
+                sym_seq_name = str(val.shape[1])
+                break
+
+    ops, outputs, extra_consts = lower_exported_program(
+        ep,
+        ["input_ids", "position_ids"],
+        "ir_const",
+        strip_prefix="model.",
+        reuse_weights=reuse_keys,
+        sym_seq_name=sym_seq_name,
+    )
+    if len(outputs) != 1:
+        _fail(f"expected 1 logits output, got {outputs}")
+
+    # Rename final output activation to canonical "logits" expected by CandleBackend.
+    orig_out = outputs[0]
+    for op in reversed(ops):
+        if orig_out in op["outputs"]:
+            op["outputs"] = ["logits" if o == orig_out else o for o in op["outputs"]]
+            break
+
+    # Verify exported program matches eager HF model on probe input.
+    with torch.no_grad():
+        ref_logits = wrapper(probe_ids, probe_pos)
+        exp_logits = ep.module()(probe_ids, probe_pos)
+        if isinstance(exp_logits, (tuple, list)):
+            exp_logits = exp_logits[0]
+    if not torch.allclose(exp_logits.float(), ref_logits.float(), atol=1e-3, rtol=1e-3):
+        max_diff = (exp_logits.float() - ref_logits.float()).abs().max().item()
+        _fail(f"exported CausalLM diverges from eager HF model (max_diff={max_diff:.6f})")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sdpa_count = sum(1 for o in ops if "scaled_dot_product" in o.get("target", ""))
+    ir = {
+        "version": GRAPH_IR_VERSION,
+        "model_type": getattr(model.config, "model_type", "unknown"),
+        "task": "causal_lm",
+        "inputs": ["input_ids", "position_ids"],
+        "outputs": ["logits"],
+        "meta": {
+            "sym_seq_len": -1000001,
+            "sdpa_layers": sdpa_count,
+            "vocab_size": int(getattr(model.config, "vocab_size", 0) or 0),
+        },
+        "graph": {"ops": ops},
+    }
+    (out_dir / "graph.ir.json").write_text(json.dumps(ir, allow_nan=False))
+    if extra_consts:
+        save_file(extra_consts, str(out_dir / "graph.ir.constants.safetensors"))
+
+    targets = sorted({o["target"] for o in ops})
+    print(
+        f"wrote {out_dir / 'graph.ir.json'}: {len(ops)} ops ({sdpa_count} SDPA layers), "
+        f"{len(extra_consts)} lifted consts, {len(targets)} distinct ATen ops (sym_seq={sym_seq_name})"
+    )
+    print("ATen ops:", " ".join(targets))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     v = sub.add_parser("vision", help="export the image-feature path of a vision-language model")
     v.add_argument("--model", required=True, type=Path, help="local HF model directory")
     v.add_argument("--out", type=Path, help="output directory (default: the model directory)")
+    t = sub.add_parser("text", help="export any HF CausalLM text model to universal ATen Graph IR")
+    t.add_argument("--model", required=True, type=Path, help="local HF model directory")
+    t.add_argument("--out", type=Path, help="output directory (default: the model directory)")
     args = ap.parse_args()
     if args.cmd == "vision":
         export_vision(args.model, args.out or args.model)
+    elif args.cmd == "text":
+        export_text(args.model, args.out or args.model)
     return 0
 
 
