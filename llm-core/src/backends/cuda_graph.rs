@@ -88,9 +88,8 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::Slice { .. }
         | Operator::PleLayer { .. }
         | Operator::Aten { .. } => true,
-        Operator::MoE { experts, packed_experts: None, .. } => {
-            !experts.is_empty() && experts.len() <= 8
-        }
+        // MoE acts as a piecewise CUDA graph barrier (all surrounding attention/norm
+        // blocks still capture & replay) so inactive experts are never executed.
         _ => false,
     }
 }

@@ -25,16 +25,21 @@ use crate::graph::ir::GraphIr;
 use crate::graph::ops::{AtenArg, Operator};
 use crate::types::{HiddenAct, ModelMeta};
 
-/// Summary of rewrites performed by `fuse_causal_lm`.
-#[derive(Debug, Default, Clone, Copy)]
+/// Summary of rewrites performed by `fuse_causal_lm`, including observability
+/// over any remaining unfused `Operator::Aten` targets.
+#[derive(Debug, Default, Clone)]
 pub struct FuseStats {
     pub sdpa_fused: usize,
     pub matmul_fused: usize,
     pub embed_fused: usize,
     pub rmsnorm_fused: usize,
+    pub layernorm_fused: usize,
     pub silu_fused: usize,
+    pub gelu_fused: usize,
     pub ops_before: usize,
     pub ops_after: usize,
+    /// Counts of remaining unfused ATen op targets after fusion + DCE.
+    pub unfused_aten_counts: BTreeMap<String, usize>,
 }
 
 fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
@@ -106,8 +111,9 @@ fn unwrap_repeat_kv(
     orig_kv.clone()
 }
 
-/// If `act_name` is produced by `aten.permute.default(Weight(w), [1, 0])` or
-/// `aten.t.default(Weight(w))`, return `Some(w)`.
+/// If `act_name` is produced by `aten.permute.default(Weight(w), [1, 0])`,
+/// `aten.transpose.int(Weight(w), 0, 1 | 1, 0)`, or `aten.t.default(Weight(w))`,
+/// return `Some(w)`.
 fn match_transposed_weight(
     act_name: &str,
     ops: &[Operator],
@@ -124,6 +130,13 @@ fn match_transposed_weight(
         },
         "aten.permute.default" => match (args.first(), args.get(1)) {
             (Some(AtenArg::Weight(w)), Some(AtenArg::Ints(dims))) if dims == &[1, 0] => {
+                Some(w.clone())
+            }
+            _ => None,
+        },
+        "aten.transpose.int" => match (args.first(), args.get(1), args.get(2)) {
+            (Some(AtenArg::Weight(w)), Some(AtenArg::Int(0)), Some(AtenArg::Int(1)))
+            | (Some(AtenArg::Weight(w)), Some(AtenArg::Int(1)), Some(AtenArg::Int(0))) => {
                 Some(w.clone())
             }
             _ => None,
@@ -382,6 +395,76 @@ fn fuse_causal_lm_with_head_dim(
                 }
             }
 
+            // 1b. Fuse `aten.linear.default(Act(x), Weight(w), [Weight(b)])` -> `Operator::MatMul`
+            if target == "aten.linear.default" && outputs.len() == 1 {
+                if let (Some(AtenArg::Act(x)), Some(AtenArg::Weight(w))) =
+                    (args.first(), args.get(1))
+                {
+                    let bias = match args.get(2) {
+                        Some(AtenArg::Weight(b)) => Some(b.clone()),
+                        _ => None,
+                    };
+                    fused_ops.push(Operator::MatMul {
+                        input: x.clone(),
+                        weight: w.clone(),
+                        bias,
+                        output: outputs[0].clone(),
+                    });
+                    stats.matmul_fused += 1;
+                    continue;
+                }
+            }
+
+            // 1c. Fuse `aten.native_layer_norm.default(Act(x), _shape, Weight(w), [Weight(b)], Float(eps))`
+            //     -> `Operator::LayerNorm` (GPT-2, GPT-NeoX, Falcon, Phi-2, OPT, Bloom, etc.)
+            if target == "aten.native_layer_norm.default" && !outputs.is_empty() {
+                if let (Some(AtenArg::Act(x)), Some(AtenArg::Float(eps))) =
+                    (args.first(), args.get(4))
+                {
+                    let weight = match args.get(2) {
+                        Some(AtenArg::Weight(w)) => Some(w.clone()),
+                        _ => None,
+                    };
+                    let bias = match args.get(3) {
+                        Some(AtenArg::Weight(b)) => Some(b.clone()),
+                        _ => None,
+                    };
+                    fused_ops.push(Operator::LayerNorm {
+                        input: x.clone(),
+                        weight,
+                        bias,
+                        eps: *eps as f32,
+                        output: outputs[0].clone(),
+                    });
+                    stats.layernorm_fused += 1;
+                    continue;
+                }
+            }
+
+            // 1d. Fuse native `aten.silu.default` / `aten.gelu.default` -> `Operator::Activation`
+            if target == "aten.silu.default" && outputs.len() == 1 {
+                if let Some(AtenArg::Act(x)) = args.first() {
+                    fused_ops.push(Operator::Activation {
+                        input: x.clone(),
+                        act: HiddenAct::SiLU,
+                        output: outputs[0].clone(),
+                    });
+                    stats.silu_fused += 1;
+                    continue;
+                }
+            }
+            if target == "aten.gelu.default" && outputs.len() == 1 {
+                if let Some(AtenArg::Act(x)) = args.first() {
+                    fused_ops.push(Operator::Activation {
+                        input: x.clone(),
+                        act: HiddenAct::GeLU,
+                        output: outputs[0].clone(),
+                    });
+                    stats.gelu_fused += 1;
+                    continue;
+                }
+            }
+
             // 2. Fuse `aten.mm.default(Act(x), Act(wt))` -> `Operator::MatMul`
             //    Unwrap leading 2D flatten `aten.view.default(x3d, [-1000001, K])` so MatMul
             //    consumes the 3D tensor directly without redundant view ops.
@@ -595,6 +678,11 @@ fn fuse_causal_lm_with_head_dim(
         .filter_map(|(op, k)| k.then_some(op))
         .collect();
     stats.ops_after = ir.graph.ops.len();
+    for op in &ir.graph.ops {
+        if let Operator::Aten { target, .. } = op {
+            *stats.unfused_aten_counts.entry(target.clone()).or_insert(0) += 1;
+        }
+    }
     stats
 }
 
@@ -664,5 +752,118 @@ mod tests {
         assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.expand.default")));
         assert!(ir.graph.ops.iter().any(|o| matches!(o, Operator::PagedAttention { layer_idx: 0, .. })));
         assert!(ir.graph.ops.iter().any(|o| matches!(o, Operator::MatMul { output, .. } if output == "logits")));
+    }
+
+    #[test]
+    fn fused_rmsnorm_silu_matmul_numerically_matches_unfused_aten() {
+        use candle_core::{DType, Device, Tensor};
+        use candle_nn::Module;
+
+        let dev = Device::Cpu;
+        let x = Tensor::from_vec(vec![0.5f32, -1.2, 0.8, 0.3, -0.4, 1.1, 0.2, -0.9], (1, 2, 4), &dev).unwrap();
+        let w_norm = Tensor::from_vec(vec![1.1f32, 0.9, 1.05, 0.95], (4,), &dev).unwrap();
+        let w_proj = Tensor::from_vec(
+            vec![
+                0.2f32, -0.1, 0.4, 0.3,
+                -0.3, 0.5, 0.1, -0.2,
+                0.6, 0.2, -0.4, 0.1,
+                0.1, -0.3, 0.2, 0.5,
+            ],
+            (4, 4),
+            &dev,
+        )
+        .unwrap();
+
+        let mut weights = HashMap::new();
+        weights.insert("norm.weight".to_string(), w_norm.clone());
+        weights.insert("proj.weight".to_string(), w_proj.clone());
+
+        // Build unfused ATen graph: RMSNorm -> SiLU -> Linear(permute + mm) -> Residual Add
+        let mut g = ComputeGraph::new();
+        g.add_op(aten_op("aten.pow.Tensor_Scalar", vec![AtenArg::Act("x".into()), AtenArg::Int(2)], "p".into()));
+        g.add_op(aten_op("aten.mean.dim", vec![AtenArg::Act("p".into()), AtenArg::Ints(vec![-1]), AtenArg::Bool(true)], "m".into()));
+        g.add_op(aten_op("aten.add.Tensor", vec![AtenArg::Act("m".into()), AtenArg::Float(1e-6)], "a".into()));
+        g.add_op(aten_op("aten.rsqrt.default", vec![AtenArg::Act("a".into())], "r".into()));
+        g.add_op(aten_op("aten.mul.Tensor", vec![AtenArg::Act("x".into()), AtenArg::Act("r".into())], "xr".into()));
+        g.add_op(aten_op("aten.mul.Tensor", vec![AtenArg::Weight("norm.weight".into()), AtenArg::Act("xr".into())], "normed".into()));
+        g.add_op(aten_op("aten.sigmoid.default", vec![AtenArg::Act("normed".into())], "sig".into()));
+        g.add_op(aten_op("aten.mul.Tensor", vec![AtenArg::Act("normed".into()), AtenArg::Act("sig".into())], "act".into()));
+        g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("act".into()), AtenArg::Ints(vec![SYM_SEQ_LEN, 4])], "act2d".into()));
+        g.add_op(aten_op("aten.transpose.int", vec![AtenArg::Weight("proj.weight".into()), AtenArg::Int(0), AtenArg::Int(1)], "wt".into()));
+        g.add_op(aten_op("aten.mm.default", vec![AtenArg::Act("act2d".into()), AtenArg::Act("wt".into())], "mm".into()));
+        g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("mm".into()), AtenArg::Ints(vec![1, SYM_SEQ_LEN, 4])], "mm3d".into()));
+        g.add_op(aten_op("aten.add.Tensor", vec![AtenArg::Act("x".into()), AtenArg::Act("mm3d".into())], "logits".into()));
+
+        let mut ir = GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "equiv_test".into(),
+            task: "causal_lm".into(),
+            inputs: vec!["x".into()],
+            outputs: vec!["logits".into()],
+            meta: Default::default(),
+            graph: g,
+        };
+
+        // 1. Run unfused ATen reference
+        let mut ref_acts = HashMap::new();
+        ref_acts.insert("x".to_string(), x.clone());
+        for op in &ir.graph.ops {
+            if let Operator::Aten { target, args, kwargs, outputs } = op {
+                crate::backends::aten::execute(target, args, kwargs, outputs, &mut ref_acts, &dev, 2, |w| {
+                    Ok(weights.get(w).unwrap().clone())
+                })
+                .unwrap();
+            }
+        }
+        let ref_out: Vec<f32> = ref_acts.get("logits").unwrap().flatten_all().unwrap().to_vec1().unwrap();
+
+        // 2. Fuse and verify every pattern fired
+        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 4);
+        assert_eq!(stats.rmsnorm_fused, 1);
+        assert_eq!(stats.silu_fused, 1);
+        assert_eq!(stats.matmul_fused, 1);
+
+        // 3. Execute fused native ops
+        let mut fused_acts = HashMap::new();
+        fused_acts.insert("x".to_string(), x);
+        for op in &ir.graph.ops {
+            match op {
+                Operator::RMSNorm { input, weight, eps, output } => {
+                    let inp = fused_acts.get(input).unwrap();
+                    let w = weights.get(weight).unwrap().clone();
+                    let out = candle_nn::RmsNorm::new(w, *eps as f64).forward(inp).unwrap();
+                    fused_acts.insert(output.clone(), out);
+                }
+                Operator::Activation { input, act: HiddenAct::SiLU, output } => {
+                    let out = candle_nn::ops::silu(fused_acts.get(input).unwrap()).unwrap();
+                    fused_acts.insert(output.clone(), out);
+                }
+                Operator::MatMul { input, weight, output, .. } => {
+                    let inp = fused_acts.get(input).unwrap();
+                    let w = weights.get(weight).unwrap();
+                    let (b, s, k) = inp.dims3().unwrap();
+                    let out = inp.reshape((b * s, k)).unwrap().matmul(&w.t().unwrap()).unwrap().reshape((b, s, w.dim(0).unwrap())).unwrap();
+                    fused_acts.insert(output.clone(), out);
+                }
+                Operator::Add { lhs, rhs, output } => {
+                    let out = fused_acts.get(lhs).unwrap().broadcast_add(fused_acts.get(rhs).unwrap()).unwrap();
+                    fused_acts.insert(output.clone(), out);
+                }
+                Operator::Aten { target, args, kwargs, outputs } => {
+                    crate::backends::aten::execute(target, args, kwargs, outputs, &mut fused_acts, &dev, 2, |w| {
+                        Ok(weights.get(w).unwrap().clone())
+                    })
+                    .unwrap();
+                }
+                other => panic!("unexpected op in fused test: {other:?}"),
+            }
+        }
+        let fused_out: Vec<f32> = fused_acts.get("logits").unwrap().to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let max_diff = ref_out
+            .iter()
+            .zip(fused_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "fused vs unfused ATen mismatch: max_diff={max_diff} ref={ref_out:?} fused={fused_out:?}");
     }
 }

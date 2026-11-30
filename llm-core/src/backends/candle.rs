@@ -2455,9 +2455,12 @@ impl LlmBackend for CandleBackend {
             let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
-                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} MatMul, {} RMSNorm, {} SiLU, {} Embed)",
-                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.silu_fused, stats.embed_fused
+                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
+                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.layernorm_fused, stats.silu_fused, stats.gelu_fused, stats.embed_fused
                 );
+                if std::env::var_os("LLM_ATEN_FUSE_REPORT").is_some() && !stats.unfused_aten_counts.is_empty() {
+                    println!("  [aten-ir] remaining unfused ATen ops: {:?}", stats.unfused_aten_counts);
+                }
             }
             tracing::info!(
                 "Loaded declarative Graph IR from {} (model_type='{}', task='{}', {} operators)",
@@ -4450,6 +4453,7 @@ impl LlmBackend for CandleBackend {
                             *norm_topk_prob,
                             *act,
                             &mut local_cache,
+                            &self.quantized_weights,
                             |x, w_name, lc| {
                                 let qm_opt = if self.explicit_dequantize {
                                     None
@@ -4470,13 +4474,6 @@ impl LlmBackend for CandleBackend {
                                     let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
                                     let n = y.dim(1)?;
                                     Ok(y.reshape((b, m, n))?)
-                                }
-                            },
-                            |w_name, lc| {
-                                if let Some(qt) = self.quantized_weights.get(w_name) {
-                                    Ok(qt.dequantize(&Device::Cpu)?)
-                                } else {
-                                    self.get_weight(w_name, lc)
                                 }
                             },
                             |w_name, lc| self.get_weight(w_name, lc),
