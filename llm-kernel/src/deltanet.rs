@@ -14,10 +14,10 @@ use anyhow::{anyhow, Result};
 use candle_core::{DType, Tensor};
 use parking_lot::Mutex;
 
-use crate::backends::ssm_pool::SsmStatePool;
+use crate::ssm_pool::SsmStatePool;
 
 /// Inputs and weights for a single `Operator::GatedDeltaNet` execution.
-pub(crate) struct DeltaNetParams<'a> {
+pub struct DeltaNetParams<'a> {
     pub in_t: &'a Tensor,
     pub qkv_weight: &'a str,
     pub gate_weight: &'a str,
@@ -38,7 +38,7 @@ pub(crate) struct DeltaNetParams<'a> {
 }
 
 /// Execute a Gated DeltaNet recurrent linear-attention block for a packed batch.
-pub(crate) fn run_gated_deltanet<FProj, FWeight>(
+pub fn run_gated_deltanet<FProj, FWeight>(
     params: DeltaNetParams<'_>,
     ssm_pool: &Mutex<SsmStatePool>,
     local_cache: &mut HashMap<String, Tensor>,

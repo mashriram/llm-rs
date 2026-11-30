@@ -1,11 +1,69 @@
-//! Portable compute kernels for `llm-rs`:
+//! Portable, hardware-aware compute kernels for `llm-rs`.
 //!
-//! - `vulkan`: Real Vulkan / WGSL GPU compute shaders (`matmul`, `rmsnorm`, `silu`,
-//!   `softmax`) powered by `wgpu` (compiled when `--features vulkan` is enabled;
-//!   zero-cost stub otherwise).
-//! - Core ATen operator kernel dispatch lives alongside the hardware kernels so
-//!   `llm-core` stays focused on model graphs, KV caches, and serving orchestration.
+//! All heavy tensor/operator kernels live here so `llm-core` stays focused on
+//! model loaders, graph IR & fusion, KV cache management, and orchestration:
+//!
+//! - `aten`: PyTorch core-ATen operator executor (206+ ops, dynamic `SYM_SEQ_LEN`).
+//! - `vulkan`: Real Vulkan / WGSL GPU compute shaders (`matmul`, `rmsnorm`, `silu`, `softmax`).
+//! - `flash_paged`: Paged KV-cache block-table scatter & fused FlashAttention varlen paged.
+//! - `moe`: Strictly sparse & fused quantized CUDA `indexed_moe_forward` MoE kernels.
+//! - `mamba2`: Mamba-2 State Space Duality (SSD) recurrent mixer kernel.
+//! - `deltanet`: Gated DeltaNet recurrent linear-attention kernel.
+//! - `ssm_pool`: Fixed-address GPU state pools for recurrent layers.
+//! - `linear`: Quantized `QMatMul` packing & linear projection helpers.
+//! - `gpu_sampler`: On-device sampling (temperature, top-k, top-p, repetition penalty).
 
+use serde::{Deserialize, Serialize};
+
+pub type SeqId = u64;
+
+/// MLP gated activation family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HiddenAct {
+    SiLU,
+    GeLU,
+    ReLU2,
+}
+
+/// KV-cache storage dtype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KvDtype {
+    F16,
+    BF16,
+    Q8,
+    Q4,
+}
+
+/// Sampling parameters shared by the scheduler, GPU sampler, and HTTP server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampleParams {
+    pub temperature: f32,        // 0.0 = greedy
+    pub top_p: f32,              // nucleus sampling threshold
+    pub top_k: usize,            // 0 = disabled
+    pub repetition_penalty: f32, // 1.0 = disabled
+    pub max_new_tokens: usize,
+}
+
+impl Default for SampleParams {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            max_new_tokens: 512,
+        }
+    }
+}
+
+pub mod aten;
+pub mod deltanet;
+pub mod flash_paged;
+pub mod gpu_sampler;
+pub mod linear;
+pub mod mamba2;
+pub mod moe;
+pub mod ssm_pool;
 pub mod vulkan;
 
 pub use vulkan::{VulkanContext, VulkanDeviceInfo};

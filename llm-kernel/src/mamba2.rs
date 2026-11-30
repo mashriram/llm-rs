@@ -16,9 +16,9 @@ use anyhow::{anyhow, Result};
 use candle_core::{DType, Tensor};
 use parking_lot::Mutex;
 
-use crate::backends::ssm_pool::SsmStatePool;
+use crate::ssm_pool::SsmStatePool;
 
-pub(crate) struct Mamba2Params<'a> {
+pub struct Mamba2Params<'a> {
     pub in_t: &'a Tensor,
     pub ssm_in_weight: &'a str,
     pub conv1d_weight: &'a str,
@@ -37,7 +37,7 @@ pub(crate) struct Mamba2Params<'a> {
     pub decode_seq_slots: Option<&'a Tensor>,
 }
 
-pub(crate) fn run_mamba2<FProj, FWeight>(
+pub fn run_mamba2<FProj, FWeight>(
     params: Mamba2Params<'_>,
     ssm_pool: &Mutex<SsmStatePool>,
     local_cache: &mut HashMap<String, Tensor>,

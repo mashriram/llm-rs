@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 /// on `device`, returning `(qmatmul, approx_vram_bytes)`.
 /// Returns `Ok(None)` when `in_features` is not divisible by the GGML block
 /// size (32) so the caller can keep it as a dense tensor.
-pub(crate) fn pack_dense_to_qmatmul(
+pub fn pack_dense_to_qmatmul(
     dense_f32: &Tensor,
     ggml_dtype: GgmlDType,
     device: &Device,
@@ -46,7 +46,7 @@ pub(crate) fn pack_dense_to_qmatmul(
 /// `qmatmul_cache` (GGUF or re-packed quantized SafeTensors) or a dense weight
 /// from `weights`/`local_cache`.
 #[allow(dead_code)]
-pub(crate) fn forward_linear(
+pub fn forward_linear(
     x: &Tensor,
     weight_name: &str,
     explicit_dequantize: bool,

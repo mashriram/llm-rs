@@ -285,71 +285,7 @@ pub enum Operator {
     },
 }
 
-mod serde_f64_nonfinite {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
-        if v.is_nan() {
-            s.serialize_str("nan")
-        } else if *v == f64::INFINITY {
-            s.serialize_str("inf")
-        } else if *v == f64::NEG_INFINITY {
-            s.serialize_str("-inf")
-        } else {
-            s.serialize_f64(*v)
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum NumOrStr {
-            Num(f64),
-            Str(String),
-        }
-        match NumOrStr::deserialize(d)? {
-            NumOrStr::Num(x) => Ok(x),
-            NumOrStr::Str(s) => match s.as_str() {
-                "inf" | "Infinity" | "+inf" | "+Infinity" => Ok(f64::INFINITY),
-                "-inf" | "-Infinity" => Ok(f64::NEG_INFINITY),
-                "nan" | "NaN" => Ok(f64::NAN),
-                other => Err(serde::de::Error::custom(format!("invalid float string `{other}`"))),
-            },
-        }
-    }
-}
-
-/// A typed ATen call argument.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", content = "v")]
-pub enum AtenArg {
-    /// An activation produced earlier in the graph (or a graph input).
-    Act(String),
-    /// A parameter/buffer/constant stored with the graph's weights.
-    Weight(String),
-    Acts(Vec<AtenArg>),
-    OptActs(Vec<Option<AtenArg>>),
-    Int(i64),
-    Ints(Vec<i64>),
-    Float(#[serde(with = "serde_f64_nonfinite")] f64),
-    Floats(Vec<f64>),
-    Bool(bool),
-    Bools(Vec<bool>),
-    Dtype(String),
-    Str(String),
-    None,
-}
-
-impl AtenArg {
-    fn collect_acts(&self, out: &mut Vec<String>) {
-        match self {
-            AtenArg::Act(n) => out.push(n.clone()),
-            AtenArg::Acts(v) => v.iter().for_each(|a| a.collect_acts(out)),
-            AtenArg::OptActs(v) => v.iter().flatten().for_each(|a| a.collect_acts(out)),
-            _ => {}
-        }
-    }
-}
+pub use llm_kernel::aten::AtenArg;
 
 impl Operator {
     /// Return all activation tensor names read by this operator.

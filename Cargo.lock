@@ -1952,6 +1952,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "candle-core",
+ "candle-flash-attn",
+ "candle-nn",
+ "parking_lot 0.13.0",
+ "serde",
  "tokio",
  "wgpu",
 ]

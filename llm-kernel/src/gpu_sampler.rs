@@ -18,7 +18,7 @@
 use anyhow::Result;
 use candle_core::{DType, Tensor, D};
 
-use crate::types::SampleParams;
+use crate::SampleParams;
 
 /// Bisection steps for the top-k / top-p thresholds (2^-30 of the range).
 const BISECT_STEPS: usize = 30;
@@ -45,7 +45,7 @@ fn bisect_threshold(p: &Tensor, target: &Tensor, use_mass: bool) -> Result<Tenso
 /// Sample one token per row. `logits`: `[rows, vocab]` (any float dtype);
 /// `params[r]` / `history[r]` belong to row `r` (history only matters when the
 /// repetition penalty is active).
-pub(crate) fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>]) -> Result<Vec<u32>> {
+pub fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>]) -> Result<Vec<u32>> {
     let (rows, vocab) = logits.dims2()?;
     let dev = logits.device().clone();
     let mut l = logits.to_dtype(DType::F32)?.contiguous()?;

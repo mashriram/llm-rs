@@ -1,18 +1,16 @@
 pub mod candle;
 pub mod vision;
 pub mod audio;
+pub mod aten;
 
-// Internal sub-modules — not exposed through `pub use`; imported by candle.rs.
+// Core compute kernels live in `llm-kernel` and are re-exported here for internal use.
+pub(crate) use llm_kernel::{
+    deltanet, flash_paged, gpu_sampler, linear, mamba2, moe, ssm_pool,
+};
+
+// Backend-specific orchestrator helpers.
 pub(crate) mod attention;
-pub(crate) mod deltanet;
+pub(crate) mod cuda_graph;
 pub(crate) mod ir_ops;
-pub(crate) mod linear;
-pub(crate) mod mamba2;
-pub(crate) mod moe;
 pub(crate) mod multimodal;
 pub(crate) mod weights;
-pub(crate) mod flash_paged;
-pub(crate) mod cuda_graph;
-pub(crate) mod ssm_pool;
-pub mod aten;
-pub(crate) mod gpu_sampler;

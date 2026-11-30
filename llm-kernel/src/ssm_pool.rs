@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor};
-use crate::types::SeqId;
+use crate::SeqId;
 
 /// Initial sequence slot capacity (slot 0 is reserved as CUDA-graph scratch).
 /// Kept small (4 slots = 1 scratch + 3 concurrent) so large-state SSM models
@@ -24,7 +24,7 @@ use crate::types::SeqId;
 const INITIAL_CAPACITY: usize = 4;
 
 /// Manages fixed-address device state pools for all SSM / DeltaNet layers.
-pub(crate) struct SsmStatePool {
+pub struct SsmStatePool {
     capacity: usize,
     /// Monotonically incremented whenever any pool tensor is (re)allocated, so
     /// captured CUDA graphs that baked in old pool pointers invalidate automatically.
@@ -44,7 +44,7 @@ impl Default for SsmStatePool {
 }
 
 impl SsmStatePool {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         // Slot 0 is reserved as scratch; slots 1..INITIAL_CAPACITY are allocatable.
         let free_slots: Vec<usize> = (1..INITIAL_CAPACITY).rev().collect();
         Self {
@@ -57,13 +57,13 @@ impl SsmStatePool {
         }
     }
 
-    pub(crate) fn pool_gen(&self) -> u64 {
+    pub fn pool_gen(&self) -> u64 {
         self.pool_gen
     }
 
     /// Assign (or reuse) a stable slot `>= 1` for each sequence in `seq_ids`.
     /// Newly allocated slots are zeroed in every existing layer pool.
-    pub(crate) fn assign_slots(&mut self, seq_ids: &[SeqId]) -> Result<Vec<u32>> {
+    pub fn assign_slots(&mut self, seq_ids: &[SeqId]) -> Result<Vec<u32>> {
         let mut slots = Vec::with_capacity(seq_ids.len());
         let mut newly_assigned = Vec::new();
         for &sid in seq_ids {
@@ -100,7 +100,7 @@ impl SsmStatePool {
     }
 
     /// Release a sequence's slot back to the free list.
-    pub(crate) fn clear_sequence(&mut self, seq_id: SeqId) {
+    pub fn clear_sequence(&mut self, seq_id: SeqId) {
         if let Some(slot) = self.seq_to_slot.remove(&seq_id) {
             self.free_slots.push(slot);
         }
@@ -108,7 +108,7 @@ impl SsmStatePool {
 
     /// Ensure the Conv1d pool for `layer_idx` exists and return a handle to it.
     /// Shape: `[capacity, pad_len * d_conv]` (F32).
-    pub(crate) fn get_or_init_conv_pool(
+    pub fn get_or_init_conv_pool(
         &mut self,
         layer_idx: usize,
         pad_len: usize,
@@ -128,7 +128,7 @@ impl SsmStatePool {
 
     /// Ensure the recurrent matrix state pool for `layer_idx` exists and return a handle.
     /// Shape: `[capacity, n_heads * d_head * d_state]` (F32).
-    pub(crate) fn get_or_init_rec_pool(
+    pub fn get_or_init_rec_pool(
         &mut self,
         layer_idx: usize,
         n_heads: usize,

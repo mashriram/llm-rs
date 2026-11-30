@@ -31,7 +31,7 @@
 use anyhow::Result;
 use candle_core::{Device, Tensor};
 
-use crate::types::KvDtype;
+use crate::KvDtype;
 
 /// Whether the fused attention path applies to this layer's KV
 /// configuration. Independent of any particular request - purely a
@@ -42,7 +42,7 @@ use crate::types::KvDtype;
 /// 8) - checking it here means an incompatible future model/layer routes to
 /// the existing loop instead of failing at the kernel call itself.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> bool {
+pub fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> bool {
     // Temporary diagnostic escape hatch while verifying this path's
     // correctness against the pre-existing loop - not a permanent feature.
     // Cached (not re-read every layer/step): `std::env::var` is a real
@@ -62,7 +62,7 @@ pub(crate) fn is_eligible(dtype: KvDtype, device: &Device, head_dim: usize) -> b
 
 /// Inputs for one layer's fused attention call.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) struct FlashPagedArgs<'a> {
+pub struct FlashPagedArgs<'a> {
     /// Rotated Q, shape `(1, total_q_tokens, n_heads_q, head_dim)`.
     pub q: &'a Tensor,
     pub head_dim: usize,
@@ -86,7 +86,7 @@ pub(crate) struct FlashPagedArgs<'a> {
 /// Returns `Err` for a real failure once eligible, never a silent fallback
 /// to the slower loop.
 #[cfg(feature = "cuda")]
-pub(crate) fn try_run(
+pub fn try_run(
     kv_dtype: KvDtype,
     device: &Device,
     args: &FlashPagedArgs,
@@ -156,7 +156,7 @@ pub(crate) fn try_run(
 }
 
 #[cfg(not(feature = "cuda"))]
-pub(crate) fn try_run(
+pub fn try_run(
     _kv_dtype: KvDtype,
     _device: &Device,
     _args: &FlashPagedArgs,
@@ -177,11 +177,11 @@ pub(crate) fn try_run(
 
 /// Tokens per KV page for the paged path (the paged flash kernel tiles K/V
 /// in 32-token chunks, so pages must be a multiple of 32).
-pub(crate) const PAGED_BLOCK_SIZE: usize = 32;
+pub const PAGED_BLOCK_SIZE: usize = 32;
 
 /// Per-step tables shared by every layer of one forward pass.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) struct PagedStep {
+pub struct PagedStep {
     /// `[total_new_tokens]` u32: destination slot (`block * PAGE + offset`).
     pub slots: Tensor,
     /// `[batch, max_blocks]` u32, zero-padded.
@@ -197,9 +197,9 @@ pub(crate) struct PagedStep {
 
 impl PagedStep {
     /// `seq_lens_before[i]`: tokens already cached for sequence `i`.
-    pub(crate) fn build(
+    pub fn build(
         cu_seqlens: &[u32],
-        block_tables: &[Vec<crate::types::BlockId>],
+        block_tables: &[Vec<u32>],
         seq_lens_before: &[usize],
         device: &Device,
     ) -> Result<Self> {
@@ -248,7 +248,7 @@ impl PagedStep {
 
 /// Write this step's new K/V rows (`[tokens, n_kv * head_dim]`) into a pool
 /// (`[blocks, PAGE, n_kv, head_dim]`) in place.
-pub(crate) fn write_pool(pool: &Tensor, slots: &Tensor, new_rows: &Tensor) -> Result<()> {
+pub fn write_pool(pool: &Tensor, slots: &Tensor, new_rows: &Tensor) -> Result<()> {
     let (nb, page, nkv, hd) = pool.dims4()?;
     let d = nkv * hd;
     let flat = pool.reshape((nb * page, d))?;
@@ -260,7 +260,7 @@ pub(crate) fn write_pool(pool: &Tensor, slots: &Tensor, new_rows: &Tensor) -> Re
 
 /// One paged-attention call for the whole batch. `q`: `[tokens, heads, hd]`.
 #[cfg(feature = "cuda")]
-pub(crate) fn paged_attention(
+pub fn paged_attention(
     q: &Tensor,
     k_pool: &Tensor,
     v_pool: &Tensor,
@@ -289,7 +289,7 @@ pub(crate) fn paged_attention(
 }
 
 #[cfg(not(feature = "cuda"))]
-pub(crate) fn paged_attention(
+pub fn paged_attention(
     _q: &Tensor,
     _k_pool: &Tensor,
     _v_pool: &Tensor,
@@ -302,7 +302,7 @@ pub(crate) fn paged_attention(
 
 /// Whether the paged KV path applies: CUDA build, CUDA device, F16/BF16 KV,
 /// every layer's head_dim supported by the kernel. Decided once at load.
-pub(crate) fn paged_eligible(dtype: KvDtype, device: &Device, head_dims: impl IntoIterator<Item = usize>) -> bool {
+pub fn paged_eligible(dtype: KvDtype, device: &Device, head_dims: impl IntoIterator<Item = usize>) -> bool {
     if !cfg!(feature = "cuda") || !matches!(device, Device::Cuda(_)) || !matches!(dtype, KvDtype::F16 | KvDtype::BF16) {
         return false;
     }

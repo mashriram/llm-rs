@@ -15,12 +15,7 @@ pub type BlockId = u32;
 pub type GgufMeta = std::collections::HashMap<String, candle_core::quantized::gguf_file::Value>;
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HiddenAct {
-    SiLU,
-    GeLU,
-    ReLU2,
-}
+pub use llm_kernel::{HiddenAct, KvDtype, SampleParams};
 
 /// Single source of truth for detecting whether a model belongs to the Gemma family.
 ///
@@ -218,14 +213,7 @@ pub struct KvCacheConfig {
     pub dtype: KvDtype,
 }
 
-/// KV cache element type. Independent of weight dtype.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvDtype { 
-    F16, 
-    BF16, 
-    Q8,
-    Q4,
-}
+// `KvDtype` is re-exported from `llm_kernel` above.
 
 /// Where one image/audio input comes from. Raw bytes are the server path
 /// (base64 `data:` URLs decoded at the HTTP layer); `Path` is for local CLI
@@ -275,27 +263,7 @@ pub struct InferRequest {
     pub media: MediaInputs,
 }
 
-/// Sampling hyperparameters. Mirrors MLC-LLM's SamplerConfig.
-#[derive(Debug, Clone)]
-pub struct SampleParams {
-    pub temperature: f32,    // 0.0 = greedy
-    pub top_p: f32,          // nucleus sampling threshold
-    pub top_k: usize,        // 0 = disabled
-    pub repetition_penalty: f32,  // 1.0 = disabled
-    pub max_new_tokens: usize,
-}
-
-impl Default for SampleParams {
-    fn default() -> Self {
-        Self { 
-            temperature: 1.0, 
-            top_p: 1.0, 
-            top_k: 0, 
-            repetition_penalty: 1.0, 
-            max_new_tokens: 512 
-        }
-    }
-}
+// `SampleParams` is re-exported from `llm_kernel` above.
 
 /// Input to a single forward pass: a batch of sequences.
 /// Prefill and decode sequences may be mixed (Varlen path).

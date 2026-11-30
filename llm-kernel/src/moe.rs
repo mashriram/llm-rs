@@ -26,7 +26,7 @@ use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{DType, Device, Module, Tensor};
 use serde::{Deserialize, Serialize};
 
-use crate::types::HiddenAct;
+use crate::HiddenAct;
 
 /// Weights for one MoE expert (SwiGLU / GeGLU gated MLP).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ fn apply_act(t: &Tensor, act: HiddenAct) -> Result<Tensor> {
 /// Pure-device Top-K routing: given softmax probabilities `probs` of shape `[T, E]` (F32),
 /// returns `(topk_ids: [T, K] u32, topk_weights: [T, K] f32)` entirely on-device with zero
 /// CPU synchronization.
-pub(crate) fn device_topk_indices_and_weights(
+pub fn device_topk_indices_and_weights(
     probs: &Tensor,
     k: usize,
     norm_topk_prob: bool,
@@ -124,7 +124,7 @@ fn group_active_experts(
 
 /// Returns `true` iff a 3D `QTensor` can execute directly via `QTensor::indexed_moe_forward`
 /// (single fused quantized CUDA kernel, zero host sync, zero FP32 dequant).
-pub(crate) fn qtensor_supports_fused_cuda_moe(qt: &QTensor) -> bool {
+pub fn qtensor_supports_fused_cuda_moe(qt: &QTensor) -> bool {
     matches!(qt.device(), Device::Cuda(_))
         && qt.rank() == 3
         && matches!(
@@ -168,7 +168,7 @@ fn slice_qtensor_expert_qmatmul(
 /// Computes Top-K on-device and executes **only active experts** in batched projections
 /// (never runs inactive experts, regardless of `E`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_moe<FProj>(
+pub fn run_moe<FProj>(
     x: &Tensor,
     router_weight: &str,
     experts: &[MoeExpertWeights],
@@ -248,7 +248,7 @@ where
 /// - **Fallback (CPU/Metal/spilled `QTensor`s):** slices ONLY the active experts' raw
 ///   quantized bytes into 2D `QMatMul`s — never dequantizing or uploading inactive experts.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_packed_moe<FProj, FWeight>(
+pub fn run_packed_moe<FProj, FWeight>(
     x: &Tensor,
     router_weight: &str,
     packed: &PackedMoeExperts,
