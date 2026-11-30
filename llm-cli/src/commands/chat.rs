@@ -4,54 +4,53 @@ use std::path::PathBuf;
 use std::io::{self, Write, BufRead};
 use llm_core::types::{InferRequest, SampleParams};
 use llm_scheduler::engine::ServingEngine;
-use clap::Parser;
+use clap::Args;
 use llm_cli::{
     load_candle_backend, log_compiled_backend_support, maybe_prepend_bos, render_prompt,
-    resolve_eos_token_ids, ChatMessage,
+    resolve_eos_token_ids, resolve_tokenizer_path, ChatMessage,
 };
 
-#[derive(Parser, Debug)]
-#[command(author, version, about = "Interactive multi-turn chat CLI with multimodal support")]
-struct Args {
-    /// Path to GGUF model file
-    #[arg(long)]
-    model_path: String,
+#[derive(Args, Debug)]
+pub struct ChatArgs {
+    /// Path to model file (GGUF) or model directory (safetensors).
+    #[arg(value_name = "MODEL")]
+    pub model_path: String,
 
-    /// Path to tokenizer.json
-    #[arg(long)]
-    tokenizer_path: String,
+    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    #[arg(long = "tokenizer", alias = "tokenizer-path")]
+    pub tokenizer_path: Option<String>,
 
-    /// Sampling temperature (0.0 = greedy)
+    /// Sampling temperature (0.0 = greedy).
     #[arg(long, default_value_t = 0.7)]
-    temperature: f32,
+    pub temperature: f32,
 
-    /// Top-p nucleus sampling
+    /// Top-p nucleus sampling.
     #[arg(long, default_value_t = 0.9)]
-    top_p: f32,
+    pub top_p: f32,
 
-    /// Maximum new tokens per response
-    #[arg(long, default_value_t = 512)]
-    max_new_tokens: usize,
+    /// Maximum new tokens per response.
+    #[arg(short = 'n', long, default_value_t = 512)]
+    pub max_new_tokens: usize,
 
-    /// Repetition penalty
+    /// Repetition penalty.
     #[arg(long, default_value_t = 1.1)]
-    repetition_penalty: f32,
+    pub repetition_penalty: f32,
 
-    /// Explicit dequantize mode (slower, uses F16 weights)
+    /// Explicit dequantize mode (slower, uses F16 weights).
     #[arg(long, default_value_t = false)]
-    explicit_dequantize: bool,
+    pub explicit_dequantize: bool,
 
-    /// Force embedding tables to VRAM (GPU) instead of CPU system RAM
+    /// Force embedding tables to VRAM (GPU) instead of CPU system RAM.
     #[arg(long, default_value_t = false)]
-    use_vram_embeddings: bool,
+    pub use_vram_embeddings: bool,
 
-    /// Explicit path to multimodal projector (mmproj) GGUF file
-    #[arg(long)]
-    mmproj_path: Option<PathBuf>,
+    /// Explicit path to multimodal projector (mmproj) GGUF file.
+    #[arg(long = "mmproj", alias = "mmproj-path")]
+    pub mmproj_path: Option<PathBuf>,
 
-    /// System prompt (optional)
+    /// System prompt (optional).
     #[arg(long)]
-    system_prompt: Option<String>,
+    pub system_prompt: Option<String>,
 }
 
 // Chat-template rendering (render_prompt/try_jinja_render/manual_format) and
@@ -179,23 +178,21 @@ fn print_help() {
     println!("    /exit, /quit  - Exit chat\n");
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-    let args = Args::parse();
+pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
     log_compiled_backend_support();
 
-    // Validate arguments up front with actionable errors rather than
-    // failing deep inside model/tokenizer loading with a raw io::Error.
     let model_path = std::path::Path::new(&args.model_path);
     if !model_path.exists() {
-        anyhow::bail!("model file not found at {}: pass a valid --model-path", args.model_path);
+        anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
     }
-    let tokenizer_path = std::path::Path::new(&args.tokenizer_path);
+    let tokenizer_path = match args.tokenizer_path {
+        Some(p) => PathBuf::from(p),
+        None => resolve_tokenizer_path(model_path)?,
+    };
     if !tokenizer_path.exists() {
         anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
-            args.tokenizer_path
+            "tokenizer.json not found at {}: pass --tokenizer explicitly with a valid path",
+            tokenizer_path.display()
         );
     }
 
@@ -203,7 +200,7 @@ async fn main() -> anyhow::Result<()> {
     println!("  llm-rs Interactive Chat");
     println!("══════════════════════════════════════════════");
     println!("  Model:     {}", args.model_path);
-    println!("  Tokenizer: {}", args.tokenizer_path);
+    println!("  Tokenizer: {}", tokenizer_path.display());
     println!("  Temp: {}  Top-p: {}  Max tokens: {}", args.temperature, args.top_p, args.max_new_tokens);
     println!("  Type /help for commands");
     println!("══════════════════════════════════════════════\n");
@@ -211,8 +208,8 @@ async fn main() -> anyhow::Result<()> {
     // Load tokenizer
     println!("Loading tokenizer...");
     let tokenizer = Arc::new(
-        llm_core::tokenizer::LlmTokenizer::from_file(&args.tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", args.tokenizer_path, e))?,
+        llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path)
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", tokenizer_path.display(), e))?,
     );
 
     // Load model

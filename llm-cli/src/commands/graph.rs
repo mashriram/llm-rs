@@ -9,42 +9,39 @@ use std::path::PathBuf;
 use std::time::Instant;
 use anyhow::{anyhow, Result};
 use candle_core::{DType, Device, Tensor};
-use clap::Parser;
+use clap::Args;
 use llm_core::backends::candle::CandleBackend;
 use llm_core::graph::{GraphIr, GRAPH_IR_FILENAME};
 
-#[derive(Parser, Debug)]
-#[command(author, version, about = "Execute any declarative Graph IR (graph.ir.json) model natively")]
-struct Args {
+#[derive(Args, Debug)]
+pub struct GraphArgs {
     /// Model directory containing `graph.ir.json` and `.safetensors` weights.
-    #[arg(long)]
-    model_dir: PathBuf,
+    #[arg(value_name = "MODEL_DIR")]
+    pub model_dir: PathBuf,
 
-    /// Optional explicit path to `graph.ir.json` (defaults to `<model_dir>/graph.ir.json`).
+    /// Optional explicit path to `graph.ir.json` (defaults to `<MODEL_DIR>/graph.ir.json`).
     #[arg(long)]
-    ir_path: Option<PathBuf>,
+    pub ir_path: Option<PathBuf>,
 
     /// Optional reference safetensors file (e.g. `vision.ir.check.safetensors`) containing
     /// input tensors and reference outputs to verify numerical accuracy against HF/PyTorch.
     #[arg(long)]
-    check: Option<PathBuf>,
+    pub check: Option<PathBuf>,
 
     /// Maximum allowed absolute error when `--check` is provided (default: 1e-2).
     #[arg(long, default_value_t = 1e-2)]
-    check_atol: f32,
+    pub check_atol: f32,
 
     /// Number of input patches for TimesFM demo forecast (default: 4).
     #[arg(long, default_value_t = 4)]
-    num_patches: usize,
+    pub num_patches: usize,
 
     /// Patch length for TimesFM input (default: 32).
     #[arg(long, default_value_t = 32)]
-    patch_length: usize,
+    pub patch_length: usize,
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-    let args = Args::parse();
+pub fn execute(args: GraphArgs) -> Result<()> {
 
     let ir_path = args.ir_path.unwrap_or_else(|| args.model_dir.join(GRAPH_IR_FILENAME));
     let ir = GraphIr::from_file(&ir_path)?;

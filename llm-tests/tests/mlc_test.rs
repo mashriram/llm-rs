@@ -10,7 +10,7 @@
 
 use llm_core::types::{
     ModelMeta, WeightDtype, SampleParams, KvCacheConfig, KvDtype,
-    TokenId, BatchInput, BatchOutput, InferRequest,
+    TokenId, BatchInput, BatchOutput,
 };
 
 use llm_core::conv_template::Conversation;
@@ -1295,7 +1295,7 @@ async fn test_http_chat_completions_response_has_choices() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let _json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
     assert!(json.get("choices").is_some(), "response must have 'choices' field");
     let choices = json["choices"].as_array().unwrap();
     assert!(!choices.is_empty(), "choices array must not be empty");
@@ -1364,7 +1364,7 @@ async fn test_http_models_endpoint_lists_model() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let _json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
     let body_str = std::str::from_utf8(&body_bytes).unwrap();
     assert!(
         body_str.contains(&model_name),

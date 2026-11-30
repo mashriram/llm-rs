@@ -2,69 +2,87 @@ use std::sync::Arc;
 use std::time::Instant;
 use llm_scheduler::engine::ServingEngine;
 use llm_core::types::{InferRequest, SampleParams};
-use clap::Parser;
+use clap::Args;
 use llm_cli::{
     ChatMessage, consume_generation, load_candle_backend, log_compiled_backend_support,
     maybe_prepend_bos, print_gen_stats, render_prompt, resolve_eos_token_ids,
+    resolve_tokenizer_path,
 };
 
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
-struct Args {
-    #[arg(long)]
-    model_path: String,
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Path to the model file (GGUF) or model directory (safetensors).
+    #[arg(value_name = "MODEL")]
+    pub model_path: String,
 
-    #[arg(long)]
-    tokenizer_path: String,
+    /// Prompt text (can also be passed via --prompt / -p).
+    #[arg(value_name = "PROMPT")]
+    pub prompt_pos: Option<String>,
 
-    #[arg(long, default_value = "Explain the theory of relativity in 2 sentences.")]
-    prompt: String,
+    /// Prompt text (overrides positional PROMPT if given).
+    #[arg(short, long)]
+    pub prompt: Option<String>,
 
+    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    #[arg(long = "tokenizer", alias = "tokenizer-path")]
+    pub tokenizer_path: Option<String>,
+
+    /// Sampling temperature (0.0 = greedy).
     #[arg(long, default_value_t = 0.0)]
-    temperature: f32,
+    pub temperature: f32,
 
+    /// Top-p nucleus sampling.
     #[arg(long, default_value_t = 1.0)]
-    top_p: f32,
+    pub top_p: f32,
 
+    /// Repetition penalty (1.0 = disabled).
     #[arg(long, default_value_t = 1.0)]
-    repetition_penalty: f32,
+    pub repetition_penalty: f32,
 
+    /// Explicit dequantize mode (slower, uses F16 weights).
     #[arg(long, default_value_t = false)]
-    explicit_dequantize: bool,
+    pub explicit_dequantize: bool,
 
+    /// Force embedding tables to VRAM (GPU) instead of CPU system RAM.
     #[arg(long, default_value_t = false)]
-    use_vram_embeddings: bool,
+    pub use_vram_embeddings: bool,
 
-    /// Explicit path to multimodal projector (mmproj) GGUF file
-    #[arg(long)]
-    mmproj_path: Option<String>,
+    /// Explicit path to multimodal projector (mmproj) GGUF file.
+    #[arg(long = "mmproj", alias = "mmproj-path")]
+    pub mmproj_path: Option<String>,
 
-    #[arg(long, default_value_t = 50)]
-    max_new_tokens: usize,
+    /// Maximum number of tokens to generate.
+    #[arg(short = 'n', long, default_value_t = 128)]
+    pub max_new_tokens: usize,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-    let args = Args::parse();
+pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     log_compiled_backend_support();
 
     let model_path = std::path::Path::new(&args.model_path);
     if !model_path.exists() {
-        anyhow::bail!("model file not found at {}: pass a valid --model-path", args.model_path);
+        anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
     }
-    let tokenizer_path = std::path::Path::new(&args.tokenizer_path);
+    let tokenizer_path = match args.tokenizer_path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => resolve_tokenizer_path(model_path)?,
+    };
     if !tokenizer_path.exists() {
         anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
-            args.tokenizer_path
+            "tokenizer.json not found at {}: pass --tokenizer explicitly with a valid path",
+            tokenizer_path.display()
         );
     }
 
-    println!("Loading tokenizer from {}...", args.tokenizer_path);
+    let user_prompt = args
+        .prompt
+        .or(args.prompt_pos)
+        .unwrap_or_else(|| "Explain the theory of relativity in 2 sentences.".to_string());
+
+    println!("Loading tokenizer from {}...", tokenizer_path.display());
     let tokenizer = Arc::new(
-        llm_core::tokenizer::LlmTokenizer::from_file(&args.tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", args.tokenizer_path, e))?,
+        llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path)
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", tokenizer_path.display(), e))?,
     );
 
     println!("Loading model from {}...", args.model_path);
@@ -87,13 +105,13 @@ async fn main() -> anyhow::Result<()> {
     let mut rx = engine.subscribe();
 
     let prompt = render_prompt(
-        &[ChatMessage { role: "user".to_string(), content: args.prompt.clone() }],
+        &[ChatMessage { role: "user".to_string(), content: user_prompt.clone() }],
         &meta,
     );
     let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
     maybe_prepend_bos(&mut prompt_tokens, &meta);
     let prompt_len = prompt_tokens.len();
-    println!("Prompt ({} tokens): \"{}\"", prompt_len, args.prompt);
+    println!("Prompt ({} tokens): \"{}\"", prompt_len, user_prompt);
     println!("Prompt token IDs: {:?}", prompt_tokens);
 
     let req = InferRequest {

@@ -1,10 +1,6 @@
 //! `llm devices` — print this machine's auto-detected HardwareProfile.
-//!
-//! Per goal.md's CLI contract: report what HardwareProfile picked, with no
-//! model loaded, so a user can confirm hardware detection before serving.
 
-fn main() {
-    tracing_subscriber::fmt::init();
+pub fn execute() {
     llm_cli::log_compiled_backend_support();
     let profile = llm_core::profile::HardwareProfile::get();
 

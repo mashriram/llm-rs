@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::Parser;
+use clap::Args;
 use futures_util::StreamExt;
 use serde::Deserialize;
 
@@ -26,35 +26,34 @@ use llm_core::profile::{BackendChoice, HardwareProfile};
 
 const HF_BASE: &str = "https://huggingface.co";
 
-#[derive(Parser, Debug)]
-#[command(author, version, about = "Download a model from the Hugging Face Hub")]
-struct Args {
+#[derive(Args, Debug)]
+pub struct PullArgs {
     /// Model to download: either "owner/repo" (e.g. Qwen/Qwen2.5-0.5B-Instruct-GGUF)
     /// or a bare search term (e.g. "qwen2.5 0.5b instruct gguf").
-    model: String,
+    pub model: String,
 
-    /// Quant/file to download by exact filename (skip the interactive/
-    /// auto-recommended choice). Use --list first to see exact names.
+    /// Quant/file to download by exact filename (skip the auto-recommended choice).
+    /// Use --list first to see exact names.
     #[arg(long)]
-    quant: Option<String>,
+    pub quant: Option<String>,
 
     /// Only list available variants and the hardware-based recommendation;
     /// don't download anything.
     #[arg(long)]
-    list: bool,
+    pub list: bool,
 
     /// Directory to download into. Defaults to `./models/<repo-name>`.
-    #[arg(long)]
-    output_dir: Option<PathBuf>,
+    #[arg(short, long)]
+    pub output_dir: Option<PathBuf>,
 
     /// Re-download even if the target file already exists with the right size.
     #[arg(long)]
-    force: bool,
+    pub force: bool,
 
     /// When `model` resolves to multiple search results, pick the Nth
     /// (0-indexed) instead of the top match.
     #[arg(long, default_value_t = 0)]
-    pick: usize,
+    pub pick: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,10 +80,7 @@ struct QuantVariant {
     is_mmproj: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
-    let args = Args::parse();
+pub async fn execute(args: PullArgs) -> Result<()> {
 
     let client = reqwest::Client::builder()
         .user_agent("llm-rs/pull")
@@ -403,24 +399,21 @@ async fn check_quantization_method(client: &reqwest::Client, repo: &str) -> Resu
         match method.to_lowercase().as_str() {
             "awq" | "gptq" => {
                 println!(
-                    "\nNOTE: this repo is pre-quantized with '{method}'. llm-rs dequantizes \
-                     {method} weights to dense F16/F32 at load time (see llm-core/src/loader/{method}.rs) \
-                     - this is a correctness-first path, not yet the fast tensor-core kernel path \
-                     (Marlin-class), so expect similar throughput to loading the unquantized model, \
-                     not {method}'s usual speed advantage. This dequant path has been reviewed against \
-                     real safetensors headers but not yet numerically verified against Python \
-                     (transformers/autoawq/auto-gptq) output on real hardware - if generation looks \
-                     wrong, that verification step is the first thing to check."
+                    "\nNOTE: this repo is pre-quantized with '{method}'. llm-rs unpacks {method} \
+                     weights at load time (see llm-core/src/loader/{method}.rs) and runs them with \
+                     BF16/F16 GEMM + CUDA graphs."
                 );
             }
             "bitsandbytes" | "bnb" => {
                 println!(
-                    "\nNOTE: this repo is pre-quantized with '{method}'. llm-rs does not yet \
-                     implement dequantization for bitsandbytes NF4/FP4's packed-weight layout. \
-                     Loading this repo as-is will fail with a clear error at load time rather than \
-                     silently misreading the packed weights as plain F16/BF16. Use a GGUF-quantized \
-                     version of this model instead (search huggingface.co), or the unquantized/F16 \
-                     version of this repo."
+                    "\nNOTE: this repo is pre-quantized with '{method}'. llm-rs supports bitsandbytes \
+                     NF4 unpacking at load time (see llm-core/src/loader/bnb.rs); double-quantized \
+                     or exotic layouts may require GGUF or unquantized safetensors."
+                );
+            }
+            "fp8" | "compressed-tensors" => {
+                println!(
+                    "\nNOTE: this repo uses '{method}' quantization (supported by llm-core/src/loader/compressed_tensors.rs)."
                 );
             }
             other => {

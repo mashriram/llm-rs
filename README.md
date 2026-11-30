@@ -117,57 +117,51 @@ cargo build --release --features metal --workspace --exclude llm-py
 
 ## Quick start
 
-Download a model (public HF repos only; picks a quant matching your
-detected hardware if you don't specify one):
+All CLI operations are unified under the single `llm` binary (`target/release/llm`):
+
+Download a model (public HF repos; picks a quant matching your detected hardware if you don't specify one):
 
 ```bash
-cargo run --release --bin pull -- Qwen/Qwen2.5-0.5B-Instruct-GGUF
+llm pull Qwen/Qwen2.5-0.5B-Instruct-GGUF
 ```
 
-Chat with it interactively (supports inline `/image <path>` and
-`/audio <path>` for multimodal models):
+Chat interactively (supports inline `/image <path>` and `/audio <path>` for multimodal models; `tokenizer.json` is auto-discovered next to the model):
 
 ```bash
-cargo run --release --bin chat -- \
-  --model-path <path/to/model.gguf> \
-  --tokenizer-path <path/to/tokenizer.json>
+llm chat <path/to/model.gguf>
 ```
 
 One-shot generation for scripting:
 
 ```bash
-cargo run --release --bin run_model -- \
-  --model-path <path/to/model.gguf> \
-  --tokenizer-path <path/to/tokenizer.json> \
-  --prompt "Explain the theory of relativity in 2 sentences."
+llm run <path/to/model.gguf> "Explain the theory of relativity in 2 sentences."
 ```
 
-Run an OpenAI-compatible HTTP server:
+Run an OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`, `/health`, `/ready`, `/metrics`):
 
 ```bash
-cargo run --release --bin llm-cli -- \
-  --model-path <path/to/model.gguf> \
-  --tokenizer-path <path/to/tokenizer.json> \
-  --port 8080
+llm serve <path/to/model.gguf> --port 8080 --api-key <secret>
 ```
 
 Check what hardware was detected without loading a model:
 
 ```bash
-cargo run --release --bin devices
+llm devices
 ```
 
-Benchmark decode/prefill throughput:
+Benchmark single-stream and concurrent serving throughput:
 
 ```bash
-cargo run --release --bin benchmark_speed -- \
-  --model-path <path/to/model.gguf> \
-  --tokenizer-path <path/to/tokenizer.json>
+llm bench <path/to/model.gguf> --concurrency 1,8,32,64 --max-new-tokens 128
 ```
 
-All binaries share `--explicit-dequantize`, `--use-vram-embeddings`, and
-`--mmproj-path <path>` (for a model's separate multimodal projector file)
-where applicable.
+Execute a declarative Graph IR / HF-exported ATen IR model (`graph.ir.json`):
+
+```bash
+llm graph <path/to/model-dir>
+```
+
+Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to the model), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
 
 ## Testing
 
