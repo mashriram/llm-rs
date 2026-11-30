@@ -1,14 +1,20 @@
 //! Gated DeltaNet recurrent linear-attention execution (e.g. Qwen 3.5).
 //!
-//! Extracted from `candle.rs` for separation of concerns. Uses per-sequence
-//! rolling Conv1d state (`[kernel - 1, d_qkv]`) and recurrent matrix state
-//! (`[n_heads_v, d_head, d_head]`) so prefill and decode work seamlessly with
-//! continuous batching across CUDA, Metal, and CPU.
+//! Uses fixed-address device state pools (`SsmStatePool`) for rolling Conv1d state
+//! (`[capacity, (kernel - 1) * d_qkv]`) and recurrent matrix state
+//! (`[capacity, n_heads_v * d_head * d_head]`).
+//!
+//! - Pure decode steps (`decode_seq_slots.is_some()`) run all sequences in ONE batched
+//!   GPU pass with `index_select` + `scatter_set` — zero host loops, zero allocations,
+//!   and 100% CUDA-graph capture-safe.
+//! - Prefill steps share the exact same GPU pools via `slice_set`.
 
 use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use candle_core::{DType, Tensor};
 use parking_lot::Mutex;
+
+use crate::backends::ssm_pool::SsmStatePool;
 
 /// Inputs and weights for a single `Operator::GatedDeltaNet` execution.
 pub(crate) struct DeltaNetParams<'a> {
@@ -26,13 +32,15 @@ pub(crate) struct DeltaNetParams<'a> {
     pub eps: f32,
     pub seq_ids: &'a [u64],
     pub cu_seqlens: &'a [u32],
+    /// When `Some`, every sequence in the batch has 1 decode token (`total_tokens == B`)
+    /// and this `[B]` u32 device tensor maps each batch item to its `SsmStatePool` slot.
+    pub decode_seq_slots: Option<&'a Tensor>,
 }
 
 /// Execute a Gated DeltaNet recurrent linear-attention block for a packed batch.
 pub(crate) fn run_gated_deltanet<FProj, FWeight>(
     params: DeltaNetParams<'_>,
-    ssm_conv_state: &Mutex<HashMap<(u64, usize), Tensor>>,
-    ssm_recurrent_state: &Mutex<HashMap<(u64, usize), Tensor>>,
+    ssm_pool: &Mutex<SsmStatePool>,
     local_cache: &mut HashMap<String, Tensor>,
     mut run_proj: FProj,
     mut get_weight: FWeight,
@@ -74,6 +82,7 @@ where
         r => return Err(anyhow!("GatedDeltaNet: unsupported conv1d rank {r}")),
     };
     let kernel_size = conv_w.dim(0)?;
+    let pad_len = kernel_size.saturating_sub(1);
 
     let ssm_a_raw = get_weight(params.ssm_a, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
     // GGUF `ssm_a` is already `-exp(A_log)` (negative); HF `A_log` needs `-exp(A_log)`.
@@ -89,8 +98,101 @@ where
     let ssm_norm_w = get_weight(params.norm_weight, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
     let q_scale = 1.0f64 / (d_head as f64).sqrt();
 
+    let (conv_pool_opt, rec_pool) = {
+        let mut pool = ssm_pool.lock();
+        let cp = if pad_len > 0 {
+            Some(pool.get_or_init_conv_pool(params.layer_idx, pad_len, d_qkv, &dev)?)
+        } else {
+            None
+        };
+        let rp = pool.get_or_init_rec_pool(params.layer_idx, n_heads_v, d_head, d_head, &dev)?;
+        (cp, rp)
+    };
+
+    // Fast batched pure-GPU decode path (100% CUDA-graph capture-safe, zero host loops):
+    if let Some(seq_slots) = params.decode_seq_slots {
+        let b = seq_slots.dim(0)?;
+
+        // 1. Batched causal depthwise Conv1d + SiLU + in-place state scatter
+        let conv_acc = if let Some(ref conv_pool) = conv_pool_opt {
+            let prev = conv_pool.index_select(seq_slots, 0)?.reshape((b, pad_len, d_qkv))?;
+            let conv_in = Tensor::cat(&[&prev, &qkv_all.unsqueeze(1)?], 1)?; // [B, K, d_qkv]
+            let new_conv = conv_in.narrow(1, 1, pad_len)?.contiguous()?.reshape((b, pad_len * d_qkv))?;
+            let idx_conv = seq_slots.unsqueeze(1)?.broadcast_as((b, pad_len * d_qkv))?.contiguous()?;
+            conv_pool.scatter_set(&idx_conv, &new_conv, 0)?;
+            conv_in.broadcast_mul(&conv_w.unsqueeze(0)?)?.sum(1)?
+        } else {
+            qkv_all.broadcast_mul(&conv_w.narrow(0, 0, 1)?)?
+        };
+        let qkv_act = candle_nn::ops::silu(&conv_acc)?;
+
+        // 2. Split Q, K, V and L2-normalize Q and K per head
+        let q_raw = qkv_act.narrow(1, 0, qk_dim)?.reshape((b, n_heads_k, d_head))?;
+        let k_raw = qkv_act.narrow(1, qk_dim, qk_dim)?.reshape((b, n_heads_k, d_head))?;
+        let v_raw = qkv_act.narrow(1, 2 * qk_dim, d_inner)?.reshape((b, n_heads_v, d_head))?;
+
+        let l2_norm = |t: &Tensor| -> Result<Tensor> {
+            let denom = (t.sqr()?.sum_keepdim(2)? + 1e-6f64)?.sqrt()?;
+            Ok(t.broadcast_div(&denom)?)
+        };
+        let mut q_normed = (l2_norm(&q_raw)? * q_scale)?;
+        let mut k_normed = l2_norm(&k_raw)?;
+        if k_rep > 1 {
+            q_normed = q_normed
+                .unsqueeze(2)?
+                .expand((b, n_heads_k, k_rep, d_head))?
+                .reshape((b, n_heads_v, d_head))?
+                .contiguous()?;
+            k_normed = k_normed
+                .unsqueeze(2)?
+                .expand((b, n_heads_k, k_rep, d_head))?
+                .reshape((b, n_heads_v, d_head))?
+                .contiguous()?;
+        }
+
+        // 3. Decay & beta gates
+        let alpha_plus = if let Some(ref bias) = dt_b {
+            alpha_all.broadcast_add(&bias.unsqueeze(0)?)?
+        } else {
+            alpha_all
+        };
+        let sp = (alpha_plus.relu()? + (alpha_plus.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+        let decay_all = sp.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?; // [B, H]
+        let beta_all_g = candle_nn::ops::sigmoid(&beta_all)?;            // [B, H]
+
+        // 4. Batched recurrent DeltaNet state gather -> update -> in-place scatter
+        let state_flat = n_heads_v * d_head * d_head;
+        let state = rec_pool
+            .index_select(seq_slots, 0)?
+            .reshape((b, n_heads_v, d_head, d_head))?
+            .broadcast_mul(&decay_all.reshape((b, n_heads_v, 1, 1))?)?;
+        let v_pred = state.broadcast_mul(&k_normed.unsqueeze(3)?)?.sum(2)?; // [B, H, D]
+        let delta = (v_raw - v_pred)?.broadcast_mul(&beta_all_g.reshape((b, n_heads_v, 1))?)?;
+        let outer = k_normed.unsqueeze(3)?.broadcast_mul(&delta.unsqueeze(2)?)?; // [B, H, D, D]
+        let new_state = (state + outer)?;
+        let idx_rec = seq_slots.unsqueeze(1)?.broadcast_as((b, state_flat))?.contiguous()?;
+        rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.contiguous()?, 0)?;
+
+        let y = new_state.broadcast_mul(&q_normed.unsqueeze(3)?)?.sum(2)?; // [B, H, D]
+        // 5. Per-head RMSNorm * SiLU(z)
+        let y_normed = candle_nn::ops::rms_norm(&y.contiguous()?, &ssm_norm_w, params.eps)?;
+        let y_flat = y_normed.reshape((b, d_inner))?;
+        let y_gated = (y_flat * candle_nn::ops::silu(&z_all)?)?;
+
+        let y_cat = y_gated.reshape((b_sz, total_tokens, d_inner))?;
+        let out = run_proj(&y_cat, params.out_weight, local_cache)?;
+        return if out.dtype() != orig_dtype {
+            Ok(out.to_dtype(orig_dtype)?)
+        } else {
+            Ok(out)
+        };
+    }
+
+    // Variable-length prefill / mixed batch path: shares the exact same GPU state pools.
+    let host_slots = ssm_pool.lock().assign_slots(params.seq_ids)?;
     let mut seq_outputs = Vec::with_capacity(params.seq_ids.len());
-    for (i, &seq_id) in params.seq_ids.iter().enumerate() {
+    for (i, &slot_u32) in host_slots.iter().enumerate() {
+        let slot = slot_u32 as usize;
         let tok_start = params.cu_seqlens[i] as usize;
         let this_len = (params.cu_seqlens[i + 1] - params.cu_seqlens[i]) as usize;
         let qkv_seq = qkv_all.narrow(0, tok_start, this_len)?;
@@ -99,16 +201,11 @@ where
         let beta_seq = beta_all.narrow(0, tok_start, this_len)?;
 
         // 1. Causal depthwise Conv1d + SiLU using rolling [kernel_size - 1, d_qkv] state
-        let pad_len = kernel_size.saturating_sub(1);
-        let prev_conv = ssm_conv_state.lock().get(&(seq_id, params.layer_idx)).cloned();
-        let conv_input = if pad_len > 0 {
-            let prev = match prev_conv {
-                Some(t) => t,
-                None => Tensor::zeros((pad_len, d_qkv), DType::F32, &dev)?,
-            };
+        let conv_input = if let Some(ref conv_pool) = conv_pool_opt {
+            let prev = conv_pool.narrow(0, slot, 1)?.reshape((pad_len, d_qkv))?;
             let cat = Tensor::cat(&[&prev, &qkv_seq], 0)?;
-            let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?;
-            ssm_conv_state.lock().insert((seq_id, params.layer_idx), new_state);
+            let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?.reshape((1, pad_len * d_qkv))?;
+            conv_pool.slice_set(&new_state, 0, slot)?;
             cat
         } else {
             qkv_seq.clone()
@@ -119,7 +216,7 @@ where
             let w_row = conv_w.narrow(0, k_idx, 1)?;
             conv_acc = (conv_acc + slice.broadcast_mul(&w_row)?)?;
         }
-        let qkv_act = (&conv_acc * &candle_nn::ops::sigmoid(&conv_acc)?)?;
+        let qkv_act = candle_nn::ops::silu(&conv_acc)?;
 
         // 2. Split Q, K, V and L2-normalize Q and K per head
         let q_raw = qkv_act.narrow(1, 0, qk_dim)?.reshape((this_len, n_heads_k, d_head))?;
@@ -156,10 +253,7 @@ where
         let beta_all_g = candle_nn::ops::sigmoid(&beta_seq)?;            // [this_len, n_heads_v]
 
         // 4. Recurrent DeltaNet state update
-        let mut state = match ssm_recurrent_state.lock().get(&(seq_id, params.layer_idx)).cloned() {
-            Some(s) => s,
-            None => Tensor::zeros((n_heads_v, d_head, d_head), DType::F32, &dev)?,
-        };
+        let mut state = rec_pool.narrow(0, slot, 1)?.reshape((n_heads_v, d_head, d_head))?;
 
         let mut y_steps = Vec::with_capacity(this_len);
         for t in 0..this_len {
@@ -177,14 +271,13 @@ where
             let y_t = state.broadcast_mul(&q_t.unsqueeze(2)?)?.sum(1)?;
             y_steps.push(y_t.unsqueeze(0)?);
         }
-        ssm_recurrent_state.lock().insert((seq_id, params.layer_idx), state);
+        rec_pool.slice_set(&state.reshape((1, n_heads_v * d_head * d_head))?.contiguous()?, 0, slot)?;
 
         let y_seq = Tensor::cat(&y_steps, 0)?; // [this_len, n_heads_v, d_head]
         // 5. Per-head RMSNorm * SiLU(z)
         let y_normed = candle_nn::ops::rms_norm(&y_seq.contiguous()?, &ssm_norm_w, params.eps)?;
         let y_flat = y_normed.reshape((this_len, d_inner))?;
-        let z_act = (&z_seq * &candle_nn::ops::sigmoid(&z_seq)?)?;
-        let y_gated = (y_flat * z_act)?;
+        let y_gated = (y_flat * candle_nn::ops::silu(&z_seq)?)?;
         seq_outputs.push(y_gated);
     }
 

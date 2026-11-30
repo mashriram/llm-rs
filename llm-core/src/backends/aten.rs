@@ -1029,10 +1029,14 @@ mod tests {
 
 /// A self-contained exported graph (all-`Aten` ops) with its own weights,
 /// e.g. `vision.ir.json` + `vision.ir.safetensors` from `export_aten_ir.py`.
+///
+/// On CUDA, repeated invocations with matching input `(name, shape, dtype)` are
+/// automatically captured and replayed via `IrGraphCache` in a single `cuGraphLaunch`.
 pub struct AtenGraph {
     pub ir: crate::graph::GraphIr,
     weights: HashMap<String, Tensor>,
     device: Device,
+    graph_cache: parking_lot::Mutex<crate::backends::cuda_graph::IrGraphCache>,
 }
 
 impl AtenGraph {
@@ -1047,7 +1051,12 @@ impl AtenGraph {
         let wpath = json_path.with_file_name(format!("{stem}.safetensors"));
         let weights = crate::loader::safetensors::load_filtered(&wpath, device, |_| true)
             .map_err(|e| anyhow!("loading graph weights {}: {e}", wpath.display()))?;
-        Ok(Self { ir, weights, device: device.clone() })
+        Ok(Self {
+            ir,
+            weights,
+            device: device.clone(),
+            graph_cache: parking_lot::Mutex::new(crate::backends::cuda_graph::IrGraphCache::default()),
+        })
     }
 
     pub fn meta_usize(&self, key: &str) -> Option<usize> {
@@ -1056,7 +1065,11 @@ impl AtenGraph {
 
     /// Run with named inputs; returns the declared outputs in order.
     pub fn run(&self, inputs: HashMap<String, Tensor>) -> Result<Vec<Tensor>> {
-        run_graph(&self.ir, inputs, &self.weights, &self.device)
+        self.graph_cache
+            .lock()
+            .run_or_capture(&self.device, inputs, |in_map| {
+                run_graph(&self.ir, in_map, &self.weights, &self.device)
+            })
     }
 }
 

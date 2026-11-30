@@ -13,5 +13,6 @@ pub(crate) mod multimodal;
 pub(crate) mod weights;
 pub(crate) mod flash_paged;
 pub(crate) mod cuda_graph;
+pub(crate) mod ssm_pool;
 pub mod aten;
 pub(crate) mod gpu_sampler;
