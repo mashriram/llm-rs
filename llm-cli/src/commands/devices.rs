@@ -31,4 +31,7 @@ pub fn execute() {
         }
         _ => println!("GPU              : none detected"),
     }
+    if let Some(vk) = llm_core::vulkan_adapter_info() {
+        println!("Vulkan GPU       : {} ({})", vk.name, vk.backend);
+    }
 }

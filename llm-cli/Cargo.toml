@@ -38,3 +38,4 @@ http = { workspace = true }
 [features]
 cuda = ["llm-core/cuda"]
 metal = ["llm-core/metal"]
+vulkan = ["llm-core/vulkan"]

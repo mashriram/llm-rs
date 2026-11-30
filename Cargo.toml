@@ -12,13 +12,8 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-# Pinned to 0.6: 0.11's #[cube(launch)] macro changed Tensor indexing from
-# usize to a dedicated u32 index type, breaking every kernel in llm-kernel.
-# That crate is confirmed dead code today (never wired into the real
-# inference path - see CHANGELOG.md "part 13"), so migrating its kernels is
-# deferred rather than blocking this dependency upgrade on unused code.
-cubecl = { version = "0.6" }
-cubecl-wgpu = "0.6"
+wgpu = "25"
+bytemuck = { version = "1", features = ["derive"] }
 candle-core = { version = "0.11" }
 candle-nn = "0.11"
 # CUDA-only (requires nvcc at build time - see llm-core/Cargo.toml's `cuda`

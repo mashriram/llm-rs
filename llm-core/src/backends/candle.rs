@@ -3373,10 +3373,10 @@ impl LlmBackend for CandleBackend {
                         } else {
                             let last_dim = in_t_aligned.dim(in_t_aligned.rank() - 1)?;
                             if w_t_final.rank() == 2 && last_dim == w_t_final.dim(1)? {
-                                // Strided transposed view: the GEMM reads it
-                                // with a transpose flag - no per-step copy of a
-                                // (often vocab-sized, tied-embedding) weight.
-                                w_t_final.t()?.contiguous()?
+                                // Zero-copy strided transposed view: cuBLAS/Metal/CPU GEMM
+                                // reads it with a transpose flag — avoids copying a 272 MB+
+                                // tied embedding table on every decode step.
+                                w_t_final.t()?
                             } else {
                                 w_t_final
                             }

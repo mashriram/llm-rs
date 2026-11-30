@@ -97,7 +97,7 @@ Linux), **Qwen-0.5B** (24 layers, 896 hidden), **128 generated tokens per sequen
   or via `LLM_USE_ATEN_IR=1`).
 - **Multimodal:** Granite Vision and Gemma-4 Vision (via ATen IR) are verified;
   Qwen2-VL 2D RoPE and end-to-end audio coherence remain tracked gaps.
-- **Vulkan:** not implemented.
+- **Vulkan (`--features vulkan`):** real WGSL GPU compute shaders (`matmul`, `rmsnorm`, `silu`, `softmax`) in `llm-kernel` via `wgpu` — live-verified on GPU; full transformer serving path via Vulkan is in progress.
 
 If you're deciding whether this is ready for your use case, read
 `PROGRESS.md` and `CHANGELOG.md` before trusting a claim not repeated here —

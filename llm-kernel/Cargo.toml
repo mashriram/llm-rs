@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-cubecl = { workspace = true }
+anyhow = { workspace = true }
+wgpu = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
-[dev-dependencies]
-cubecl-wgpu = { workspace = true }
+[features]
+default = []
+vulkan = ["dep:wgpu", "dep:bytemuck", "dep:tokio"]
