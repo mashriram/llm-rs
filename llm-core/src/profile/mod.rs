@@ -229,7 +229,7 @@ impl HardwareProfile {
     /// across CUDA, Metal (Apple Silicon), and CPU (x86 AVX2/AVX-512, ARM64 NEON).
     pub fn choose_candle_device(&self, estimated_bytes: u64) -> Result<candle_core::Device, String> {
         match self.choose_device(estimated_bytes)? {
-            BackendChoice::Cuda => candle_core::Device::new_cuda(0)
+            BackendChoice::Cuda => candle_core::Device::new_cuda_with_stream(0)
                 .map_err(|e| format!("CUDA device 0 init failed: {e}")),
             BackendChoice::Metal => candle_core::Device::new_metal(0)
                 .map_err(|e| format!("Metal device 0 init failed: {e}")),

@@ -68,6 +68,21 @@ pub struct ServingEngine {
     request_tx: SyncSender<EngineCommand>,
     event_tx: broadcast::Sender<TokenEvent>,
     metrics: Arc<EngineMetrics>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for ServingEngine {
+    fn drop(&mut self) {
+        // Signal the dedicated engine thread to exit and wait for it to finish
+        // dropping the backend (including CUDA graphs/contexts) BEFORE `main()`
+        // returns and the CUDA driver tears down process state.
+        let _ = self.request_tx.try_send(EngineCommand::Shutdown);
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl ServingEngine {
@@ -94,15 +109,20 @@ impl ServingEngine {
                 }
                 metrics_clone.alive.store(false, Ordering::SeqCst);
             });
-        if let Err(e) = spawn_res {
-            error!("Failed to spawn llm-engine thread: {:?}", e);
-            metrics.alive.store(false, Ordering::SeqCst);
-        }
+        let worker = match spawn_res {
+            Ok(h) => Some(h),
+            Err(e) => {
+                error!("Failed to spawn llm-engine thread: {:?}", e);
+                metrics.alive.store(false, Ordering::SeqCst);
+                None
+            }
+        };
 
         Self {
             request_tx,
             event_tx,
             metrics,
+            worker: std::sync::Mutex::new(worker),
         }
     }
 

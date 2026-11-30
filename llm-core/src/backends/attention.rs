@@ -232,6 +232,23 @@ pub(crate) fn build_cos_sin(
     Ok((cos, sin))
 }
 
+/// Pure on-GPU RoPE cos/sin from a pre-uploaded `[total_tokens]` u32 position tensor.
+/// Zero host allocations or H2D copies — safe inside CUDA Graph capture.
+pub(crate) fn build_cos_sin_from_positions(
+    b_sz: usize,
+    seq_len: usize,
+    positions_u32: &Tensor,
+    inv_freq: &Tensor,
+    dtype: DType,
+) -> Result<(Tensor, Tensor)> {
+    let total_tokens = b_sz * seq_len;
+    let pos = positions_u32.to_dtype(DType::F32)?.reshape((total_tokens, 1))?;
+    let freqs = pos.matmul(inv_freq)?;
+    let cos = freqs.cos()?.to_dtype(dtype)?.reshape((b_sz, seq_len, freqs.dim(1)?))?;
+    let sin = freqs.sin()?.to_dtype(dtype)?.reshape((b_sz, seq_len, freqs.dim(1)?))?;
+    Ok((cos, sin))
+}
+
 /// Apply interleaved rotation to a Q or K tensor.
 ///
 /// Weights stored in GGUF use an interleaved rotation layout where positions

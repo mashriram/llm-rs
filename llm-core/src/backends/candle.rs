@@ -375,7 +375,17 @@ pub struct CandleBackend {
     /// Paged KV pools (`[blocks, PAGE, n_kv, head_dim]`) per source layer,
     /// used when `use_paged_kv` (CUDA, F16/BF16 KV). See `flash_paged`.
     paged_kv_pools: Mutex<HashMap<usize, (Tensor, Tensor)>>,
+    /// Generation counter bumped whenever any paged KV pool is reallocated, so
+    /// captured CUDA graphs never reference freed pool addresses.
+    paged_kv_pool_gen: std::sync::atomic::AtomicU64,
     use_paged_kv: bool,
+    /// True when this model's decode graph is capture-safe on CUDA (GPU-resident
+    /// embeddings, paged KV, capture-safe op set). Decided once at load.
+    cuda_graph_eligible: bool,
+    /// Captured CUDA decode graphs keyed by `(batch_size, max_blocks_bucket)`.
+    decode_graphs: Mutex<crate::backends::cuda_graph::DecodeGraphCache>,
+    /// Static 1-element `1.0f32` GPU tensor for the `down_proj` Q8_1 guard (capture-safe).
+    one_f32: Mutex<Option<Tensor>>,
     /// Precomputed per-op eviction lists for the loaded graph.
     evict_plan: Mutex<std::sync::Arc<Vec<Vec<String>>>>,
     /// Pre-resolved `QMatMul` per graph op index — avoids locking `qmatmul_cache`
@@ -440,6 +450,14 @@ pub struct CandleBackend {
 }
 
 
+impl Drop for CandleBackend {
+    fn drop(&mut self) {
+        // Destroy captured CUDA graphs BEFORE `self.device` (CudaContext/Stream)
+        // and weight/KV-pool tensors are dropped.
+        self.decode_graphs.lock().clear();
+    }
+}
+
 impl CandleBackend {
     pub fn new() -> Self {
         let explicit_dequantize = std::env::var("LLM_EXPLICIT_DEQUANTIZE").is_ok();
@@ -480,7 +498,11 @@ impl CandleBackend {
             seq_blocks: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
             paged_kv_pools: Mutex::new(HashMap::new()),
+            paged_kv_pool_gen: std::sync::atomic::AtomicU64::new(0),
             use_paged_kv: false,
+            cuda_graph_eligible: false,
+            decode_graphs: Mutex::new(crate::backends::cuda_graph::DecodeGraphCache::default()),
+            one_f32: Mutex::new(None),
             evict_plan: Mutex::new(std::sync::Arc::new(Vec::new())),
             compiled_qmatmul: Mutex::new(std::sync::Arc::new(Vec::new())),
             norm_w_cache: Mutex::new(HashMap::new()),
@@ -631,7 +653,7 @@ impl CandleBackend {
         let target = profile.choose_device(total_bytes)
             .map_err(|e| anyhow!("Refusing to load IR weights: {e}"))?;
         let dev = match target {
-            crate::profile::BackendChoice::Cuda => Device::new_cuda(0)?,
+            crate::profile::BackendChoice::Cuda => Device::new_cuda_with_stream(0)?,
             crate::profile::BackendChoice::Metal => Device::new_metal(0)?,
             crate::profile::BackendChoice::Cpu => Device::Cpu,
         };
@@ -693,6 +715,46 @@ impl CandleBackend {
     /// Cached lookup for RoPE's `inv_freq` table - see `inv_freq_cache`'s
     /// doc comment for why this is safe to cache (pure function of
     /// `(head_dim, rope_theta)`, both model-architecture constants).
+    /// Ensure every non-shared layer's paged KV pool has capacity for at least
+    /// `need_blocks` pages. Called BEFORE CUDA graph capture/replay so no pool
+    /// reallocation can happen inside a captured graph. Returns the current pool
+    /// generation counter.
+    fn ensure_paged_kv_pools(&self, meta: &ModelMeta, need_blocks: usize) -> Result<u64> {
+        let mut pools = self.paged_kv_pools.lock();
+        let mut grew = false;
+        for layer_idx in 0..meta.n_layers {
+            if meta.is_kv_shared(layer_idx) {
+                continue;
+            }
+            let cur = pools
+                .get(&layer_idx)
+                .map(|(k, _)| k.dim(0))
+                .transpose()?
+                .unwrap_or(0);
+            if cur < need_blocks {
+                let cap = need_blocks.next_power_of_two().max(256);
+                let head_dim = meta.get_head_dim(layer_idx);
+                let shape = (cap, flash_paged::PAGED_BLOCK_SIZE, meta.n_kv_heads, head_dim);
+                let kz = Tensor::zeros(shape, self.compute_dtype, &self.device)?;
+                let vz = Tensor::zeros(shape, self.compute_dtype, &self.device)?;
+                if let Some((ko, vo)) = pools.get(&layer_idx) {
+                    kz.slice_set(ko, 0, 0)?;
+                    vz.slice_set(vo, 0, 0)?;
+                }
+                pools.insert(layer_idx, (kz, vz));
+                grew = true;
+            }
+        }
+        drop(pools);
+        if grew {
+            let gen = self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            self.decode_graphs.lock().clear();
+            Ok(gen)
+        } else {
+            Ok(self.paged_kv_pool_gen.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
     fn get_inv_freq(&self, head_dim: usize, rope_theta: f32, device: &Device) -> Result<Tensor> {
         // `rope_theta == 0.0` is this codebase's "no RoPE on this layer"
         // convention (see `apply_rope`/`apply_rope_q`'s own early return) -
@@ -947,8 +1009,18 @@ impl LlmBackend for CandleBackend {
         let allow_cpu_fallback = std::env::var("LLM_ALLOW_CPU_FALLBACK").is_ok();
         let dev = match target_backend {
             crate::profile::BackendChoice::Cuda => {
-                match Device::new_cuda(0) {
-                    Ok(d) => d,
+                match Device::new_cuda_with_stream(0) {
+                    Ok(d) => {
+                        #[cfg(feature = "cuda")]
+                        if let Device::Cuda(cd) = &d {
+                            // SAFETY: CandleBackend executes all GPU ops on this single
+                            // dedicated stream (serialized by the engine thread), so
+                            // cross-stream event tracking is unnecessary and disabling it
+                            // avoids event-capture restrictions for CUDA graphs.
+                            unsafe { cd.disable_event_tracking(); }
+                        }
+                        d
+                    }
                     Err(e) if allow_cpu_fallback => {
                         tracing::warn!(
                             "CUDA init failed ({e}); LLM_ALLOW_CPU_FALLBACK=1 set, falling back to CPU (SLOW)"
@@ -2451,6 +2523,11 @@ impl LlmBackend for CandleBackend {
         self.use_paged_kv = matches!(self.compute_dtype, DType::F16 | DType::BF16)
             && flash_paged::paged_eligible(kv_dtype, &self.device, (0..meta.n_layers).map(|l| meta.get_head_dim(l)));
         self.paged_kv_pools.lock().clear();
+        self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.decode_graphs.lock().clear();
+        if !self.device.is_cpu() {
+            *self.one_f32.lock() = Tensor::new(1.0f32, &self.device).ok();
+        }
         if self.use_paged_kv {
             println!("  [kv] paged KV cache: {}-token pages, fused paged flash-attention", flash_paged::PAGED_BLOCK_SIZE);
         }
@@ -2647,6 +2724,35 @@ impl LlmBackend for CandleBackend {
             }
         }
 
+        // Model-agnostic CUDA graph eligibility: decided AFTER weight loading/dequant
+        // purely from op structure and weight device placement (zero model-name checks).
+        let embed_on_gpu = if let Some(ref g) = self.graph {
+            let mut tmp = self.deq_cache.lock().clone();
+            let emb_name = g.ops.iter().find_map(|op| match op {
+                Operator::Embed { weight, .. } => Some(weight.as_str()),
+                _ => None,
+            }).unwrap_or("model.embed_tokens.weight");
+            let ple_name = g.ops.iter().find_map(|op| match op {
+                Operator::PleInput { per_layer_token_embd, .. } => Some(per_layer_token_embd.as_str()),
+                _ => None,
+            });
+            let main_ok = self.get_weight(emb_name, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false);
+            let ple_ok = match ple_name {
+                Some(n) => self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false),
+                None => true,
+            };
+            main_ok && ple_ok
+        } else {
+            false
+        };
+        self.cuda_graph_eligible = crate::backends::cuda_graph::is_enabled()
+            && self.use_paged_kv
+            && embed_on_gpu
+            && self.graph.as_ref().is_some_and(crate::backends::cuda_graph::graph_ops_capture_safe);
+        if self.cuda_graph_eligible {
+            println!("  [cuda-graph] decode graph capture enabled (auto per batch/context bucket)");
+        }
+
         let custom_mmproj = self.custom_mmproj_path.clone();
 
         if meta.has_vision_encoder {
@@ -2796,43 +2902,13 @@ impl LlmBackend for CandleBackend {
             }
         }
 
-        // Initialize execution context
-        let mut ctx = ExecContext::new();
-
         // Create a local clone of the deq_cache to avoid lock contention on every weight resolution
         let mut local_cache = {
             let cache = self.deq_cache.lock();
             cache.clone()
         };
 
-        // Feed input_ids to context.
-        //
-        // IMPORTANT: `batch.token_ids` is a PACKED (varlen) buffer — the scheduler
-        // concatenates each sequence's tokens back-to-back (a prefill sequence
-        // contributes its full prompt length, a decode sequence contributes exactly
-        // 1 token), with `batch.cu_seqlens` giving each sequence's boundary in that
-        // flat buffer. Sequences in the same batch are NOT required to have equal
-        // length (mixed prefill+decode, or multiple prefills of different prompt
-        // lengths, is the normal/expected case — see `Scheduler::step`). Reshaping
-        // to `(num_seqs, uniform_len)` here would therefore be WRONG whenever
-        // lengths differ (previously caused `shape mismatch in reshape` panics on
-        // exactly this scenario).
-        //
-        // Instead we thread the whole batch through the graph as a single
-        // "batch of 1" packed sequence of shape `(1, total_tokens)`. This is
-        // shape-compatible with every other operator in this function (Embed,
-        // RMSNorm, MatMul, Activation, Mul, Add, Scale, TensorScale, Softcap,
-        // PleInput/PleLayer all only care about `num_tokens = b_sz * seq_len`,
-        // not how it is factored into `(b_sz, seq_len)`). The two operators that
-        // DO need real per-sequence boundaries — RoPE position ids (`apply_rope`/
-        // `apply_rope_q`, via `cu_seqlens`) and `PagedAttention` (which narrows
-        // along the token axis using `cu_seqlens` per sequence, see below) — are
-        // updated accordingly.
         let dev = self.device.clone();
-        // `num_seqs`/`total_tokens` are validated against `batch.cu_seqlens` above.
-        let tokens_t = Tensor::new(batch.token_ids.as_slice(), &dev)?;
-        let tokens_t = tokens_t.reshape((1, total_tokens))?;
-        ctx.insert("input_ids".to_string(), tokens_t);
 
         // Per-sequence media (prefill only). Validated up front so a request
         // carrying an image for a model without a vision encoder fails with a
@@ -2870,29 +2946,10 @@ impl LlmBackend for CandleBackend {
                 audio_seqs.push((i, &m.audio));
             }
         }
-        // Graph inputs the multimodal ops declare; actual decoding/encoding
-        // happens per sequence inside those ops.
-        if meta.has_vision_encoder {
-            ctx.insert("pixel_values".to_string(), Tensor::zeros((1, 1), self.compute_dtype, &dev)?);
-        }
-        if meta.has_audio_encoder {
-            ctx.insert("audio_values".to_string(), Tensor::zeros((1, 1), self.compute_dtype, &dev)?);
-        }
-        // Does `embed_scale` reach the media embeddings in the reference model?
-        // The graph applies the scale either BEFORE the splice (PLE models,
-        // e.g. Gemma-4: media untouched) or AFTER it (everything else). After
-        // the splice it is right for µP `embedding_multiplier` models (HF
-        // Granite multiplies the merged `inputs_embeds`, image features
-        // included) but wrong for Gemma-family models, whose HF reference
-        // scales only token embeddings - so only those pre-divide media here
-        // to cancel the later uniform multiply.
         let media_pre_divide = match meta.embed_scale {
             Some(s) if meta.ple_dim.is_none() && crate::types::is_gemma_arch(&meta.arch, &[]) => Some(s),
             _ => None,
         };
-        let mut visual_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
-        let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
-        let mut media_spans: Vec<(usize, usize)> = Vec::new();
 
         // Per-op lists of activations whose last use is that op (frees VRAM
         // as early as possible). The graph is fixed after load, so this is
@@ -2935,18 +2992,13 @@ impl LlmBackend for CandleBackend {
             }
             plan.clone()
         };
-        let one_f32: Option<Tensor> = if !self.device.is_cpu() {
-            Some(Tensor::new(1.0f32, &dev)?)
-        } else {
-            None
-        };
+        let one_f32: Option<Tensor> = self.one_f32.lock().clone();
 
         if profile_step {
             profile_stage_times.insert("00_setup_before_op_loop", profile_t_entry.elapsed());
         }
         let profile_t_op_loop_start = Instant::now();
 
-        let mut cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)> = HashMap::new();
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut dump_acts: Option<(Vec<String>, HashMap<String, Tensor>)> = match std::env::var("LLM_DUMP_ACTS") {
             Ok(_) if !DUMPED.swap(true, std::sync::atomic::Ordering::SeqCst) => Some((
@@ -2955,13 +3007,25 @@ impl LlmBackend for CandleBackend {
             )),
             _ => None,
         };
-        // Paged-KV per-step tables (built once, shared by every layer).
-        let paged_step = if self.use_paged_kv {
-            let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
-            Some(flash_paged::PagedStep::build(&batch.cu_seqlens, &batch.block_tables, &before, &self.device)?)
-        } else {
-            None
-        };
+        let has_dump = dump_acts.is_some();
+
+        // Shared op-loop runner used by eager prefill/decode AND CUDA-graph warmup/capture.
+        let mut run_op_loop = |tokens_in: Tensor,
+                               decode_positions: Option<&Tensor>,
+                               paged_step: Option<&flash_paged::PagedStep>|
+         -> Result<Tensor> {
+            let mut ctx = ExecContext::new();
+            ctx.insert("input_ids".to_string(), tokens_in);
+            if meta.has_vision_encoder {
+                ctx.insert("pixel_values".to_string(), Tensor::zeros((1, 1), self.compute_dtype, &dev)?);
+            }
+            if meta.has_audio_encoder {
+                ctx.insert("audio_values".to_string(), Tensor::zeros((1, 1), self.compute_dtype, &dev)?);
+            }
+            let mut visual_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
+            let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
+            let mut media_spans: Vec<(usize, usize)> = Vec::new();
+            let mut cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)> = HashMap::new();
 
         // Execute operators sequentially
         for (idx, op) in graph.ops.iter().enumerate() {
@@ -3194,7 +3258,10 @@ impl LlmBackend for CandleBackend {
                         std::collections::hash_map::Entry::Vacant(e) => {
                             let inv_freq = self.get_inv_freq(eff_rope_dim, *rope_theta, q_4d.device())?;
                             let half_dim = eff_rope_dim / 2;
-                            let (c, s) = crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?;
+                            let (c, s) = match decode_positions {
+                                Some(pos_gpu) => crate::backends::attention::build_cos_sin_from_positions(b_sz, seq_len, pos_gpu, &inv_freq, q_4d.dtype())?,
+                                None => crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?,
+                            };
                             let c = c.reshape((b_sz, seq_len, 1, half_dim))?;
                             let s = s.reshape((b_sz, seq_len, 1, half_dim))?;
                             e.insert((c.clone(), s.clone()));
@@ -3225,7 +3292,10 @@ impl LlmBackend for CandleBackend {
                         std::collections::hash_map::Entry::Vacant(e) => {
                             let inv_freq = self.get_inv_freq(eff_rope_dim, *rope_theta, q_4d.device())?;
                             let half_dim = eff_rope_dim / 2;
-                            let (c, s) = crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?;
+                            let (c, s) = match decode_positions {
+                                Some(pos_gpu) => crate::backends::attention::build_cos_sin_from_positions(b_sz, seq_len, pos_gpu, &inv_freq, q_4d.dtype())?,
+                                None => crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?,
+                            };
                             let c = c.reshape((b_sz, seq_len, 1, half_dim))?;
                             let s = s.reshape((b_sz, seq_len, 1, half_dim))?;
                             e.insert((c.clone(), s.clone()));
@@ -3319,14 +3389,14 @@ impl LlmBackend for CandleBackend {
                         (1.0 / (layer_head_dim as f64).sqrt()) as f32
                     };
 
-                    let att_out_flat = if let Some(ps) = paged_step.as_ref() {
+                    let att_out_flat = if let Some(ps) = paged_step {
                         let (k_pool, v_pool) = {
                             let mut pools = self.paged_kv_pools.lock();
                             let need = ps.max_block + 1;
                             let cur = pools.get(&src_layer).map(|(k, _)| k.dim(0)).transpose()?.unwrap_or(0);
                             if cur < need {
                                 // Grow by doubling; existing pages are copied once.
-                                let cap = need.next_power_of_two().max(64);
+                                let cap = need.next_power_of_two().max(256);
                                 let shape = (cap, flash_paged::PAGED_BLOCK_SIZE, n_kv_heads, layer_head_dim);
                                 let kz = Tensor::zeros(shape, self.compute_dtype, q_dev)?;
                                 let vz = Tensor::zeros(shape, self.compute_dtype, q_dev)?;
@@ -3335,6 +3405,7 @@ impl LlmBackend for CandleBackend {
                                     vz.slice_set(vo, 0, 0)?;
                                 }
                                 pools.insert(src_layer, (kz, vz));
+                                self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
                             pools.get(&src_layer).cloned().ok_or_else(|| anyhow!("paged KV pool for layer {src_layer} missing"))?
                         };
@@ -4338,6 +4409,52 @@ impl LlmBackend for CandleBackend {
             }
         }
 
+        // Retrieve logits from this run
+            ctx.get("logits")
+        };
+
+        // Choose CUDA Graph replay/capture for pure decode steps, or eager execution otherwise.
+        let is_cuda_graph_step = self.cuda_graph_eligible
+            && !profile_step
+            && !has_dump
+            && total_tokens == num_seqs
+            && num_seqs > 0
+            && batch.is_prefill.iter().all(|&p| !p)
+            && batch.media.iter().all(|m| m.images.is_empty() && m.audio.is_empty())
+            && !self.decode_graphs.lock().is_disabled();
+
+        let logits = if is_cuda_graph_step {
+            let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
+            let host = crate::backends::cuda_graph::DecodeStepHostInputs::build(
+                &batch.token_ids,
+                &batch.block_tables,
+                &before,
+            )?;
+            let pool_gen = self.ensure_paged_kv_pools(meta, host.max_block + 1)?;
+            let mut cache = self.decode_graphs.lock();
+            if let Some(out) = cache.try_replay(&host, pool_gen)? {
+                out
+            } else if cache.should_capture(&host) {
+                cache.warmup_and_capture(&dev, &host, pool_gen, |ids, pos, ps| {
+                    run_op_loop(ids.clone(), Some(pos), Some(ps))
+                })?
+            } else {
+                drop(cache);
+                let tokens_t = Tensor::new(batch.token_ids.as_slice(), &dev)?.reshape((1, total_tokens))?;
+                let paged_step = flash_paged::PagedStep::build(&batch.cu_seqlens, &batch.block_tables, &before, &dev)?;
+                run_op_loop(tokens_t, None, Some(&paged_step))?
+            }
+        } else {
+            let tokens_t = Tensor::new(batch.token_ids.as_slice(), &dev)?.reshape((1, total_tokens))?;
+            let paged_step = if self.use_paged_kv {
+                let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
+                Some(flash_paged::PagedStep::build(&batch.cu_seqlens, &batch.block_tables, &before, &dev)?)
+            } else {
+                None
+            };
+            run_op_loop(tokens_t, None, paged_step.as_ref())?
+        };
+
         if let (Some((_, acts)), Ok(path)) = (dump_acts.take(), std::env::var("LLM_DUMP_ACTS")) {
             candle_core::safetensors::save(&acts, &path)?;
             eprintln!("[LLM_DUMP_ACTS] wrote {} tensors to {path}", acts.len());
@@ -4346,9 +4463,6 @@ impl LlmBackend for CandleBackend {
             profile_stage_times.insert("01_op_loop_total", profile_t_op_loop_start.elapsed());
         }
         let profile_t_post_loop_start = Instant::now();
-
-        // Retrieve logits
-        let logits = ctx.get("logits")?;
 
         // Update sequence lengths in KV cache after all layers have processed the batch
         for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
