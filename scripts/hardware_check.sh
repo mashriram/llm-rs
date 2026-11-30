@@ -237,7 +237,7 @@ fi
 log "Building llm-cli + llm-cluster ($PROFILE, $BACKEND_LABEL)..."
 BUILD_LOG="$REPORT_DIR/build.log"
 if cargo build $CARGO_PROFILE_FLAG $FEATURE_FLAG \
-    -p llm-cli --bin devices --bin chat --bin pull --bin run_model \
+    -p llm-cli --bin llm \
     -p llm-cluster --bin llm-cluster \
     > "$BUILD_LOG" 2>&1; then
   step_pass "build ($BACKEND_LABEL, $PROFILE)"
@@ -251,10 +251,7 @@ else
 fi
 
 BIN_DIR="$REPO_ROOT/target/$PROFILE"
-DEVICES_BIN="$BIN_DIR/devices"
-CHAT_BIN="$BIN_DIR/chat"
-PULL_BIN="$BIN_DIR/pull"
-RUN_MODEL_BIN="$BIN_DIR/run_model"
+LLM_BIN="$BIN_DIR/llm"
 CLUSTER_BIN="$BIN_DIR/llm-cluster"
 
 # ---------------------------------------------------------------------------
@@ -263,7 +260,7 @@ CLUSTER_BIN="$BIN_DIR/llm-cluster"
 
 log "Running hardware detection (llm devices)..."
 DEVICES_LOG="$REPORT_DIR/devices.txt"
-if "$DEVICES_BIN" > "$DEVICES_LOG" 2>&1; then
+if "$LLM_BIN" devices > "$DEVICES_LOG" 2>&1; then
   cat "$DEVICES_LOG"
   SELECTED_BACKEND="$(grep 'Selected backend' "$DEVICES_LOG" | awk '{print $NF}')"
   step_pass "hardware detection (selected backend: $SELECTED_BACKEND)"
@@ -282,7 +279,7 @@ TOKENIZER_JSON=""
 if [[ "$SKIP_DOWNLOAD" -eq 0 ]]; then
   log "Downloading a small test model into $MODEL_DIR (llm pull $PULL_MODEL)..."
   PULL_LOG="$REPORT_DIR/pull.txt"
-  if "$PULL_BIN" "$PULL_MODEL" \
+  if "$LLM_BIN" pull "$PULL_MODEL" \
       --output-dir "$MODEL_DIR" > "$PULL_LOG" 2>&1; then
     step_pass "llm pull (text test model: $PULL_MODEL)"
   else
@@ -311,7 +308,7 @@ fi
 if [[ -n "$MODEL_GGUF" && -n "$TOKENIZER_JSON" ]]; then
   log "Running text generation smoke test with $MODEL_GGUF (prompt: \"$CHECK_PROMPT\")..."
   GEN_LOG="$REPORT_DIR/generate.txt"
-  if "$RUN_MODEL_BIN" --model-path "$MODEL_GGUF" --tokenizer-path "$TOKENIZER_JSON" \
+  if "$LLM_BIN" run "$MODEL_GGUF" --tokenizer "$TOKENIZER_JSON" \
       --prompt "$CHECK_PROMPT" --max-new-tokens 16 \
       > "$GEN_LOG" 2>&1; then
     if grep -qi "$CHECK_ANSWER" "$GEN_LOG"; then
@@ -364,7 +361,7 @@ PY
     log "Running vision smoke test with $VISION_MODEL / $VISION_MMPROJ ..."
     VISION_LOG="$REPORT_DIR/vision.txt"
     if printf '/image %s Describe this image in one sentence.\n/quit\n' "$VISION_IMAGE" | \
-        "$CHAT_BIN" --model-path "$VISION_MODEL" --tokenizer-path "$TOKENIZER_JSON" \
+        "$LLM_BIN" chat "$VISION_MODEL" --tokenizer "$TOKENIZER_JSON" \
         --max-new-tokens 32 > "$VISION_LOG" 2>&1; then
       step_pass "vision smoke test (ran without crashing — NOT a correctness check, see PROGRESS.md)"
     else
@@ -410,7 +407,7 @@ PY
     log "Running audio smoke test with $AUDIO_MODEL / $AUDIO_MMPROJ ..."
     AUDIO_LOG="$REPORT_DIR/audio.txt"
     if printf '/audio %s What do you hear?\n/quit\n' "$AUDIO_FILE" | \
-        "$CHAT_BIN" --model-path "$AUDIO_MODEL" --tokenizer-path "$TOKENIZER_JSON" \
+        "$LLM_BIN" chat "$AUDIO_MODEL" --tokenizer "$TOKENIZER_JSON" \
         --max-new-tokens 32 > "$AUDIO_LOG" 2>&1; then
       step_pass "audio smoke test - ran without crashing - see PROGRESS.md"
     else

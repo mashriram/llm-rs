@@ -323,6 +323,8 @@ fn fuse_causal_lm_with_head_dim(
             }
 
             // 2. Fuse `aten.mm.default(Act(x), Act(wt))` -> `Operator::MatMul`
+            //    Unwrap leading 2D flatten `aten.view.default(x3d, [-1000001, K])` so MatMul
+            //    consumes the 3D tensor directly without redundant view ops.
             if target == "aten.mm.default" && outputs.len() == 1 {
                 if let (Some(AtenArg::Act(x)), Some(AtenArg::Act(wt))) =
                     (args.first(), args.get(1))
@@ -378,6 +380,31 @@ fn fuse_causal_lm_with_head_dim(
                         output: outputs[0].clone(),
                     });
                     stats.silu_fused += 1;
+                    continue;
+                }
+                // 3d. Lower pure tensor-tensor `aten.mul.Tensor(Act(a), Act(b))` -> `Operator::Mul`
+                if let (Some(AtenArg::Act(lhs)), Some(AtenArg::Act(rhs))) =
+                    (args.first(), args.get(1))
+                {
+                    fused_ops.push(Operator::Mul {
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                        output: outputs[0].clone(),
+                    });
+                    continue;
+                }
+            }
+
+            // 3e. Lower pure tensor-tensor `aten.add.Tensor(Act(a), Act(b))` (alpha=1) -> `Operator::Add`
+            if target == "aten.add.Tensor" && outputs.len() == 1 {
+                if let (Some(AtenArg::Act(lhs)), Some(AtenArg::Act(rhs))) =
+                    (args.first(), args.get(1))
+                {
+                    fused_ops.push(Operator::Add {
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                        output: outputs[0].clone(),
+                    });
                     continue;
                 }
             }

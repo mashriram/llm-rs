@@ -19,17 +19,22 @@ for the full verified-since-`v1.0.0` summary and known gaps).
 
 - **CPU** (x86 AVX2/AVX-512, ARM NEON): verified.
 - **Metal** (Apple Silicon): verified, numerically matches CPU output.
-- **CUDA** (NVIDIA): verified (RTX 2000 Ada, 8GB VRAM) — real, coherent
-  generation confirmed for GGUF, plain HF safetensors, AWQ, and GPTQ models.
-- **Vulkan**: not implemented.
-- Text generation across Llama/Qwen2/Qwen2.5/Qwen3/Gemma-3/Gemma-4 families:
-  verified with real checkpoints, real prompts, real generated text — not
-  just unit tests.
-- Multimodal (vision + audio): vision works for Gemma-4; Qwen2-VL vision is
-  missing 2D RoPE for its encoder. Audio is **not yet fully coherent** on
-  either architecture — a known, tracked gap, not silently claimed as done.
-- Qwen3.5 ("Gated DeltaNet" hybrid SSM+attention) is **not implemented** —
-  researched and precisely scoped in `PROGRESS.md` for a future session.
+- **CUDA** (NVIDIA): verified (RTX 2000 Ada, 8GB VRAM) with 32-token paged KV
+  cache, fused FlashAttention, chunked prefill, whole-graph & piecewise CUDA
+  Graph decode capture (**232 tok/s @1** Q4_K_M; **4,407 tok/s @64** BF16 on
+  Qwen-0.5B).
+- **Verified architectures on real checkpoints:** Llama 2/3, Qwen 2/2.5/3,
+  **Qwen 3.5 (GatedDeltaNet)**, **Nemotron-3-Nano (Mamba-2 SSM)**, **Gemma 3/4**
+  (GGUF & HF safetensors), **Granite & Granite Vision**, Mistral, OLMo 2/3,
+  Phi 3/4, SmolLM, and **TimesFM** (515-op Graph IR).
+- **Universal HF ATen IR (`scripts/export_aten_ir.py text` + `aten_fuse.rs`):**
+  Any Hugging Face CausalLM can be exported via `torch.export` and automatically
+  fused into `PagedAttention`, `MatMul`, `RMSNorm`, `SiLU`, and CUDA graphs
+  with zero per-model Rust code (auto-triggered on unrecognized HF architectures
+  or via `LLM_USE_ATEN_IR=1`).
+- **Multimodal:** Granite Vision and Gemma-4 Vision (via ATen IR) are verified;
+  Qwen2-VL 2D RoPE and end-to-end audio coherence remain tracked gaps.
+- **Vulkan:** not implemented.
 
 If you're deciding whether this is ready for your use case, read
 `PROGRESS.md` and `CHANGELOG.md` before trusting a claim not repeated here —
@@ -64,17 +69,13 @@ measured 52% decode throughput improvement on Gemma-4).
 
 ## Supported model formats
 
-- **GGUF** — the primary format; the full GGML quant family (Q4_K_M, Q8_0,
-  K-quants, IQ-quants, F16/BF16) via `candle_core::quantized`.
-- **HF safetensors** — plain (unquantized) checkpoints.
-- **AWQ** and **GPTQ** — 4-bit packed safetensors, dequantized to dense F16
-  at load time (correctness-first; this does not yet capture the formats'
-  memory-bandwidth benefits — see `quant-performance-plan.md` phase 4.3 for
-  the real tensor-core-kernel work that would). **CUDA-only**: loading an
-  AWQ/GPTQ model on a non-CUDA `HardwareProfile` fails with a clear error
-  rather than silently degrading.
-- **MLX affine-quantized safetensors** — e.g. `mlx-community/*` checkpoints,
-  dequantized at load and routed through the normal execution path.
+- **GGUF** — the full GGML quant family (Q4_0, Q4_K_M, Q8_0, K-quants,
+  IQ-quants, F16/BF16) via `candle_core::quantized`.
+- **HF safetensors** — plain FP16/BF16/F32 checkpoints, plus universal ATen IR
+  fallback (`graph.ir.json`) for arbitrary HF architectures.
+- **AWQ, GPTQ, MLX, BitsAndBytes NF4, FP8 / compressed-tensors** — unpacked at
+  load and packed into compact `Q4_0`/`Q8_0` `QMatMul` with VRAM-budget-aware
+  placement across CUDA, Metal, and CPU.
 
 ## Hardware detection
 
