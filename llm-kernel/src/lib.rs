@@ -68,6 +68,7 @@ pub mod gpu_sampler;
 pub mod linear;
 pub mod mamba2;
 pub mod paged_q8;
+pub mod ssm_conv;
 pub mod moe;
 pub mod ssm_pool;
 pub mod vulkan;

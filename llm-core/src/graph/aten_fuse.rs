@@ -45,6 +45,9 @@ pub struct FuseStats {
     /// Permute round-trips (and permute-wrapped RoPE) removed.
     pub permutes_folded: usize,
     pub aliases_folded: usize,
+    /// Stateful SSM primitives (`llm::causal_conv1d`, `llm::gated_delta_rule`)
+    /// mapped to state-pool-backed operators.
+    pub ssm_primitives_fused: usize,
 }
 
 fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
@@ -727,6 +730,79 @@ fn fuse_causal_lm_with_head_dim(
                 }
             }
 
+            // 3b. Stateful SSM primitives kept opaque at export (transformers'
+            //     standard kernel hooks) -> operators backed by the per-sequence
+            //     state pool. Generic across every architecture using the hook.
+            //     Unknown activations stay unfused and fail loudly at execution.
+            if target == "llm.causal_conv1d.default" && outputs.len() == 1 {
+                let act = match args.get(3) {
+                    Some(AtenArg::Str(a)) => Some(a.as_str()),
+                    Some(AtenArg::None) | None => Some(""),
+                    _ => None,
+                };
+                let silu = match act {
+                    Some("silu") | Some("swish") => Some(true),
+                    Some("") => Some(false),
+                    _ => None,
+                };
+                if let (Some(AtenArg::Act(x)), Some(w), Some(silu)) = (args.first(), args.get(1), silu) {
+                    if matches!(w, AtenArg::Act(_) | AtenArg::Weight(_)) {
+                        let bias = match args.get(2) {
+                            Some(b @ (AtenArg::Act(_) | AtenArg::Weight(_))) => Some(b.clone()),
+                            _ => None,
+                        };
+                        let state_id = stats.ssm_primitives_fused;
+                        let pfx = format!("__fused_conv{state_id}_{idx}");
+                        // [1, C, T] <-> [1, T, C]; the HF transposes around the
+                        // hook cancel against these in `fold_permutes`.
+                        fused_ops.push(aten_op(
+                            "aten.permute.default",
+                            vec![AtenArg::Act(x.clone()), AtenArg::Ints(vec![0, 2, 1])],
+                            format!("{pfx}_btc"),
+                        ));
+                        fused_ops.push(Operator::CausalConv1d {
+                            input: format!("{pfx}_btc"),
+                            weight: w.clone(),
+                            bias,
+                            silu,
+                            state_id,
+                            output: format!("{pfx}_out"),
+                        });
+                        fused_ops.push(aten_op(
+                            "aten.permute.default",
+                            vec![AtenArg::Act(format!("{pfx}_out")), AtenArg::Ints(vec![0, 2, 1])],
+                            outputs[0].clone(),
+                        ));
+                        stats.ssm_primitives_fused += 1;
+                        continue;
+                    }
+                }
+            }
+            if target == "llm.gated_delta_rule.default" && outputs.len() == 1 {
+                if let (
+                    Some(AtenArg::Act(q)),
+                    Some(AtenArg::Act(k)),
+                    Some(AtenArg::Act(v)),
+                    Some(AtenArg::Act(g)),
+                    Some(AtenArg::Act(beta)),
+                    Some(AtenArg::Bool(l2norm)),
+                ) = (args.first(), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5))
+                {
+                    fused_ops.push(Operator::GatedDeltaRule {
+                        q: q.clone(),
+                        k: k.clone(),
+                        v: v.clone(),
+                        g: g.clone(),
+                        beta: beta.clone(),
+                        l2norm: *l2norm,
+                        state_id: stats.ssm_primitives_fused,
+                        output: outputs[0].clone(),
+                    });
+                    stats.ssm_primitives_fused += 1;
+                    continue;
+                }
+            }
+
             // 4. Fuse `aten.scaled_dot_product_attention.default(q, k, v, ...)` -> `Operator::PagedAttention`
             if (target.starts_with("aten.scaled_dot_product_attention")
                 || target.starts_with("aten._scaled_dot_product_"))
@@ -1157,6 +1233,18 @@ fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
             r(lhs, map);
             r(rhs, map);
         }
+        Operator::CausalConv1d { input, weight, bias, .. } => {
+            r(input, map);
+            ra(weight, map);
+            if let Some(b) = bias {
+                ra(b, map);
+            }
+        }
+        Operator::GatedDeltaRule { q, k, v, g, beta, .. } => {
+            for n in [q, k, v, g, beta] {
+                r(n, map);
+            }
+        }
         _ => return false,
     }
     true
@@ -1349,5 +1437,66 @@ mod permute_tests {
         assert_eq!(ir.graph.ops.len(), 2);
         assert!(matches!(&ir.graph.ops[0], Operator::Aten { target, .. } if target == "aten._fused_rope_neox_thd.default"));
         assert!(matches!(&ir.graph.ops[1], Operator::Aten { args, .. } if args[1] == AtenArg::Act("v".into())));
+    }
+}
+
+#[cfg(test)]
+mod ssm_primitive_tests {
+    use super::*;
+    use crate::graph::{ComputeGraph, GRAPH_IR_VERSION};
+
+    fn meta() -> ModelMeta {
+        let dir = std::env::temp_dir().join(format!("llm_ssm_fuse_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let cfg = r#"{"model_type":"llama","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,
+            "num_key_value_heads":2,"intermediate_size":128,"hidden_act":"silu","vocab_size":100,"rms_norm_eps":1e-6}"#;
+        std::fs::write(dir.join("config.json"), cfg).expect("write config");
+        crate::model::config::parse_config(&dir.join("config.json")).expect("parse config")
+    }
+
+    /// `transpose -> llm.causal_conv1d -> transpose` (the HF hook call site)
+    /// becomes one stateful conv op with no permutes left; the delta rule
+    /// maps to `GatedDeltaRule`; state ids are distinct per occurrence.
+    #[test]
+    fn maps_hooks_to_stateful_ops_and_cancels_transposes() {
+        let tr = |x: &str, out: &str| aten_op("aten.permute.default", vec![AtenArg::Act(x.into()), AtenArg::Ints(vec![0, 2, 1])], out.into());
+        let mut g = ComputeGraph::new();
+        g.add_op(tr("x", "xt"));
+        g.add_op(aten_op(
+            "llm.causal_conv1d.default",
+            vec![AtenArg::Act("xt".into()), AtenArg::Weight("conv.w".into()), AtenArg::None, AtenArg::Str("silu".into())],
+            "c".into(),
+        ));
+        g.add_op(tr("c", "ct"));
+        let gdr_args = ["ct", "k", "v", "g", "b"].iter().map(|n| AtenArg::Act((*n).into())).chain([AtenArg::Bool(true)]).collect();
+        g.add_op(aten_op("llm.gated_delta_rule.default", gdr_args, "out".into()));
+        let mut ir = GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "t".into(),
+            task: "causal_lm".into(),
+            inputs: ["x", "k", "v", "g", "b"].iter().map(|s| s.to_string()).collect(),
+            outputs: vec!["out".into()],
+            meta: Default::default(),
+            graph: g,
+        };
+        let stats = fuse_causal_lm(&mut ir, &meta());
+        assert_eq!(stats.ssm_primitives_fused, 2);
+        let ops = &ir.graph.ops;
+        assert!(!ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target.contains("permute"))), "{ops:?}");
+        let conv = ops.iter().find_map(|o| match o {
+            Operator::CausalConv1d { input, silu, state_id, output, .. } => Some((input.clone(), *silu, *state_id, output.clone())),
+            _ => None,
+        });
+        let (cin, silu, cid, cout) = conv.expect("conv op");
+        assert_eq!(cin, "x");
+        assert!(silu);
+        let gdr = ops.iter().find_map(|o| match o {
+            Operator::GatedDeltaRule { q, l2norm, state_id, .. } => Some((q.clone(), *l2norm, *state_id)),
+            _ => None,
+        });
+        let (q, l2, gid) = gdr.expect("delta rule op");
+        assert_eq!(q, cout);
+        assert!(l2);
+        assert_ne!(cid, gid);
     }
 }

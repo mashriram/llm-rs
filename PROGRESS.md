@@ -1,5 +1,33 @@
 # Progress
 
+## SSM layers through ATen IR: stateful primitives fused at load (#7), 2026-12-06
+
+Generic method for recurrent (SSM / linear-attention) layers on the ATen path,
+mirroring how SDPA becomes PagedAttention + KV cache:
+- Export (`scripts/export_aten_ir.py`): transformers routes every SSM family
+  through the same named kernel hooks (`causal_conv1d_fn`,
+  `chunk_gated_delta_rule`, ...; 25 families: Qwen3.5/Next, Mamba 1/2,
+  Nemotron-H, Falcon-H1, Jamba, Bamba, LFM2, Zamba, Kimi-Linear, ...). These are
+  swapped for opaque `llm::causal_conv1d` / `llm::gated_delta_rule` custom ops,
+  so the trace keeps a dynamic sequence length (the HF reference chunk loop
+  previously pinned it) and eager logits are still checked.
+- Load (`aten_fuse.rs`): the primitives map to `Operator::CausalConv1d` /
+  `Operator::GatedDeltaRule`, backed by the per-sequence SSM state pool
+  (prefill + decode, CUDA-graph-safe decode). HF's transposes around the conv
+  cancel in `fold_permutes`. Per primitive, never per model.
+- One shared fused kernel `llm-kernel/src/ssm_conv.rs` (causal depthwise
+  conv + rolling state + SiLU; CUDA NVRTC, Metal MSL, CPU composition) and one
+  `deltanet::delta_rule` primitive serve both the ATen ops and the GGUF
+  DeltaNet / Mamba-2 ops.
+- ATen executor: `slice_scatter`, `log1p`, `expm1`.
+- Verified: random-weight Qwen3.5 (3 DeltaNet + 1 attention layer) exported
+  and run via ATen IR gives the same 12 greedy tokens as HF transformers'
+  cached generate, on CUDA and CPU. GGUF regression: Qwen3.5-2B tokens
+  bit-identical, decode 82.4 -> 86.7 tok/s; Nemotron-3-Nano-4B unchanged
+  (48.9 tok/s, same text).
+- Next for this path: `mamba_chunk_scan_combined` / `selective_scan_fn`
+  primitives (Mamba families), then a real HF Qwen3.5 checkpoint end to end.
+
 ## Int8 paged KV cache, auto-selected under VRAM pressure (#11), 2026-12-06
 
 - `llm-kernel/src/paged_q8.rs`: NVRTC kernels for int8 pages (u8 value+128,

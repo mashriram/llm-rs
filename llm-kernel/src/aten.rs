@@ -490,6 +490,36 @@ where
             let dim = norm_dim(c.i(1, "dim", Some(0))?, x.rank())?;
             single(slice(&x, dim, c.opt_i(2, "start")?, c.opt_i(3, "end")?, c.i(4, "step", Some(1))?)?)
         }
+        "slice_scatter" => {
+            // out = self with self[dim][start:end:step] = src
+            let x = c.t(0, "self")?;
+            let src = c.t(1, "src")?;
+            let dim = norm_dim(c.i(2, "dim", Some(0))?, x.rank())?;
+            let n = x.dim(dim)? as i64;
+            let fix = |v: i64| if v < 0 { (v + n).max(0) } else { v.min(n) };
+            let s = fix(c.opt_i(3, "start")?.unwrap_or(0)) as usize;
+            let e = (fix(c.opt_i(4, "end")?.unwrap_or(n)) as usize).max(s);
+            let step = c.i(5, "step", Some(1))?;
+            let src = src.to_dtype(x.dtype())?;
+            if step == 1 {
+                let mut parts = Vec::with_capacity(3);
+                if s > 0 {
+                    parts.push(x.narrow(dim, 0, s)?);
+                }
+                parts.push(src);
+                if (e as i64) < n {
+                    parts.push(x.narrow(dim, e, n as usize - e)?);
+                }
+                single(Tensor::cat(&parts, dim)?)
+            } else {
+                let idx: Vec<u32> = (s..e).step_by(step as usize).map(|i| i as u32).collect();
+                let idx = Tensor::new(idx.as_slice(), x.device())?;
+                let mut shape = vec![1usize; x.rank()];
+                shape[dim] = idx.dim(0)?;
+                let idx_b = idx.reshape(shape)?.broadcast_as(src.shape())?.contiguous()?;
+                single(x.contiguous()?.scatter(&idx_b, &src.contiguous()?, dim)?)
+            }
+        }
         "select" | "select_copy" => {
             let x = c.t(0, "self")?;
             let dim = norm_dim(c.i(1, "dim", None)?, x.rank())?;
@@ -683,6 +713,8 @@ where
         "abs" => single(c.t(0, "self")?.abs()?),
         "exp" => single(c.t(0, "self")?.exp()?),
         "log" => single(c.t(0, "self")?.log()?),
+        "log1p" => single((c.t(0, "self")?.affine(1.0, 1.0)?).log()?),
+        "expm1" => single(c.t(0, "self")?.exp()?.affine(1.0, -1.0)?),
         "sqrt" => single(c.t(0, "self")?.sqrt()?),
         "rsqrt" => single(c.t(0, "self")?.sqrt()?.recip()?),
         "reciprocal" => single(c.t(0, "self")?.recip()?),

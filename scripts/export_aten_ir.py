@@ -198,7 +198,7 @@ def lower_exported_program(
                 continue
             # Scalar Python/SymInt ops (e.g. operator.ge/add/mul on shape ints)
             # that evaluate to a concrete Python scalar during export.
-            if not target.startswith("aten."):
+            if not target.startswith(("aten.", "llm.")):
                 if sym_seq_name is not None and isinstance(val, torch.SymInt) and str(val) == sym_seq_name:
                     refs[node.name] = ("sym_seq", sym_seq_name)
                     continue
@@ -416,6 +416,87 @@ def _safetensor_keys(model_dir: Path) -> set[str]:
     return keys
 
 
+# --------------------------------------------------------------------------
+# Opaque stateful SSM primitives
+# --------------------------------------------------------------------------
+#
+# A traced graph is one stateless forward pass, so recurrent state (an SSM's
+# conv window and recurrent matrix) cannot be expressed in plain ATen - the
+# same reason SDPA is kept whole and fused into PagedAttention + KV cache.
+# transformers routes every SSM family through the same named kernel hooks
+# (`causal_conv1d_fn`, `chunk_gated_delta_rule`, ...: Mamba 1/2, Gated
+# DeltaNet, Nemotron-H, Falcon-H1, Jamba, Bamba, LFM2, Kimi-Linear, ...).
+# Swapping those hooks for opaque `llm::*` ops keeps each primitive as ONE node
+# that llm-rs's `aten_fuse.rs` maps to a stateful runtime op. Per primitive,
+# never per model. Eager behaviour is unchanged (each op calls the original
+# reference implementation), and export still checks logits against eager HF.
+
+# hook global name -> (installer key)
+SSM_PRIMITIVE_HOOKS = {
+    "causal_conv1d_fn": "causal_conv1d",
+    "torch_chunk_gated_delta_rule": "gated_delta_rule",
+    "torch_recurrent_gated_delta_rule": "gated_delta_rule",
+}
+
+
+def _install_opaque_ssm_primitives() -> list[str]:
+    """Patch every loaded transformers modeling module's SSM hooks with opaque
+    `llm::*` custom ops. Returns the list of patched `module.hook` names."""
+    import torch
+
+    originals: dict[str, object] = {}
+    patched: list[str] = []
+    modules = [m for n, m in list(sys.modules.items()) if n.startswith("transformers.models.") and m is not None]
+    for mod in modules:
+        for hook in SSM_PRIMITIVE_HOOKS:
+            fn = getattr(mod, hook, None)
+            if callable(fn) and hook not in originals:
+                originals[hook] = fn
+    if not originals:
+        return patched
+
+    ns = "llm"
+    if not hasattr(torch.ops, ns) or not hasattr(getattr(torch.ops, ns), "causal_conv1d"):
+        conv_ref = originals.get("causal_conv1d_fn")
+        gdr_ref = originals.get("torch_chunk_gated_delta_rule") or originals.get("torch_recurrent_gated_delta_rule")
+
+        @torch.library.custom_op("llm::causal_conv1d", mutates_args=(), schema="(Tensor x, Tensor weight, Tensor? bias, str activation) -> Tensor")
+        def causal_conv1d(x, weight, bias, activation):
+            """x [B, C, T], weight [C, K]: causal depthwise conv (+ activation)."""
+            return conv_ref(x, weight, bias, activation=activation or None).clone()
+
+        @causal_conv1d.register_fake
+        def _(x, weight, bias, activation):
+            return torch.empty_like(x)
+
+        @torch.library.custom_op("llm::gated_delta_rule", mutates_args=(), schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, bool use_qk_l2norm) -> Tensor")
+        def gated_delta_rule(q, k, v, g, beta, use_qk_l2norm):
+            """q/k [B, T, Hk, Dk], v [B, T, Hv, Dv], g/beta [B, T, Hv] -> [B, T, Hv, Dv]."""
+            out, _ = gdr_ref(q, k, v, g=g, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=use_qk_l2norm)
+            return out.contiguous().clone()
+
+        @gated_delta_rule.register_fake
+        def _(q, k, v, g, beta, use_qk_l2norm):
+            return torch.empty(v.shape, dtype=q.dtype, device=v.device)
+
+    def conv_hook(hidden_states, weight, bias=None, activation=None, **kwargs):
+        return torch.ops.llm.causal_conv1d(hidden_states, weight, bias, activation or "")
+
+    def gdr_hook(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
+                 use_qk_l2norm_in_kernel=False, **kwargs):
+        if initial_state is not None or output_final_state:
+            _fail("gated_delta_rule export expects a stateless forward (use_cache=False)")
+        return torch.ops.llm.gated_delta_rule(query, key, value, g, beta, bool(use_qk_l2norm_in_kernel)), None
+
+    hooks = {"causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook}
+    for mod in modules:
+        for hook, key in SSM_PRIMITIVE_HOOKS.items():
+            if callable(getattr(mod, hook, None)):
+                setattr(mod, hook, hooks[key])
+                patched.append(f"{mod.__name__.rsplit('.', 1)[-1]}.{hook}")
+    return patched
+
+
 def export_text(model_dir: Path, out_dir: Path) -> None:
     """Export ANY Hugging Face CausalLM to universal ATen Graph IR (`graph.ir.json`).
 
@@ -475,6 +556,10 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
                 use_cache=False,
                 return_dict=True,
             ).logits
+
+    patched = _install_opaque_ssm_primitives()
+    if patched:
+        print(f"  opaque stateful SSM primitives: {', '.join(sorted(set(p.split('.')[-1] for p in patched)))}")
 
     wrapper = CausalLmWrapper(model).eval()
     probe_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)

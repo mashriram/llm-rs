@@ -1002,11 +1002,16 @@ impl CandleBackend {
 /// rather than by exact `Operator` variant name, since several variants
 /// (Rope/RopeQ/RopeSkip, Softcap/Scale/TensorScale) are cheap and only
 /// meaningful in aggregate.
+/// State-pool key offset for SSM primitives mapped from ATen IR, so their
+/// pools never share keys with builder ops keyed by layer index.
+const SSM_PRIMITIVE_STATE_BASE: usize = 1 << 20;
+
 fn profile_operator_category(op: &Operator) -> &'static str {
     match op {
         Operator::MatMul { .. } | Operator::MoE { .. }
         | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
         Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. }
+        | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. }
         | Operator::Mamba2 { .. } | Operator::ScaledDotProductAttention { .. } => "attention",
         Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } | Operator::AddRmsNorm { .. } => "norm",
         Operator::GatedActivation { .. } => "elementwise",
@@ -2608,8 +2613,8 @@ impl LlmBackend for CandleBackend {
             let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
-                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} RoPE, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
-                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.rope_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.layernorm_fused, stats.silu_fused, stats.gelu_fused, stats.embed_fused
+                    "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} SSM primitives, {} RoPE, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
+                    ir.model_type, stats.ops_before, stats.ops_after, stats.sdpa_fused, stats.ssm_primitives_fused, stats.rope_fused, stats.matmul_fused, stats.rmsnorm_fused, stats.layernorm_fused, stats.silu_fused, stats.gelu_fused, stats.embed_fused
                 );
                 if std::env::var_os("LLM_ATEN_FUSE_REPORT").is_some() && !stats.unfused_aten_counts.is_empty() {
                     println!("  [aten-ir] remaining unfused ATen ops: {:?}", stats.unfused_aten_counts);
@@ -4637,6 +4642,58 @@ impl LlmBackend for CandleBackend {
                         |w_name, lc| self.get_weight(w_name, lc),
                     )?;
                     ctx.insert(output.clone(), out);
+                }
+                Operator::CausalConv1d { input, weight, bias, silu, state_id, output } => {
+                    let x = ctx.get(input)?; // [1, T, C]
+                    let dev = x.device().clone();
+                    let (_, t, c) = x.dims3()?;
+                    let mut resolve = |a: &llm_kernel::aten::AtenArg| -> Result<Tensor> {
+                        match a {
+                            llm_kernel::aten::AtenArg::Act(n) => ctx.get(n),
+                            llm_kernel::aten::AtenArg::Weight(n) => Ok(self.get_weight(n, &mut local_cache)?.to_device(&dev)?),
+                            other => Err(anyhow!("causal_conv1d: unsupported tensor argument {other:?}")),
+                        }
+                    };
+                    let w = resolve(weight)?;
+                    let w = if w.rank() == 3 { w.squeeze(1)? } else { w }; // [C, K]
+                    let w_kc = w.to_dtype(DType::F32)?.t()?.contiguous()?; // [K, C]
+                    let b = bias.as_ref().map(&mut resolve).transpose()?;
+                    let k = w_kc.dim(0)?;
+                    let key = SSM_PRIMITIVE_STATE_BASE + *state_id;
+                    // Slots before pools: assigning can grow (replace) the pools.
+                    let host_slots;
+                    let seqs = match decode_seq_slots {
+                        Some(slots) => llm_kernel::ssm_conv::Seqs::Decode { slots },
+                        None => {
+                            host_slots = self.ssm_pool.lock().assign_slots(&batch.seq_ids)?;
+                            llm_kernel::ssm_conv::Seqs::Packed { slots: &host_slots, cu_seqlens: &batch.cu_seqlens }
+                        }
+                    };
+                    let pool = if k > 1 { Some(self.ssm_pool.lock().get_or_init_conv_pool(key, k - 1, c, &dev)?) } else { None };
+                    let y = llm_kernel::ssm_conv::causal_conv1d(&x.reshape((t, c))?, &w_kc, b.as_ref(), pool.as_ref(), seqs, *silu)?;
+                    ctx.insert(output.clone(), y.reshape((1, t, c))?);
+                }
+                Operator::GatedDeltaRule { q, k, v, g, beta, l2norm, state_id, output } => {
+                    let q = ctx.get(q)?.squeeze(0)?; // [T, Hk, D]
+                    let k = ctx.get(k)?.squeeze(0)?;
+                    let v = ctx.get(v)?.squeeze(0)?; // [T, Hv, D]
+                    let decay = ctx.get(g)?.squeeze(0)?.to_dtype(DType::F32)?.exp()?; // [T, Hv]
+                    let beta = ctx.get(beta)?.squeeze(0)?;
+                    let dev = q.device().clone();
+                    let (_, hv, d) = v.dims3()?;
+                    let key = SSM_PRIMITIVE_STATE_BASE + *state_id;
+                    let host_slots;
+                    let seqs = match decode_seq_slots {
+                        Some(slots) => llm_kernel::ssm_conv::Seqs::Decode { slots },
+                        None => {
+                            host_slots = self.ssm_pool.lock().assign_slots(&batch.seq_ids)?;
+                            llm_kernel::ssm_conv::Seqs::Packed { slots: &host_slots, cu_seqlens: &batch.cu_seqlens }
+                        }
+                    };
+                    let pool = self.ssm_pool.lock().get_or_init_rec_pool(key, hv, d, d, &dev)?;
+                    // HF checkpoints group value heads per key head (repeat_interleave).
+                    let y = crate::backends::deltanet::delta_rule(&pool, seqs, &q, &k, &v, &decay, &beta, *l2norm, false)?;
+                    ctx.insert(output.clone(), y.unsqueeze(0)?);
                 }
                 Operator::Mamba2 {
                     input,

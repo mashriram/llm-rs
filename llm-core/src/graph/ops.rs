@@ -145,6 +145,33 @@ pub enum Operator {
         eps: f32,
         output: String,
     },
+    /// Causal depthwise Conv1d (+ SiLU) with a per-sequence rolling state:
+    /// the `llm::causal_conv1d` primitive (transformers' `causal_conv1d_fn`
+    /// hook) mapped from ATen IR. `input`/`output` `[1, T, C]`, `weight`
+    /// `[C, K]` (or `[C, 1, K]`), optional `bias` `[C]`. `state_id` keys the
+    /// state pool (one per primitive occurrence).
+    CausalConv1d {
+        input: String,
+        weight: AtenArg,
+        bias: Option<AtenArg>,
+        silu: bool,
+        state_id: usize,
+        output: String,
+    },
+    /// Gated delta rule with per-sequence recurrent state: the
+    /// `llm::gated_delta_rule` primitive (transformers' `chunk_gated_delta_rule`
+    /// hook, fla API) mapped from ATen IR. `q`/`k` `[1, T, Hk, D]`, `v`
+    /// `[1, T, Hv, D]`, `g` (log decay) / `beta` `[1, T, Hv]` -> `[1, T, Hv, D]`.
+    GatedDeltaRule {
+        q: String,
+        k: String,
+        v: String,
+        g: String,
+        beta: String,
+        l2norm: bool,
+        state_id: usize,
+        output: String,
+    },
     /// Mamba-2 State Space Duality (SSD) recurrent mixer (e.g. Nemotron-3-Nano / Nemotron-H).
     Mamba2 {
         input: String,
@@ -350,6 +377,15 @@ impl Operator {
             Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
             Operator::GatedActivation { gate, up, .. } => vec![gate.clone(), up.clone()],
             Operator::AddRmsNorm { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
+            Operator::CausalConv1d { input, weight, bias, .. } => {
+                let mut v = vec![input.clone()];
+                weight.collect_acts(&mut v);
+                if let Some(b) = bias {
+                    b.collect_acts(&mut v);
+                }
+                v
+            }
+            Operator::GatedDeltaRule { q, k, v, g, beta, .. } => vec![q.clone(), k.clone(), v.clone(), g.clone(), beta.clone()],
             Operator::Aten { args, kwargs, .. } => {
                 let mut v = Vec::new();
                 args.iter().chain(kwargs.values()).for_each(|a| a.collect_acts(&mut v));
@@ -402,7 +438,9 @@ impl Operator {
             | Operator::Relu { output, .. }
             | Operator::Exp { output, .. } => vec![output.clone()],
             Operator::Aten { outputs, .. } => outputs.clone(),
-            Operator::GatedActivation { output, .. } => vec![output.clone()],
+            Operator::GatedActivation { output, .. }
+            | Operator::CausalConv1d { output, .. }
+            | Operator::GatedDeltaRule { output, .. } => vec![output.clone()],
             Operator::AddRmsNorm { sum_output, output, .. } => vec![sum_output.clone(), output.clone()],
         }
     }

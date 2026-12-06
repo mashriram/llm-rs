@@ -77,6 +77,8 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::PagedAttention { .. }
         | Operator::Mamba2 { .. }
         | Operator::GatedDeltaNet { .. }
+        | Operator::CausalConv1d { .. }
+        | Operator::GatedDeltaRule { .. }
         | Operator::Activation { .. }
         | Operator::GatedActivation { .. }
         | Operator::AddRmsNorm { .. }
@@ -114,7 +116,12 @@ pub(crate) fn graph_has_ssm_ops(graph: &ComputeGraph) -> bool {
     graph
         .ops
         .iter()
-        .any(|op| matches!(op, Operator::Mamba2 { .. } | Operator::GatedDeltaNet { .. }))
+        .any(|op| {
+            matches!(
+                op,
+                Operator::Mamba2 { .. } | Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. }
+            )
+        })
 }
 
 /// One segment in a piecewise-captured execution plan.

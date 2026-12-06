@@ -134,21 +134,12 @@ where
         let xbc_all = proj_all.narrow(1, d_inner, d_conv)?;
         let dt_all = proj_all.narrow(1, d_inner + d_conv, n_heads)?;
 
-        // 2. Batched causal Conv1d + in-place rolling state scatter
-        let mut conv_acc = if let Some(ref conv_pool) = conv_pool_opt {
-            let prev = conv_pool.index_select(seq_slots, 0)?.to_dtype(DType::F32)?.reshape((b, pad_len, d_conv))?;
-            let conv_in = Tensor::cat(&[&prev, &xbc_all.unsqueeze(1)?], 1)?; // [B, K, d_conv]
-            let new_conv = conv_in.narrow(1, 1, pad_len)?.contiguous()?.reshape((b, pad_len * d_conv))?;
-            let idx_conv = seq_slots.unsqueeze(1)?.broadcast_as((b, pad_len * d_conv))?.contiguous()?;
-            conv_pool.scatter_set(&idx_conv, &new_conv.to_dtype(conv_pool.dtype())?, 0)?;
-            conv_in.broadcast_mul(&conv_w.unsqueeze(0)?)?.sum(1)?
-        } else {
-            xbc_all.broadcast_mul(&conv_w.narrow(0, 0, 1)?)?
-        };
-        if let Some(ref cb) = conv_b {
-            conv_acc = conv_acc.broadcast_add(&cb.unsqueeze(0)?)?;
-        }
-        let xbc_act = candle_nn::ops::silu(&conv_acc)?;
+        // 2. Causal Conv1d + bias + SiLU with rolling state (shared primitive)
+        let _ = b;
+        let xbc_act = crate::ssm_conv::causal_conv1d(
+            &xbc_all, &conv_w, conv_b.as_ref(), conv_pool_opt.as_ref(),
+            crate::ssm_conv::Seqs::Decode { slots: seq_slots }, true,
+        )?;
 
         let x_raw = xbc_act.narrow(1, 0, d_inner)?.reshape((b, n_heads, d_head))?;
         let b_raw = xbc_act.narrow(1, d_inner, ng_ds)?.reshape((b, n_groups, d_state))?;
@@ -223,26 +214,13 @@ where
         let xbc_seq = p_seq.narrow(1, d_inner, d_conv)?;
         let dt_seq = p_seq.narrow(1, d_inner + d_conv, n_heads)?;
 
-        // 2. Causal depthwise Conv1d + bias + SiLU
-        let conv_input = if let Some(ref conv_pool) = conv_pool_opt {
-            let prev = conv_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((pad_len, d_conv))?;
-            let cat = Tensor::cat(&[&prev, &xbc_seq], 0)?;
-            let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?.reshape((1, pad_len * d_conv))?;
-            conv_pool.slice_set(&new_state.to_dtype(conv_pool.dtype())?, 0, slot)?;
-            cat
-        } else {
-            xbc_seq.clone()
-        };
-        let mut conv_acc = Tensor::zeros((this_len, d_conv), DType::F32, &dev)?;
-        for k_idx in 0..kernel_size {
-            let slice = conv_input.narrow(0, k_idx, this_len)?;
-            let w_row = conv_w.narrow(0, k_idx, 1)?;
-            conv_acc = (conv_acc + slice.broadcast_mul(&w_row)?)?;
-        }
-        if let Some(ref cb) = conv_b {
-            conv_acc = conv_acc.broadcast_add(&cb.unsqueeze(0)?)?;
-        }
-        let xbc_act = candle_nn::ops::silu(&conv_acc)?;
+        // 2. Causal depthwise Conv1d + bias + SiLU (shared primitive)
+        let cu_one = [0u32, this_len as u32];
+        let xbc_act = crate::ssm_conv::causal_conv1d(
+            &xbc_seq, &conv_w, conv_b.as_ref(), conv_pool_opt.as_ref(),
+            crate::ssm_conv::Seqs::Packed { slots: &[slot_u32], cu_seqlens: &cu_one }, true,
+        )?;
+        let _ = (slot, kernel_size);
 
         let x_raw = xbc_act.narrow(1, 0, d_inner)?.reshape((this_len, n_heads, d_head))?;
         let b_raw = xbc_act.narrow(1, d_inner, ng_ds)?.reshape((this_len, n_groups, d_state))?;
