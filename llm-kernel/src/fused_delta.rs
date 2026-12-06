@@ -24,6 +24,30 @@ use candle_core::{DType, Tensor};
 /// Largest head dim the register-resident column supports.
 pub const MAX_HEAD_DIM: usize = 256;
 
+/// Whether the runtime CUDA compiler (NVRTC) works on this machine. Decided
+/// once: if `libnvrtc` is missing the fused kernels are unavailable, which is
+/// logged once and the tensor formulation is used from the start - never a
+/// per-call try-and-fall-back.
+pub fn nvrtc_available() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        #[cfg(feature = "cuda")]
+        {
+            match candle_core::cuda_backend::cudarc::nvrtc::compile_ptx(kernel_source(64, false)) {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("[llm-kernel] NVRTC unavailable ({e:?}); fused DeltaNet kernels disabled, using tensor ops");
+                    false
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    })
+}
+
 fn kernel_source(d: usize, store_bf16: bool) -> String {
     let (ty, load, store) = if store_bf16 {
         (

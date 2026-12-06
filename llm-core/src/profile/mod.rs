@@ -311,18 +311,30 @@ fn query_cuda_driver() -> Option<(u64, u64)> {
     None
 }
 
-/// Free memory on `device` right now, if the backend can report it.
-#[cfg(feature = "cuda")]
+/// Free memory on `device` right now, if it can be measured: CUDA (driver,
+/// on the device's own context), Metal (recommended working set minus what
+/// is allocated - unified memory), CPU (Linux `MemAvailable`).
 pub fn device_free_bytes(device: &candle_core::Device) -> Option<u64> {
-    use candle_core::cuda_backend::cudarc::driver::result::mem_get_info;
-    let candle_core::Device::Cuda(cd) = device else { return None };
-    cd.cuda_stream().context().bind_to_thread().ok()?;
-    mem_get_info().ok().map(|(free, _)| free as u64)
+    match device {
+        #[cfg(feature = "cuda")]
+        candle_core::Device::Cuda(cd) => {
+            use candle_core::cuda_backend::cudarc::driver::result::mem_get_info;
+            cd.cuda_stream().context().bind_to_thread().ok()?;
+            mem_get_info().ok().map(|(free, _)| free as u64)
+        }
+        candle_core::Device::Cpu => linux_mem_available(),
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        candle_core::Device::Metal(_) => query_metal_vram().map(|(_, free)| free),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
 }
 
-#[cfg(not(feature = "cuda"))]
-pub fn device_free_bytes(_device: &candle_core::Device) -> Option<u64> {
-    None
+fn linux_mem_available() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

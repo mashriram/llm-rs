@@ -1013,13 +1013,37 @@ impl LlmBackend for CandleBackend {
             Some(f) => f as usize,
             None => return None,
         };
-        // Growing to C slots allocates the whole new pool while the old one
-        // is still alive, so the new pool must fit in free memory on its own.
-        // Keep a reserve for activations / CUDA graphs / KV growth.
-        let reserve = 768usize << 20;
-        let growable_to = free.saturating_sub(reserve) / per_slot;
-        let max_slots = pool.capacity().max(growable_to);
-        Some(max_slots.saturating_sub(1).max(1)) // slot 0 is scratch
+        // Reserve for activations (one bounded prefill chunk + logits), CUDA
+        // graph buffers and KV growth. LLM_VRAM_RESERVE_MB overrides.
+        let reserve = std::env::var("LLM_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mb| mb << 20)
+            .unwrap_or(1usize << 30);
+        let active = pool.active();
+        if free <= reserve {
+            // No headroom: keep what is running, admit nothing new until
+            // memory frees up (requests wait in the queue).
+            return Some(active.max(1));
+        }
+        // Existing free slots cost no state memory. Growing to C slots
+        // allocates the whole new pool while the old one is still alive, so
+        // the new pool must fit in the headroom on its own.
+        let growable_to = (free - reserve) / per_slot;
+        let max_slots = if growable_to > pool.capacity() { growable_to } else { pool.capacity() };
+        Some(max_slots.saturating_sub(1).max(active).max(1)) // slot 0 is scratch
+    }
+
+    fn release_cached_memory(&self) {
+        // Everything here is reclaimable without losing request state.
+        let _ = self.device.synchronize();
+        // Measured: eager decode sustains full concurrency where captured
+        // graphs (with their per-graph activation memory) ran out. After an
+        // out-of-memory step, stop capturing for the rest of this process.
+        self.decode_graphs.lock().disable("device ran out of memory during a step".to_string());
+        self.segment_graphs.lock().disable("device ran out of memory during a step".to_string());
+        drop(self.ssm_pool.lock().take_retired());
+        crate::backends::cuda_graph::trim_graph_memory(&self.device);
     }
 
     fn clear_sequence(&self, seq_id: SeqId) {
@@ -2957,7 +2981,17 @@ impl LlmBackend for CandleBackend {
             .graph
             .as_ref()
             .is_some_and(crate::backends::cuda_graph::graph_has_ssm_ops);
+        // Graphs holding recurrent-state (SSM / DeltaNet) ops: measured on
+        // Qwen3.5-4B (RTX 2000 Ada 8 GB) that capture gains ~5% at 1-2
+        // sequences but the captured graphs' memory is not reclaimed under
+        // sustained mixed load (OOM at 32+), while eager decode is clean at
+        // 64. Decided by op type, not model; LLM_CUDA_GRAPH=1 forces capture.
+        let ssm_graphs_ok = !self.has_ssm_ops || std::env::var("LLM_CUDA_GRAPH").as_deref() == Ok("1");
+        if !ssm_graphs_ok && crate::backends::cuda_graph::is_enabled() {
+            println!("  [cuda-graph] disabled for recurrent-state graphs (eager decode; LLM_CUDA_GRAPH=1 to force)");
+        }
         self.cuda_graph_eligible = crate::backends::cuda_graph::is_enabled()
+            && ssm_graphs_ok
             && self.use_paged_kv
             && self.graph.as_ref().is_some_and(|g| {
                 crate::backends::cuda_graph::graph_ops_capture_safe(g, main_embed_on_gpu, ple_on_gpu)
@@ -2965,7 +2999,7 @@ impl LlmBackend for CandleBackend {
         self.cuda_graph_segments.clear();
         if self.cuda_graph_eligible {
             println!("  [cuda-graph] decode graph capture enabled (auto per batch/context bucket)");
-        } else if crate::backends::cuda_graph::is_enabled() && self.use_paged_kv {
+        } else if crate::backends::cuda_graph::is_enabled() && ssm_graphs_ok && self.use_paged_kv {
             if let Some(ref g) = self.graph {
                 let segs = crate::backends::cuda_graph::partition_graph_segments(
                     g,
@@ -3099,6 +3133,7 @@ impl LlmBackend for CandleBackend {
             drop(retired);
             self.decode_graphs.lock().clear();
             self.segment_graphs.lock().clear();
+            crate::backends::cuda_graph::trim_graph_memory(&self.device);
         }
         // quant-performance-plan.md Phase 1.1: coarse wall-clock breakdown of
         // one forward_pass call (covers both prefill and decode - they share
@@ -4762,6 +4797,7 @@ impl LlmBackend for CandleBackend {
                         tracing::warn!("CUDA graph capture ran out of VRAM ({e}); releasing captured graphs, running this step eagerly");
                         dev.synchronize()?;
                         cache.clear();
+                        crate::backends::cuda_graph::trim_graph_memory(&dev);
                         None
                     }
                     Err(e) => return Err(e),

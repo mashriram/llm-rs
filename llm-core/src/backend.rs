@@ -41,6 +41,10 @@ pub trait LlmBackend: Send + Sync {
         None
     }
 
+    /// Free caches that can be rebuilt (captured graphs, retired buffers)
+    /// after a step ran out of device memory. Must not drop request state.
+    fn release_cached_memory(&self) {}
+
     /// Get the EOS token ID for this backend, if one could be determined.
     ///
     /// Returns `None` rather than guessing when no EOS id can be resolved from

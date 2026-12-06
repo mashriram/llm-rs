@@ -297,8 +297,21 @@ impl Scheduler {
         }
 
         // 3. Execute Forward Pass
-        let batch_output = self.backend.forward_pass(&batch_input)
-            .context("Backend forward pass failed in Scheduler")?;
+        // Out of device memory: the failed step may already have advanced
+        // in-place recurrent state for some layers, so it must NOT be retried
+        // (that would apply those updates twice). Release rebuildable caches
+        // (CUDA graphs, retired buffers) so later steps fit, and fail this
+        // batch explicitly.
+        let batch_output = match self.backend.forward_pass(&batch_input) {
+            Ok(o) => o,
+            Err(e) => {
+                if format!("{e:?}").contains("OUT_OF_MEMORY") {
+                    tracing::warn!("forward pass ran out of device memory; releasing cached device memory");
+                    self.backend.release_cached_memory();
+                }
+                return Err(e).context("Backend forward pass failed in Scheduler");
+            }
+        };
 
         // 4. Post-process and update sequence states
         let mut step_results = admission_results;

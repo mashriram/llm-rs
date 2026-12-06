@@ -308,6 +308,25 @@ mod imp {
     use super::*;
     use anyhow::{anyhow, bail};
     use candle_core::cuda_backend::cudarc::driver::{result, sys, CudaGraph, DevicePtr};
+
+    /// Return memory held by the device's CUDA-graph memory pool. Allocations
+    /// made during capture live in that pool; destroying a graph releases its
+    /// memory back to the pool, NOT to ordinary allocations, so without a trim
+    /// every capture/eviction cycle permanently shrinks usable VRAM.
+    pub(crate) fn trim_graph_memory(device: &Device) {
+        if let Device::Cuda(cd) = device {
+            let stream = cd.cuda_stream();
+            let ctx = stream.context();
+            if ctx.bind_to_thread().is_ok() {
+                let _ = stream.synchronize();
+                // SAFETY: valid device handle from a live context bound to this
+                // thread; trimming only releases unused graph-pool memory.
+                unsafe {
+                    let _ = sys::cuDeviceGraphMemTrim(ctx.cu_device());
+                }
+            }
+        }
+    }
     use candle_core::Storage;
 
     /// `CudaGraph` is `!Send`/`!Sync` in `cudarc` because concurrent graph launches
@@ -440,6 +459,14 @@ mod imp {
         CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
 
+    /// Largest decode batch captured as a CUDA graph (`LLM_CUDA_GRAPH_MAX_BATCH`).
+    pub(crate) fn max_graph_batch() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("LLM_CUDA_GRAPH_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        })
+    }
+
     /// Captured decode graphs kept at once (each owns its activation memory).
     fn max_cached_graphs() -> usize {
         static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -497,6 +524,14 @@ mod imp {
         /// immediately for power-of-2 batch sizes (`1, 2, 4, 8, 16, 32, 64, ...`),
         /// or on the 2nd occurrence for arbitrary batch sizes.
         pub(crate) fn should_capture(&mut self, host: &DecodeStepHostInputs) -> bool {
+            // Graphs pay off where launch overhead dominates (small decode
+            // batches); at large batches kernel time dominates, so capturing
+            // only costs VRAM (each graph owns its activations). Measured on
+            // Qwen3.5-4B: identical throughput at 32 sequences with or without
+            // graphs, but OOM under mixed load with them.
+            if host.batch_size > max_graph_batch() {
+                return false;
+            }
             let key = (host.batch_size, host.max_blocks_cap);
             let count = self.seen_counts.entry(key).or_insert(0);
             *count = count.saturating_add(1);
@@ -632,6 +667,7 @@ mod imp {
                         self.entries.remove(&(b, cap));
                     }
                     self.entries.insert((b, cap), entry);
+                    trim_graph_memory(device);
                     Ok(logits_out)
                 }
                 (Err(e), _) => {
@@ -729,6 +765,14 @@ mod imp {
         }
 
         pub(crate) fn should_capture(&mut self, host: &DecodeStepHostInputs) -> bool {
+            // Graphs pay off where launch overhead dominates (small decode
+            // batches); at large batches kernel time dominates, so capturing
+            // only costs VRAM (each graph owns its activations). Measured on
+            // Qwen3.5-4B: identical throughput at 32 sequences with or without
+            // graphs, but OOM under mixed load with them.
+            if host.batch_size > max_graph_batch() {
+                return false;
+            }
             let key = (host.batch_size, host.max_blocks_cap);
             let count = self.seen_counts.entry(key).or_insert(0);
             *count = count.saturating_add(1);
@@ -1105,6 +1149,8 @@ mod imp {
 
 #[cfg(not(feature = "cuda"))]
 mod imp {
+    pub(crate) fn trim_graph_memory(_device: &candle_core::Device) {}
+
     use super::*;
     use std::collections::HashMap;
 
@@ -1204,7 +1250,7 @@ mod imp {
     }
 }
 
-pub(crate) use imp::{DecodeGraphCache, IrGraphCache, SegmentGraphCache};
+pub(crate) use imp::{trim_graph_memory, DecodeGraphCache, IrGraphCache, SegmentGraphCache};
 
 #[cfg(test)]
 mod tests {

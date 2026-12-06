@@ -676,7 +676,7 @@ pub async fn chat_completions(
                 match recv {
                     Ok(Some(event)) => {
                         if let Some(err_msg) = event.error {
-                            let _ = tx.send(Event::default().event("error").data(
+                            let _ = tx.send(Event::default().data(
                                 json!({ "error": { "message": err_msg, "type": "server_error" } }).to_string()
                             )).await;
                             guard.disarm();
@@ -772,7 +772,7 @@ pub async fn chat_completions(
                     }
                     Err(_) => {
                         warn!("stream for seq_id {} timed out after {}s", seq_id, timeout_secs);
-                        let _ = tx.send(Event::default().event("error").data(
+                        let _ = tx.send(Event::default().data(
                             json!({ "error": { "message": "request timed out", "type": "timeout_error" } }).to_string()
                         )).await;
                         break; // guard drops and cancels seq_id
@@ -793,8 +793,15 @@ pub async fn chat_completions(
                 Ok(Some(event)) => {
                     if let Some(err_msg) = event.error {
                         cancel_guard.disarm();
+                        // Device memory exhaustion is transient: 503 so clients
+                        // and load balancers back off and retry.
+                        let status = if err_msg.contains("OUT_OF_MEMORY") {
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        };
                         return axum::response::IntoResponse::into_response((
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            status,
                             Json(json!({ "error": { "message": err_msg, "type": "server_error" } })),
                         ));
                     }

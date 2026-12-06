@@ -168,6 +168,7 @@ where
         let y = if matches!(dev, candle_core::Device::Cuda(_))
             && d_head <= crate::fused_delta::MAX_HEAD_DIM
             && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0")
+            && crate::fused_delta::nvrtc_available()
         {
             fused_decode(&rec_pool, seq_slots, &q_normed, &k_normed, &v_raw, &decay_all, &beta_all_g)?
         } else {
@@ -204,7 +205,8 @@ where
     let host_slots = prefill_slots.ok_or_else(|| anyhow::anyhow!("prefill path without slots"))?;
     let use_fused = matches!(dev, candle_core::Device::Cuda(_))
         && d_head <= crate::fused_delta::MAX_HEAD_DIM
-        && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0");
+        && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0")
+            && crate::fused_delta::nvrtc_available();
     let mut seq_outputs = Vec::with_capacity(params.seq_ids.len());
     for (i, &slot_u32) in host_slots.iter().enumerate() {
         let slot = slot_u32 as usize;
