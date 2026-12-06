@@ -41,6 +41,8 @@ pub struct FuseStats {
     pub ops_after: usize,
     /// Counts of remaining unfused ATen op targets after fusion + DCE.
     pub unfused_aten_counts: BTreeMap<String, usize>,
+    /// `aten.alias`-style identity ops copy-propagated away.
+    pub aliases_folded: usize,
 }
 
 fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
@@ -836,6 +838,7 @@ fn fuse_causal_lm_with_head_dim(
         .zip(keep)
         .filter_map(|(op, k)| k.then_some(op))
         .collect();
+    stats.aliases_folded = fold_aliases(ir);
     stats.ops_after = ir.graph.ops.len();
     for op in &ir.graph.ops {
         if let Operator::Aten { target, .. } = op {
@@ -1107,5 +1110,126 @@ mod tests {
         let fused_out: Vec<f32> = fused_acts.get("logits").unwrap().flatten_all().unwrap().to_vec1().unwrap();
         let max_diff = ref_out.iter().zip(fused_out.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_diff < 1e-5, "fused RoPE mismatch: max_diff={max_diff}");
+    }
+}
+
+
+/// Rename activation inputs of `op` per `map`. Returns false (and leaves the
+/// op untouched) for operator kinds this pass does not know how to rewrite.
+fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
+    fn r(n: &mut String, map: &HashMap<String, String>) {
+        if let Some(t) = map.get(n.as_str()) {
+            *n = t.clone();
+        }
+    }
+    fn ra(a: &mut AtenArg, map: &HashMap<String, String>) {
+        match a {
+            AtenArg::Act(n) => r(n, map),
+            AtenArg::Acts(v) => v.iter_mut().for_each(|x| ra(x, map)),
+            AtenArg::OptActs(v) => v.iter_mut().flatten().for_each(|x| ra(x, map)),
+            _ => {}
+        }
+    }
+    match op {
+        Operator::Aten { args, kwargs, .. } => {
+            args.iter_mut().for_each(|a| ra(a, map));
+            kwargs.values_mut().for_each(|a| ra(a, map));
+        }
+        Operator::MatMul { input, .. }
+        | Operator::RMSNorm { input, .. }
+        | Operator::Activation { input, .. }
+        | Operator::LayerNorm { input, .. } => r(input, map),
+        Operator::Embed { input_ids, .. } => r(input_ids, map),
+        Operator::PagedAttention { q, k, v, .. } => {
+            r(q, map);
+            r(k, map);
+            r(v, map);
+        }
+        Operator::Rope { q, k, .. } | Operator::RopeSkip { q, k, .. } => {
+            r(q, map);
+            r(k, map);
+        }
+        Operator::RopeQ { q, .. } => r(q, map),
+        Operator::Add { lhs, rhs, .. } | Operator::Mul { lhs, rhs, .. } => {
+            r(lhs, map);
+            r(rhs, map);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Copy-propagate identity ops (`aten.alias`, `aten.detach`,
+/// `aten.lift_fresh_copy`): consumers read the source directly and the op is
+/// dropped. An alias is kept if any consumer is of a kind `rename_inputs`
+/// cannot rewrite, or if it is a graph output.
+fn fold_aliases(ir: &mut GraphIr) -> usize {
+    let is_identity = |t: &str| matches!(t, "aten.alias.default" | "aten.detach.default" | "aten.lift_fresh_copy.default");
+    let outputs: std::collections::HashSet<&String> = ir.outputs.iter().collect();
+    let mut map: HashMap<String, String> = HashMap::new();
+    for op in &ir.graph.ops {
+        if let Operator::Aten { target, args, outputs: outs, .. } = op {
+            if is_identity(target) && outs.len() == 1 && !outputs.contains(&outs[0]) {
+                if let Some(AtenArg::Act(src)) = args.first() {
+                    // Chase chains (alias of alias).
+                    let src = map.get(src).cloned().unwrap_or_else(|| src.clone());
+                    map.insert(outs[0].clone(), src);
+                }
+            }
+        }
+    }
+    if map.is_empty() {
+        return 0;
+    }
+    // Keep aliases whose consumers can't be rewritten.
+    let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for op in &ir.graph.ops {
+        let ins = op.input_names();
+        if ins.iter().any(|n| map.contains_key(n)) {
+            let mut probe = op.clone();
+            if !rename_inputs(&mut probe, &HashMap::new()) {
+                for n in ins.into_iter().filter(|n| map.contains_key(n)) {
+                    keep.insert(n);
+                }
+            }
+        }
+    }
+    map.retain(|k, _| !keep.contains(k));
+    if map.is_empty() {
+        return 0;
+    }
+    let before = ir.graph.ops.len();
+    let ops = std::mem::take(&mut ir.graph.ops);
+    ir.graph.ops = ops
+        .into_iter()
+        .filter(|op| !matches!(op, Operator::Aten { target, outputs, .. } if is_identity(target) && outputs.len() == 1 && map.contains_key(&outputs[0])))
+        .map(|mut op| {
+            rename_inputs(&mut op, &map);
+            op
+        })
+        .collect();
+    before - ir.graph.ops.len()
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    use crate::graph::{ComputeGraph, GRAPH_IR_VERSION};
+
+    #[test]
+    fn folds_alias_chains_and_keeps_outputs() {
+        let mut g = ComputeGraph::new();
+        g.add_op(aten_op("aten.alias.default", vec![AtenArg::Act("x".into())], "a1".into()));
+        g.add_op(aten_op("aten.alias.default", vec![AtenArg::Act("a1".into())], "a2".into()));
+        g.add_op(aten_op("aten.neg.default", vec![AtenArg::Act("a2".into())], "n".into()));
+        g.add_op(aten_op("aten.alias.default", vec![AtenArg::Act("n".into())], "out".into()));
+        let mut ir = GraphIr {
+            version: GRAPH_IR_VERSION, model_type: "t".into(), task: "causal_lm".into(),
+            inputs: vec!["x".into()], outputs: vec!["out".into()], meta: Default::default(), graph: g,
+        };
+        assert_eq!(fold_aliases(&mut ir), 2);
+        assert_eq!(ir.graph.ops.len(), 2);
+        assert!(matches!(&ir.graph.ops[0], Operator::Aten { target, args, .. }
+            if target == "aten.neg.default" && args[0] == AtenArg::Act("x".into())));
     }
 }
