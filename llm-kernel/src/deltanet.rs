@@ -165,11 +165,7 @@ where
         // 4. Recurrent state update + readout. On CUDA: one fused kernel that
         //    reads each state once and writes it once (see fused_delta.rs).
         //    Elsewhere: the equivalent tensor formulation.
-        let y = if matches!(dev, candle_core::Device::Cuda(_))
-            && d_head <= crate::fused_delta::MAX_HEAD_DIM
-            && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0")
-            && crate::fused_delta::nvrtc_available()
-        {
+        let y = if d_head <= crate::fused_delta::MAX_HEAD_DIM && fused_device_ok(&dev) {
             fused_decode(&rec_pool, seq_slots, &q_normed, &k_normed, &v_raw, &decay_all, &beta_all_g)?
         } else {
             let state_flat = n_heads_v * d_head * d_head;
@@ -203,10 +199,7 @@ where
 
     // Variable-length prefill / mixed batch path: shares the exact same GPU state pools.
     let host_slots = prefill_slots.ok_or_else(|| anyhow::anyhow!("prefill path without slots"))?;
-    let use_fused = matches!(dev, candle_core::Device::Cuda(_))
-        && d_head <= crate::fused_delta::MAX_HEAD_DIM
-        && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0")
-            && crate::fused_delta::nvrtc_available();
+    let use_fused = d_head <= crate::fused_delta::MAX_HEAD_DIM && fused_device_ok(&dev);
     let mut seq_outputs = Vec::with_capacity(params.seq_ids.len());
     for (i, &slot_u32) in host_slots.iter().enumerate() {
         let slot = slot_u32 as usize;
@@ -307,33 +300,9 @@ where
 }
 
 
-#[cfg(feature = "cuda")]
-fn fused_decode(
-    pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor,
-) -> Result<Tensor> {
-    crate::fused_delta::gated_delta_decode(pool, slots, q, k, v, decay, beta)
-}
 
-#[cfg(not(feature = "cuda"))]
-fn fused_decode(
-    _pool: &Tensor, _slots: &Tensor, _q: &Tensor, _k: &Tensor, _v: &Tensor, _decay: &Tensor, _beta: &Tensor,
-) -> Result<Tensor> {
-    anyhow::bail!("fused DeltaNet decode requires the `cuda` feature")
-}
 
-#[cfg(feature = "cuda")]
-fn fused_prefill(
-    pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor,
-) -> Result<Tensor> {
-    crate::fused_delta::gated_delta_prefill(pool, slot, q, k, v, decay, beta)
-}
 
-#[cfg(not(feature = "cuda"))]
-fn fused_prefill(
-    _pool: &Tensor, _slot: u32, _q: &Tensor, _k: &Tensor, _v: &Tensor, _decay: &Tensor, _beta: &Tensor,
-) -> Result<Tensor> {
-    anyhow::bail!("fused DeltaNet prefill requires the `cuda` feature")
-}
 
 /// Map each value head to its key head: `[N, Hk, D] -> [N, Hk * rep, D]`.
 /// HF checkpoints group value heads per key head (`repeat_interleave`:
@@ -347,4 +316,36 @@ fn expand_k_heads(t: &Tensor, rep: usize, tiled: bool) -> Result<Tensor> {
         t.unsqueeze(2)?.expand((n, hk, rep, d))?
     };
     Ok(out.reshape((n, hk * rep, d))?.contiguous()?)
+}
+
+/// Fused kernels exist for this device (CUDA with a working NVRTC, or
+/// Metal) and the caller has not asked for the tensor reference.
+fn fused_device_ok(dev: &candle_core::Device) -> bool {
+    let wanted = std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0") && std::env::var("LLM_FUSED_SSM").as_deref() != Ok("0");
+    wanted
+        && match dev {
+            candle_core::Device::Cuda(_) => cfg!(feature = "cuda") && crate::fused_delta::nvrtc_available(),
+            candle_core::Device::Metal(_) => cfg!(feature = "metal"),
+            _ => false,
+        }
+}
+
+fn fused_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor) -> Result<Tensor> {
+    match pool.device() {
+        #[cfg(feature = "cuda")]
+        candle_core::Device::Cuda(_) => crate::fused_delta::gated_delta_decode(pool, slots, q, k, v, decay, beta),
+        #[cfg(feature = "metal")]
+        candle_core::Device::Metal(_) => crate::fused_metal::gated_delta_decode(pool, slots, q, k, v, decay, beta),
+        _ => anyhow::bail!("no fused gated-delta kernel for {:?}", pool.device()),
+    }
+}
+
+fn fused_prefill(pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor) -> Result<Tensor> {
+    match pool.device() {
+        #[cfg(feature = "cuda")]
+        candle_core::Device::Cuda(_) => crate::fused_delta::gated_delta_prefill(pool, slot, q, k, v, decay, beta),
+        #[cfg(feature = "metal")]
+        candle_core::Device::Metal(_) => crate::fused_metal::gated_delta_prefill(pool, slot, q, k, v, decay, beta),
+        _ => anyhow::bail!("no fused gated-delta kernel for {:?}", pool.device()),
+    }
 }

@@ -314,32 +314,37 @@ where
 /// Fused kernels apply on CUDA when NVRTC works and d_state fits registers;
 /// `LLM_FUSED_SSM=0` selects the tensor formulation (reference).
 fn fused_ok(dev: &candle_core::Device, d_state: usize) -> bool {
-    matches!(dev, candle_core::Device::Cuda(_))
-        && d_state <= crate::fused_mamba2::MAX_D_STATE
+    d_state <= crate::fused_mamba2::MAX_D_STATE
         && std::env::var("LLM_FUSED_SSM").as_deref() != Ok("0")
-        && crate::fused_delta::nvrtc_available()
+        && match dev {
+            candle_core::Device::Cuda(_) => cfg!(feature = "cuda") && crate::fused_delta::nvrtc_available(),
+            candle_core::Device::Metal(_) => cfg!(feature = "metal"),
+            _ => false,
+        }
 }
 
-#[cfg(feature = "cuda")]
+
+
+
+
 #[allow(clippy::too_many_arguments)]
 fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
-    crate::fused_mamba2::decode(pool, slots, x, b, c, dt, da, d)
+    match pool.device() {
+        #[cfg(feature = "cuda")]
+        candle_core::Device::Cuda(_) => crate::fused_mamba2::decode(pool, slots, x, b, c, dt, da, d),
+        #[cfg(feature = "metal")]
+        candle_core::Device::Metal(_) => crate::fused_metal::mamba2_decode(pool, slots, x, b, c, dt, da, d),
+        _ => anyhow::bail!("no fused Mamba-2 kernel for {:?}", pool.device()),
+    }
 }
 
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn fused_decode(_p: &Tensor, _s: &Tensor, _x: &Tensor, _b: &Tensor, _c: &Tensor, _dt: &Tensor, _da: &Tensor, _d: &Tensor) -> Result<Tensor> {
-    anyhow::bail!("fused Mamba-2 requires the `cuda` feature")
-}
-
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn fused_prefill(pool: &Tensor, slot: u32, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
-    crate::fused_mamba2::prefill(pool, slot, x, b, c, dt, da, d)
-}
-
-#[cfg(not(feature = "cuda"))]
-#[allow(clippy::too_many_arguments)]
-fn fused_prefill(_p: &Tensor, _s: u32, _x: &Tensor, _b: &Tensor, _c: &Tensor, _dt: &Tensor, _da: &Tensor, _d: &Tensor) -> Result<Tensor> {
-    anyhow::bail!("fused Mamba-2 requires the `cuda` feature")
+    match pool.device() {
+        #[cfg(feature = "cuda")]
+        candle_core::Device::Cuda(_) => crate::fused_mamba2::prefill(pool, slot, x, b, c, dt, da, d),
+        #[cfg(feature = "metal")]
+        candle_core::Device::Metal(_) => crate::fused_metal::mamba2_prefill(pool, slot, x, b, c, dt, da, d),
+        _ => anyhow::bail!("no fused Mamba-2 kernel for {:?}", pool.device()),
+    }
 }

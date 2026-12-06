@@ -61,6 +61,8 @@ pub mod deltanet;
 pub mod flash_paged;
 pub mod fused_delta;
 pub mod fused_mamba2;
+#[cfg(feature = "metal")]
+pub mod fused_metal;
 pub mod gpu_sampler;
 pub mod linear;
 pub mod mamba2;

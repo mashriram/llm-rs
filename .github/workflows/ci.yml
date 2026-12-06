@@ -45,3 +45,5 @@ jobs:
         run: cargo check -p llm-core -p llm-cli --features metal -j 2
       - name: Core, kernel and scheduler tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
+      - name: Fused Metal kernels vs CPU reference
+        run: cargo test -p llm-kernel --features metal --lib fused_metal -j 2 -- --nocapture
