@@ -40,8 +40,9 @@ kernel void gdn_decode(
     device const float* q [[buffer(2)]], device const float* k [[buffer(3)]], device const float* v [[buffer(4)]],
     device const float* decay [[buffer(5)]], device const float* beta [[buffer(6)]], device float* y [[buffer(7)]],
     constant int& H [[buffer(8)]], constant long& slot_stride [[buffer(9)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint j [[thread_position_in_threadgroup]])
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]])
 {{
+    const uint j = tid.x;
     threadgroup float sk[D];
     threadgroup float sq[D];
     const int h = tg.x, b = tg.y;
@@ -65,8 +66,9 @@ kernel void gdn_prefill(
     device const float* q [[buffer(2)]], device const float* k [[buffer(3)]], device const float* v [[buffer(4)]],
     device const float* decay [[buffer(5)]], device const float* beta [[buffer(6)]], device float* y [[buffer(7)]],
     constant int& T [[buffer(8)]], constant int& H [[buffer(9)]], constant long& slot_stride [[buffer(10)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint j [[thread_position_in_threadgroup]])
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]])
 {{
+    const uint j = tid.x;
     threadgroup float sk[D];
     threadgroup float sq[D];
     const int h = tg.x;
@@ -110,8 +112,9 @@ kernel void m2_decode(
     device const float* dt [[buffer(5)]], device const float* da [[buffer(6)]], device const float* Dv [[buffer(7)]],
     device float* y [[buffer(8)]], constant int& H [[buffer(9)]], constant int& P [[buffer(10)]],
     constant long& slot_stride [[buffer(11)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint p [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]])
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]])
 {{
+    const uint p = tid.x, nt = ntg.x;
     threadgroup float sb[N];
     threadgroup float sc[N];
     const int h = tg.x, b = tg.y;
@@ -131,8 +134,9 @@ kernel void m2_prefill(
     device const float* dt [[buffer(5)]], device const float* da [[buffer(6)]], device const float* Dv [[buffer(7)]],
     device float* y [[buffer(8)]], constant int& T [[buffer(9)]], constant int& H [[buffer(10)]],
     constant int& P [[buffer(11)]], constant long& slot_stride [[buffer(12)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint p [[thread_position_in_threadgroup]], uint nt [[threads_per_threadgroup]])
+    uint2 tg [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]])
 {{
+    const uint p = tid.x, nt = ntg.x;
     threadgroup float sb[N];
     threadgroup float sc[N];
     const int h = tg.x;
