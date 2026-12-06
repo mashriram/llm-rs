@@ -192,12 +192,12 @@ struct Params {
 }
 
 /// Shared kernel body (CUDA and MSL differ only in qualifiers/indexing).
-fn kernel_body(dev_q: &str, kern: &str) -> String {
+fn kernel_body(dev_q: &str, kern: &str, i64t: &str) -> String {
     format!(
         r#"
-{dev_q} int seq_of(const {kern}unsigned int* cu, int n, long long t) {{
+{dev_q} int seq_of(const {kern}unsigned int* cu, int n, {i64t} t) {{
     int lo = 0, hi = n - 1;
-    while (lo < hi) {{ int mid = (lo + hi + 1) >> 1; if ((long long)cu[mid] <= t) lo = mid; else hi = mid - 1; }}
+    while (lo < hi) {{ int mid = (lo + hi + 1) >> 1; if (({i64t})cu[mid] <= t) lo = mid; else hi = mid - 1; }}
     return lo;
 }}
 "#
@@ -214,7 +214,7 @@ pub fn cuda_source(bf16: bool) -> String {
     } else {
         ("float", "return x;", "return x;")
     };
-    let helpers = kernel_body("__device__ __forceinline__", "");
+    let helpers = kernel_body("__device__ __forceinline__", "", "long long");
     format!(
         r#"
 typedef {ty} S;
@@ -269,7 +269,7 @@ pub fn metal_source(bf16: bool) -> String {
     } else {
         ("float", "return x;", "return x;")
     };
-    let helpers = kernel_body("inline", "device ");
+    let helpers = kernel_body("inline", "device ", "long");
     format!(
         r#"
 #include <metal_stdlib>
@@ -521,6 +521,13 @@ mod tests {
                 out
             })
             .collect()
+    }
+
+    #[test]
+    fn metal_source_uses_msl_types() {
+        for bf16 in [false, true] {
+            assert!(!metal_source(bf16).contains("long long"), "MSL has no `long long`");
+        }
     }
 
     #[test]
