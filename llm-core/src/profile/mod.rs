@@ -311,6 +311,20 @@ fn query_cuda_driver() -> Option<(u64, u64)> {
     None
 }
 
+/// Free memory on `device` right now, if the backend can report it.
+#[cfg(feature = "cuda")]
+pub fn device_free_bytes(device: &candle_core::Device) -> Option<u64> {
+    use candle_core::cuda_backend::cudarc::driver::result::mem_get_info;
+    let candle_core::Device::Cuda(cd) = device else { return None };
+    cd.cuda_stream().context().bind_to_thread().ok()?;
+    mem_get_info().ok().map(|(free, _)| free as u64)
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn device_free_bytes(_device: &candle_core::Device) -> Option<u64> {
+    None
+}
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn query_metal_vram() -> Option<(u64, u64)> {
     if candle_core::Device::new_metal(0).is_ok() {

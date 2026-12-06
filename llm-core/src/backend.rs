@@ -33,6 +33,14 @@ pub trait LlmBackend: Send + Sync {
     /// Clean up any resources associated with the sequence.
     fn clear_sequence(&self, _seq_id: SeqId) {}
 
+    /// Upper bound on concurrently running sequences this backend can hold
+    /// right now (e.g. per-sequence recurrent state vs. free device memory).
+    /// The scheduler queues requests beyond it instead of failing the batch.
+    /// `None` = no backend-imposed limit (the KV block pool still applies).
+    fn max_running_sequences(&self) -> Option<usize> {
+        None
+    }
+
     /// Get the EOS token ID for this backend, if one could be determined.
     ///
     /// Returns `None` rather than guessing when no EOS id can be resolved from

@@ -379,6 +379,8 @@ pub struct CandleBackend {
     /// captured CUDA graphs never reference freed pool addresses.
     paged_kv_pool_gen: std::sync::atomic::AtomicU64,
     use_paged_kv: bool,
+    /// Weights came from a GGUF file (llama.cpp converter conventions).
+    weights_from_gguf: bool,
     /// True when this model's decode graph is capture-safe as a single whole CUDA graph.
     cuda_graph_eligible: bool,
     /// Piecewise CUDA-graph execution plan when the graph contains barrier ops
@@ -512,6 +514,7 @@ impl CandleBackend {
             paged_kv_pools: Mutex::new(HashMap::new()),
             paged_kv_pool_gen: std::sync::atomic::AtomicU64::new(0),
             use_paged_kv: false,
+            weights_from_gguf: false,
             cuda_graph_eligible: false,
             cuda_graph_segments: Vec::new(),
             has_ssm_ops: false,
@@ -794,6 +797,11 @@ impl CandleBackend {
                 .transpose()?
                 .unwrap_or(0);
             if cur < need_blocks {
+                if !grew && cur > 0 {
+                    // Queued work (a launched CUDA graph) may still read the
+                    // pools about to be replaced: wait for it before freeing.
+                    self.device.synchronize()?;
+                }
                 let cap = need_blocks.next_power_of_two().max(256);
                 let head_dim = meta.get_head_dim(layer_idx);
                 let shape = (cap, flash_paged::PAGED_BLOCK_SIZE, meta.n_kv_heads, head_dim);
@@ -992,6 +1000,28 @@ impl LlmBackend for CandleBackend {
         self.eos_token_ids.clone()
     }
 
+    fn max_running_sequences(&self) -> Option<usize> {
+        if !self.has_ssm_ops {
+            return None;
+        }
+        let pool = self.ssm_pool.lock();
+        let per_slot = pool.bytes_per_slot();
+        if per_slot == 0 {
+            return None; // pools not created yet: first batch sizes them
+        }
+        let free = match crate::profile::device_free_bytes(&self.device) {
+            Some(f) => f as usize,
+            None => return None,
+        };
+        // Growing to C slots allocates the whole new pool while the old one
+        // is still alive, so the new pool must fit in free memory on its own.
+        // Keep a reserve for activations / CUDA graphs / KV growth.
+        let reserve = 768usize << 20;
+        let growable_to = free.saturating_sub(reserve) / per_slot;
+        let max_slots = pool.capacity().max(growable_to);
+        Some(max_slots.saturating_sub(1).max(1)) // slot 0 is scratch
+    }
+
     fn clear_sequence(&self, seq_id: SeqId) {
         let blocks_to_clear = {
             let mut seq_blocks_map = self.seq_blocks.lock();
@@ -1031,6 +1061,7 @@ impl LlmBackend for CandleBackend {
 
     fn load_weights(&mut self, path: &Path) -> Result<ModelMeta> {
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
+        self.weights_from_gguf = is_gguf;
 
         // Estimate model size in bytes from files on disk
         let mut estimated_bytes = 0;
@@ -1143,6 +1174,22 @@ impl LlmBackend for CandleBackend {
                 _ => DType::F16,
             }
         };
+        // Recurrent (SSM / DeltaNet) state storage: BF16 alongside BF16
+        // activations (half the per-sequence state memory - vLLM does the
+        // same); F32 otherwise. The recurrences always compute in F32.
+        // LLM_SSM_STATE_DTYPE=f32 keeps full-precision storage.
+        {
+            let ssm_dt = if self.compute_dtype == DType::BF16
+                && std::env::var("LLM_SSM_STATE_DTYPE").as_deref() != Ok("f32")
+            {
+                DType::BF16
+            } else {
+                DType::F32
+            };
+            let mut pool = crate::backends::ssm_pool::SsmStatePool::new();
+            pool.set_dtype(ssm_dt)?;
+            *self.ssm_pool.lock() = pool;
+        }
 
         // Determine cache budget dynamically (leave 2.0 GB headroom for activations/KV cache)
         let vram_headroom_bytes: u64 = 2_000 * 1024 * 1024;
@@ -3044,6 +3091,15 @@ impl LlmBackend for CandleBackend {
     }
 
     fn forward_pass(&self, batch: &BatchInput) -> Result<BatchOutput> {
+        // SSM state pools replaced by growth stay alive until queued device
+        // work is done; free them (and graphs captured against them) now.
+        let retired = self.ssm_pool.lock().take_retired();
+        if !retired.is_empty() {
+            self.device.synchronize()?;
+            drop(retired);
+            self.decode_graphs.lock().clear();
+            self.segment_graphs.lock().clear();
+        }
         // quant-performance-plan.md Phase 1.1: coarse wall-clock breakdown of
         // one forward_pass call (covers both prefill and decode - they share
         // this same code path, see the packed-batch comment below), gated
@@ -4389,6 +4445,9 @@ impl LlmBackend for CandleBackend {
                             out_weight,
                             layer_idx: *layer_idx,
                             eps: *eps,
+                            // llama.cpp's GGUF converter reorders linear-attention
+                            // value heads into tiled order; HF keeps them grouped.
+                            k_heads_tiled: self.weights_from_gguf,
                             seq_ids: &batch.seq_ids,
                             cu_seqlens: &batch.cu_seqlens,
                             decode_seq_slots,
@@ -4687,14 +4746,31 @@ impl LlmBackend for CandleBackend {
             let paged_gen = self.ensure_paged_kv_pools(meta, host.max_block + 1)?;
             let pool_gen = paged_gen ^ self.ssm_pool.lock().pool_gen().rotate_left(32);
             let mut cache = self.decode_graphs.lock();
-            if let Some(out) = cache.try_replay(&host, pool_gen)? {
-                out
+            let captured = if let Some(out) = cache.try_replay(&host, pool_gen)? {
+                Some(out)
             } else if cache.should_capture(&host) {
-                cache.warmup_and_capture(&dev, &host, pool_gen, |ids, pos, ps, ss| {
+                match cache.warmup_and_capture(&dev, &host, pool_gen, |ids, pos, ps, ss| {
                     let mut ctx = make_fresh_ctx(ids.clone())?;
                     run_op_range(&mut ctx, 0..graph.ops.len(), Some(pos), Some(ps), ss)?;
                     ctx.get("logits")
-                })?
+                }) {
+                    Ok(out) => Some(out),
+                    // Capture needs extra VRAM for the graph's own activations.
+                    // Out of memory there is not a reason to fail the request:
+                    // release every captured graph and run this step eagerly.
+                    Err(e) if format!("{e:?}").contains("OUT_OF_MEMORY") => {
+                        tracing::warn!("CUDA graph capture ran out of VRAM ({e}); releasing captured graphs, running this step eagerly");
+                        dev.synchronize()?;
+                        cache.clear();
+                        None
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            if let Some(out) = captured {
+                out
             } else {
                 drop(cache);
                 let tokens_t = Tensor::new(batch.token_ids.as_slice(), &dev)?.reshape((1, total_tokens))?;

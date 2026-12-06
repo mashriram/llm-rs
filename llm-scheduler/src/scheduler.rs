@@ -112,7 +112,13 @@ impl Scheduler {
     pub fn step_events(&mut self) -> Result<Vec<StepOutcome>> {
         let mut admission_results: Vec<StepOutcome> = Vec::new();
 
+        // Backend-reported capacity (recurrent state memory): admit no more
+        // running sequences than it can hold; the rest wait in the queue.
+        let max_running = self.backend.max_running_sequences().unwrap_or(usize::MAX);
         while let Some(req) = self.waiting_queue.front() {
+            if self.running_queue.len() >= max_running {
+                break;
+            }
             let prompt_len = req.prompt_tokens.len();
             if prompt_len == 0 {
                 let req = self
@@ -284,6 +290,11 @@ impl Scheduler {
                 })
                 .collect(),
         };
+
+        // Nothing to run this step (e.g. every prefill chunk deferred).
+        if batch_input.seq_ids.is_empty() {
+            return Ok(admission_results);
+        }
 
         // 3. Execute Forward Pass
         let batch_output = self.backend.forward_pass(&batch_input)

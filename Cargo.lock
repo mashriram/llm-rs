@@ -1956,6 +1956,7 @@ dependencies = [
  "candle-core",
  "candle-flash-attn",
  "candle-nn",
+ "half",
  "parking_lot 0.13.0",
  "serde",
  "tokio",

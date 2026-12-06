@@ -109,6 +109,13 @@ where
     let ng_ds = n_groups * d_state;
 
     // Ensure fixed-address GPU state pools exist for this layer.
+    // Slots first: assigning can GROW the pools, which replaces the pool
+    // tensors - handles taken before that would be stale (the old capacity).
+    let prefill_slots = if params.decode_seq_slots.is_none() {
+        Some(ssm_pool.lock().assign_slots(params.seq_ids)?)
+    } else {
+        None
+    };
     let (conv_pool_opt, rec_pool) = {
         let mut pool = ssm_pool.lock();
         let cp = if pad_len > 0 {
@@ -129,11 +136,11 @@ where
 
         // 2. Batched causal Conv1d + in-place rolling state scatter
         let mut conv_acc = if let Some(ref conv_pool) = conv_pool_opt {
-            let prev = conv_pool.index_select(seq_slots, 0)?.reshape((b, pad_len, d_conv))?;
+            let prev = conv_pool.index_select(seq_slots, 0)?.to_dtype(DType::F32)?.reshape((b, pad_len, d_conv))?;
             let conv_in = Tensor::cat(&[&prev, &xbc_all.unsqueeze(1)?], 1)?; // [B, K, d_conv]
             let new_conv = conv_in.narrow(1, 1, pad_len)?.contiguous()?.reshape((b, pad_len * d_conv))?;
             let idx_conv = seq_slots.unsqueeze(1)?.broadcast_as((b, pad_len * d_conv))?.contiguous()?;
-            conv_pool.scatter_set(&idx_conv, &new_conv, 0)?;
+            conv_pool.scatter_set(&idx_conv, &new_conv.to_dtype(conv_pool.dtype())?, 0)?;
             conv_in.broadcast_mul(&conv_w.unsqueeze(0)?)?.sum(1)?
         } else {
             xbc_all.broadcast_mul(&conv_w.narrow(0, 0, 1)?)?
@@ -167,7 +174,7 @@ where
 
         // 4. Batched recurrent state gather -> update -> in-place scatter
         let state_flat = n_heads * d_head * d_state;
-        let state = rec_pool.index_select(seq_slots, 0)?.reshape((b, n_heads, d_head, d_state))?;
+        let state = rec_pool.index_select(seq_slots, 0)?.to_dtype(DType::F32)?.reshape((b, n_heads, d_head, d_state))?;
         let dt_4d = dt_val.reshape((b, n_heads, 1, 1))?;
         let da_4d = da_all.reshape((b, n_heads, 1, 1))?;
         let b_4d = b_exp.unsqueeze(2)?; // [B, H, 1, N]
@@ -175,7 +182,7 @@ where
         let dx = x_raw.unsqueeze(3)?.broadcast_mul(&dt_4d)?; // [B, H, P, 1]
         let new_state = (state.broadcast_mul(&da_4d)? + dx.broadcast_mul(&b_4d)?)?;
         let idx_rec = seq_slots.unsqueeze(1)?.broadcast_as((b, state_flat))?.contiguous()?;
-        rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.contiguous()?, 0)?;
+        rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0)?;
 
         let d_skip = ssm_d_w.reshape((1, n_heads, 1))?;
         let y_flat = (new_state.broadcast_mul(&c_4d)?.sum(3)? + x_raw.broadcast_mul(&d_skip)?)?
@@ -198,7 +205,7 @@ where
     }
 
     // Variable-length prefill / mixed batch path: shares the exact same GPU state pools.
-    let host_slots = ssm_pool.lock().assign_slots(params.seq_ids)?;
+    let host_slots = prefill_slots.ok_or_else(|| anyhow::anyhow!("prefill path without slots"))?;
     let mut seq_outputs = Vec::with_capacity(params.seq_ids.len());
     for (i, &slot_u32) in host_slots.iter().enumerate() {
         let slot = slot_u32 as usize;
@@ -212,10 +219,10 @@ where
 
         // 2. Causal depthwise Conv1d + bias + SiLU
         let conv_input = if let Some(ref conv_pool) = conv_pool_opt {
-            let prev = conv_pool.narrow(0, slot, 1)?.reshape((pad_len, d_conv))?;
+            let prev = conv_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((pad_len, d_conv))?;
             let cat = Tensor::cat(&[&prev, &xbc_seq], 0)?;
             let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?.reshape((1, pad_len * d_conv))?;
-            conv_pool.slice_set(&new_state, 0, slot)?;
+            conv_pool.slice_set(&new_state.to_dtype(conv_pool.dtype())?, 0, slot)?;
             cat
         } else {
             xbc_seq.clone()
@@ -255,7 +262,7 @@ where
         let da_all = dt_val.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?;                // [T, H]
 
         // 4. Recurrent Mamba-2 state update: S [n_heads, d_head, d_state]
-        let mut state = rec_pool.narrow(0, slot, 1)?.reshape((n_heads, d_head, d_state))?;
+        let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads, d_head, d_state))?;
         let d_skip = ssm_d_w.reshape((n_heads, 1))?;
 
         let mut y_steps = Vec::with_capacity(this_len);
@@ -271,7 +278,7 @@ where
             let y_t = (state.broadcast_mul(&c_t)?.sum(2)? + x_t.broadcast_mul(&d_skip)?)?; // [H, P]
             y_steps.push(y_t.unsqueeze(0)?);
         }
-        rec_pool.slice_set(&state.reshape((1, n_heads * d_head * d_state))?.contiguous()?, 0, slot)?;
+        rec_pool.slice_set(&state.reshape((1, n_heads * d_head * d_state))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0, slot)?;
 
         // 5. Gated Group RMSNorm: rms_norm_per_group(y * silu(z)) * ssm_norm_w
         let y_flat = Tensor::cat(&y_steps, 0)?.reshape((this_len, d_inner))?;

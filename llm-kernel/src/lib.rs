@@ -59,6 +59,7 @@ impl Default for SampleParams {
 pub mod aten;
 pub mod deltanet;
 pub mod flash_paged;
+pub mod fused_delta;
 pub mod gpu_sampler;
 pub mod linear;
 pub mod mamba2;

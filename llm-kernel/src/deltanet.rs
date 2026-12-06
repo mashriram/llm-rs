@@ -35,6 +35,9 @@ pub struct DeltaNetParams<'a> {
     /// When `Some`, every sequence in the batch has 1 decode token (`total_tokens == B`)
     /// and this `[B]` u32 device tensor maps each batch item to its `SsmStatePool` slot.
     pub decode_seq_slots: Option<&'a Tensor>,
+    /// Value-head -> key-head mapping when key heads are fewer: `true` =
+    /// tiled (llama.cpp GGUF layout), `false` = grouped (HF layout).
+    pub k_heads_tiled: bool,
 }
 
 /// Execute a Gated DeltaNet recurrent linear-attention block for a packed batch.
@@ -98,6 +101,13 @@ where
     let ssm_norm_w = get_weight(params.norm_weight, local_cache)?.to_device(&dev)?.to_dtype(DType::F32)?;
     let q_scale = 1.0f64 / (d_head as f64).sqrt();
 
+    // Slots first: assigning can GROW the pools, which replaces the pool
+    // tensors - handles taken before that would be stale (the old capacity).
+    let prefill_slots = if params.decode_seq_slots.is_none() {
+        Some(ssm_pool.lock().assign_slots(params.seq_ids)?)
+    } else {
+        None
+    };
     let (conv_pool_opt, rec_pool) = {
         let mut pool = ssm_pool.lock();
         let cp = if pad_len > 0 {
@@ -115,11 +125,11 @@ where
 
         // 1. Batched causal depthwise Conv1d + SiLU + in-place state scatter
         let conv_acc = if let Some(ref conv_pool) = conv_pool_opt {
-            let prev = conv_pool.index_select(seq_slots, 0)?.reshape((b, pad_len, d_qkv))?;
+            let prev = conv_pool.index_select(seq_slots, 0)?.to_dtype(DType::F32)?.reshape((b, pad_len, d_qkv))?;
             let conv_in = Tensor::cat(&[&prev, &qkv_all.unsqueeze(1)?], 1)?; // [B, K, d_qkv]
             let new_conv = conv_in.narrow(1, 1, pad_len)?.contiguous()?.reshape((b, pad_len * d_qkv))?;
             let idx_conv = seq_slots.unsqueeze(1)?.broadcast_as((b, pad_len * d_qkv))?.contiguous()?;
-            conv_pool.scatter_set(&idx_conv, &new_conv, 0)?;
+            conv_pool.scatter_set(&idx_conv, &new_conv.to_dtype(conv_pool.dtype())?, 0)?;
             conv_in.broadcast_mul(&conv_w.unsqueeze(0)?)?.sum(1)?
         } else {
             qkv_all.broadcast_mul(&conv_w.narrow(0, 0, 1)?)?
@@ -138,16 +148,8 @@ where
         let mut q_normed = (l2_norm(&q_raw)? * q_scale)?;
         let mut k_normed = l2_norm(&k_raw)?;
         if k_rep > 1 {
-            q_normed = q_normed
-                .unsqueeze(2)?
-                .expand((b, n_heads_k, k_rep, d_head))?
-                .reshape((b, n_heads_v, d_head))?
-                .contiguous()?;
-            k_normed = k_normed
-                .unsqueeze(2)?
-                .expand((b, n_heads_k, k_rep, d_head))?
-                .reshape((b, n_heads_v, d_head))?
-                .contiguous()?;
+            q_normed = expand_k_heads(&q_normed, k_rep, params.k_heads_tiled)?;
+            k_normed = expand_k_heads(&k_normed, k_rep, params.k_heads_tiled)?;
         }
 
         // 3. Decay & beta gates
@@ -160,20 +162,30 @@ where
         let decay_all = sp.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?; // [B, H]
         let beta_all_g = candle_nn::ops::sigmoid(&beta_all)?;            // [B, H]
 
-        // 4. Batched recurrent DeltaNet state gather -> update -> in-place scatter
-        let state_flat = n_heads_v * d_head * d_head;
-        let state = rec_pool
-            .index_select(seq_slots, 0)?
-            .reshape((b, n_heads_v, d_head, d_head))?
-            .broadcast_mul(&decay_all.reshape((b, n_heads_v, 1, 1))?)?;
-        let v_pred = state.broadcast_mul(&k_normed.unsqueeze(3)?)?.sum(2)?; // [B, H, D]
-        let delta = (v_raw - v_pred)?.broadcast_mul(&beta_all_g.reshape((b, n_heads_v, 1))?)?;
-        let outer = k_normed.unsqueeze(3)?.broadcast_mul(&delta.unsqueeze(2)?)?; // [B, H, D, D]
-        let new_state = (state + outer)?;
-        let idx_rec = seq_slots.unsqueeze(1)?.broadcast_as((b, state_flat))?.contiguous()?;
-        rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.contiguous()?, 0)?;
+        // 4. Recurrent state update + readout. On CUDA: one fused kernel that
+        //    reads each state once and writes it once (see fused_delta.rs).
+        //    Elsewhere: the equivalent tensor formulation.
+        let y = if matches!(dev, candle_core::Device::Cuda(_))
+            && d_head <= crate::fused_delta::MAX_HEAD_DIM
+            && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0")
+        {
+            fused_decode(&rec_pool, seq_slots, &q_normed, &k_normed, &v_raw, &decay_all, &beta_all_g)?
+        } else {
+            let state_flat = n_heads_v * d_head * d_head;
+            let state = rec_pool
+                .index_select(seq_slots, 0)?.to_dtype(DType::F32)?
+                .reshape((b, n_heads_v, d_head, d_head))?
+                .broadcast_mul(&decay_all.reshape((b, n_heads_v, 1, 1))?)?;
+            let v_pred = state.broadcast_mul(&k_normed.unsqueeze(3)?)?.sum(2)?; // [B, H, D]
+            let delta = (v_raw - v_pred)?.broadcast_mul(&beta_all_g.reshape((b, n_heads_v, 1))?)?;
+            let outer = k_normed.unsqueeze(3)?.broadcast_mul(&delta.unsqueeze(2)?)?; // [B, H, D, D]
+            let new_state = (state + outer)?;
+            let idx_rec = seq_slots.unsqueeze(1)?.broadcast_as((b, state_flat))?.contiguous()?;
+            rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0)?;
 
-        let y = new_state.broadcast_mul(&q_normed.unsqueeze(3)?)?.sum(2)?; // [B, H, D]
+            let y = new_state.broadcast_mul(&q_normed.unsqueeze(3)?)?.sum(2)?; // [B, H, D]
+            y
+        };
         // 5. Per-head RMSNorm * SiLU(z)
         let y_normed = candle_nn::ops::rms_norm(&y.contiguous()?, &ssm_norm_w, params.eps)?;
         let y_flat = y_normed.reshape((b, d_inner))?;
@@ -189,12 +201,18 @@ where
     }
 
     // Variable-length prefill / mixed batch path: shares the exact same GPU state pools.
-    let host_slots = ssm_pool.lock().assign_slots(params.seq_ids)?;
+    let host_slots = prefill_slots.ok_or_else(|| anyhow::anyhow!("prefill path without slots"))?;
+    let use_fused = matches!(dev, candle_core::Device::Cuda(_))
+        && d_head <= crate::fused_delta::MAX_HEAD_DIM
+        && std::env::var("LLM_FUSED_DELTA").as_deref() != Ok("0");
     let mut seq_outputs = Vec::with_capacity(params.seq_ids.len());
     for (i, &slot_u32) in host_slots.iter().enumerate() {
         let slot = slot_u32 as usize;
         let tok_start = params.cu_seqlens[i] as usize;
         let this_len = (params.cu_seqlens[i + 1] - params.cu_seqlens[i]) as usize;
+        if this_len == 0 {
+            continue; // nothing to process (zero-sized ops are invalid launches)
+        }
         let qkv_seq = qkv_all.narrow(0, tok_start, this_len)?;
         let z_seq = z_all.narrow(0, tok_start, this_len)?;
         let alpha_seq = alpha_all.narrow(0, tok_start, this_len)?;
@@ -202,10 +220,10 @@ where
 
         // 1. Causal depthwise Conv1d + SiLU using rolling [kernel_size - 1, d_qkv] state
         let conv_input = if let Some(ref conv_pool) = conv_pool_opt {
-            let prev = conv_pool.narrow(0, slot, 1)?.reshape((pad_len, d_qkv))?;
+            let prev = conv_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((pad_len, d_qkv))?;
             let cat = Tensor::cat(&[&prev, &qkv_seq], 0)?;
             let new_state = cat.narrow(0, this_len, pad_len)?.contiguous()?.reshape((1, pad_len * d_qkv))?;
-            conv_pool.slice_set(&new_state, 0, slot)?;
+            conv_pool.slice_set(&new_state.to_dtype(conv_pool.dtype())?, 0, slot)?;
             cat
         } else {
             qkv_seq.clone()
@@ -230,16 +248,8 @@ where
         let mut q_normed = (l2_norm(&q_raw)? * q_scale)?;
         let mut k_normed = l2_norm(&k_raw)?;
         if k_rep > 1 {
-            q_normed = q_normed
-                .unsqueeze(2)?
-                .expand((this_len, n_heads_k, k_rep, d_head))?
-                .reshape((this_len, n_heads_v, d_head))?
-                .contiguous()?;
-            k_normed = k_normed
-                .unsqueeze(2)?
-                .expand((this_len, n_heads_k, k_rep, d_head))?
-                .reshape((this_len, n_heads_v, d_head))?
-                .contiguous()?;
+            q_normed = expand_k_heads(&q_normed, k_rep, params.k_heads_tiled)?;
+            k_normed = expand_k_heads(&k_normed, k_rep, params.k_heads_tiled)?;
         }
 
         // 3. Decay & beta gates: g = a_neg * softplus(alpha + dt_bias), decay = exp(g)
@@ -252,28 +262,32 @@ where
         let decay_all = sp.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?; // [this_len, n_heads_v]
         let beta_all_g = candle_nn::ops::sigmoid(&beta_seq)?;            // [this_len, n_heads_v]
 
-        // 4. Recurrent DeltaNet state update
-        let mut state = rec_pool.narrow(0, slot, 1)?.reshape((n_heads_v, d_head, d_head))?;
+        // 4. Recurrent DeltaNet state update. CUDA: one fused launch walks
+        //    all tokens with the state in registers (fused_delta.rs).
+        let y_seq = if use_fused {
+            fused_prefill(&rec_pool, slot_u32, &q_normed, &k_normed, &v_raw, &decay_all, &beta_all_g)?
+        } else {
+            let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads_v, d_head, d_head))?;
 
-        let mut y_steps = Vec::with_capacity(this_len);
-        for t in 0..this_len {
-            let q_t = q_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
-            let k_t = k_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
-            let v_t = v_raw.narrow(0, t, 1)?.squeeze(0)?;    // [H, D]
-            let d_t = decay_all.narrow(0, t, 1)?.reshape((n_heads_v, 1, 1))?;
-            let b_t = beta_all_g.narrow(0, t, 1)?.reshape((n_heads_v, 1))?;
+            let mut y_steps = Vec::with_capacity(this_len);
+            for t in 0..this_len {
+                let q_t = q_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
+                let k_t = k_normed.narrow(0, t, 1)?.squeeze(0)?; // [H, D]
+                let v_t = v_raw.narrow(0, t, 1)?.squeeze(0)?;    // [H, D]
+                let d_t = decay_all.narrow(0, t, 1)?.reshape((n_heads_v, 1, 1))?;
+                let b_t = beta_all_g.narrow(0, t, 1)?.reshape((n_heads_v, 1))?;
 
-            state = state.broadcast_mul(&d_t)?;
-            let v_pred = state.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
-            let delta = (v_t - v_pred)?.broadcast_mul(&b_t)?;
-            let outer = k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?;
-            state = (state + outer)?;
-            let y_t = state.broadcast_mul(&q_t.unsqueeze(2)?)?.sum(1)?;
-            y_steps.push(y_t.unsqueeze(0)?);
-        }
-        rec_pool.slice_set(&state.reshape((1, n_heads_v * d_head * d_head))?.contiguous()?, 0, slot)?;
-
-        let y_seq = Tensor::cat(&y_steps, 0)?; // [this_len, n_heads_v, d_head]
+                state = state.broadcast_mul(&d_t)?;
+                let v_pred = state.broadcast_mul(&k_t.unsqueeze(2)?)?.sum(1)?;
+                let delta = (v_t - v_pred)?.broadcast_mul(&b_t)?;
+                let outer = k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?;
+                state = (state + outer)?;
+                let y_t = state.broadcast_mul(&q_t.unsqueeze(2)?)?.sum(1)?;
+                y_steps.push(y_t.unsqueeze(0)?);
+            }
+            rec_pool.slice_set(&state.reshape((1, n_heads_v * d_head * d_head))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0, slot)?;
+            Tensor::cat(&y_steps, 0)? // [this_len, n_heads_v, d_head]
+        };
         // 5. Per-head RMSNorm * SiLU(z)
         let y_normed = candle_nn::ops::rms_norm(&y_seq.contiguous()?, &ssm_norm_w, params.eps)?;
         let y_flat = y_normed.reshape((this_len, d_inner))?;
@@ -288,4 +302,47 @@ where
     } else {
         Ok(out)
     }
+}
+
+
+#[cfg(feature = "cuda")]
+fn fused_decode(
+    pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor,
+) -> Result<Tensor> {
+    crate::fused_delta::gated_delta_decode(pool, slots, q, k, v, decay, beta)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn fused_decode(
+    _pool: &Tensor, _slots: &Tensor, _q: &Tensor, _k: &Tensor, _v: &Tensor, _decay: &Tensor, _beta: &Tensor,
+) -> Result<Tensor> {
+    anyhow::bail!("fused DeltaNet decode requires the `cuda` feature")
+}
+
+#[cfg(feature = "cuda")]
+fn fused_prefill(
+    pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor,
+) -> Result<Tensor> {
+    crate::fused_delta::gated_delta_prefill(pool, slot, q, k, v, decay, beta)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn fused_prefill(
+    _pool: &Tensor, _slot: u32, _q: &Tensor, _k: &Tensor, _v: &Tensor, _decay: &Tensor, _beta: &Tensor,
+) -> Result<Tensor> {
+    anyhow::bail!("fused DeltaNet prefill requires the `cuda` feature")
+}
+
+/// Map each value head to its key head: `[N, Hk, D] -> [N, Hk * rep, D]`.
+/// HF checkpoints group value heads per key head (`repeat_interleave`:
+/// k0 k0 k1 k1 ...); llama.cpp's GGUF converter reorders value heads so a
+/// plain tile applies (k0 k1 ... k0 k1 ...). The checkpoint format decides.
+fn expand_k_heads(t: &Tensor, rep: usize, tiled: bool) -> Result<Tensor> {
+    let (n, hk, d) = t.dims3()?;
+    let out = if tiled {
+        t.unsqueeze(1)?.expand((n, rep, hk, d))?
+    } else {
+        t.unsqueeze(2)?.expand((n, hk, rep, d))?
+    };
+    Ok(out.reshape((n, hk * rep, d))?.contiguous()?)
 }

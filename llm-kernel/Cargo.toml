@@ -9,6 +9,7 @@ candle-core = { workspace = true }
 candle-nn = { workspace = true }
 candle-flash-attn = { workspace = true, optional = true }
 parking_lot = { workspace = true }
+half = { workspace = true }
 serde = { workspace = true }
 wgpu = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }

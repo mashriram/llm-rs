@@ -431,6 +431,21 @@ mod imp {
         bufs: StepGpuBuffers,
         logits_out: Tensor,
         pool_gen: u64,
+        /// Recency stamp for LRU eviction.
+        last_used: std::sync::atomic::AtomicU64,
+    }
+
+    fn next_stamp() -> u64 {
+        static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Captured decode graphs kept at once (each owns its activation memory).
+    fn max_cached_graphs() -> usize {
+        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("LLM_CUDA_GRAPH_MAX").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(4)
+        })
     }
 
     impl CapturedDecodeGraph {
@@ -500,6 +515,7 @@ mod imp {
             if entry.pool_gen != pool_gen {
                 return Ok(None);
             }
+            entry.last_used.store(next_stamp(), std::sync::atomic::Ordering::Relaxed);
             Ok(Some(entry.update_and_launch(host)?))
         }
 
@@ -578,6 +594,7 @@ mod imp {
                         bufs,
                         logits_out: logits_out.clone(),
                         pool_gen,
+                        last_used: std::sync::atomic::AtomicU64::new(next_stamp()),
                     };
                     if has_ssm {
                         // Upload real sequence slots before the real launch so recurrent
@@ -589,6 +606,31 @@ mod imp {
                         .0
                         .launch()
                         .map_err(|e| anyhow!("cuda_graph initial launch failed: {e}"))?;
+                    // Bounded LRU set: every captured graph owns its activation
+                    // memory, so an unbounded cache exhausts VRAM.
+                    let max = max_cached_graphs();
+                    while self.entries.len() >= max {
+                        let Some(oldest) = self
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, e)| e.last_used.load(std::sync::atomic::Ordering::Relaxed))
+                            .map(|(k, _)| *k)
+                        else {
+                            break;
+                        };
+                        if let Device::Cuda(cd) = device {
+                            let _ = cd.cuda_stream().synchronize();
+                        }
+                        self.entries.remove(&oldest);
+                    }
+                    // Replacing a graph for the same key (e.g. after a pool
+                    // grew) destroys the old exec: wait for its last launch.
+                    if self.entries.contains_key(&(b, cap)) {
+                        if let Device::Cuda(cd) = device {
+                            let _ = cd.cuda_stream().synchronize();
+                        }
+                        self.entries.remove(&(b, cap));
+                    }
                     self.entries.insert((b, cap), entry);
                     Ok(logits_out)
                 }
@@ -849,6 +891,12 @@ mod imp {
                         .0
                         .launch()
                         .map_err(|e| anyhow!("cuda_graph segment #{seg_idx} initial launch failed: {e}"))?;
+                    if self.entries.contains_key(&seg_key) {
+                        if let Device::Cuda(cd) = device {
+                            let _ = cd.cuda_stream().synchronize();
+                        }
+                        self.entries.remove(&seg_key);
+                    }
                     self.entries.insert(seg_key, entry);
                     Ok(out_bufs)
                 }
@@ -1019,6 +1067,12 @@ mod imp {
                         input_bufs.len(),
                         output_bufs.len()
                     );
+                    if self.entries.contains_key(&key) {
+                        if let Device::Cuda(cd) = device {
+                            let _ = cd.cuda_stream().synchronize();
+                        }
+                        self.entries.remove(&key);
+                    }
                     self.entries.insert(
                         key,
                         CapturedIrGraph {

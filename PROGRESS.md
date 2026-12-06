@@ -1,5 +1,40 @@
 # Progress
 
+## Qwen3.5 / Gated-DeltaNet serving fixes, 2026-12-06
+
+From an external comparison report (Qwen3.5-4B on RTX 2000 Ada 8 GB): llm-rs
+failed at 3+ concurrent requests, OOMed at 32+, gave wrong output on the 4B
+GGUF, and was ~1.6x slower than vLLM single-stream. Fixed (all generic: any
+model whose graph uses these ops, selected by hardware, no per-model code):
+
+- State-pool grow bug: DeltaNet/Mamba2 prefill took pool handles BEFORE
+  assigning slots (which can grow the pool) -> `narrow ... [4, N] start 4`.
+- Use-after-free races: grown SSM pools, grown paged-KV pools and replaced /
+  evicted CUDA graphs were freed while launched work could still read them
+  (CUDA_ERROR_ILLEGAL_ADDRESS). Old buffers are now retired until a sync.
+- SSM state stored in BF16 alongside BF16 activations (F32 compute;
+  LLM_SSM_STATE_DTYPE=f32 override); pool grows once to what a batch needs
+  (65 seqs -> 72 slots, not 128).
+- Fused gated-delta-rule kernels (NVRTC, CUDA): decode reads/writes each
+  state once; prefill walks all tokens with the state in registers. Token-
+  identical to the tensor path (LLM_FUSED_DELTA=0 = reference).
+- CUDA graph cache bounded (LRU, LLM_CUDA_GRAPH_MAX=4); OOM during capture
+  runs the step eagerly instead of failing it.
+- Backend-reported capacity (`max_running_sequences`, from free VRAM and
+  per-slot state bytes): the scheduler queues requests beyond it.
+- Zero-sized launches guarded (intermittent CUDA_ERROR_INVALID_VALUE).
+- GGUF Qwen3.5-4B wrong output: llama.cpp's converter stores linear-attention
+  value heads in TILED order (HF: grouped). Mapping now follows the checkpoint
+  format. 4B GGUF answers correctly; 2B GGUF unchanged.
+
+Qwen3.5-4B AWQ, `llm bench` (in-process), tok/s @1/2/4/8/16/32/64:
+  before: 29 / 41 / fail / fail / fail / fail / fail
+  after:  44 / 74 / 121 / 140 / 255 / 339 / 340   (TTFT@1: 211 -> 77-89 ms)
+
+Open: IQ quant types (unsloth UD-*), vision encoder OOM at load on 8 GB with
+the 4B, decode at batch >= 8 still trails vLLM (full-attention + MLP steps
+and the 248k-vocab LM head are next).
+
 ## Performance + correctness pass vs llama.cpp / vLLM, 2026-11-29
 
 Profile-driven (LLM_PROFILE_STEP, CUDA_LAUNCH_BLOCKING, nsys). Same machine
