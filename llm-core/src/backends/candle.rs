@@ -965,7 +965,8 @@ fn profile_operator_category(op: &Operator) -> &'static str {
         | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
         Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. }
         | Operator::Mamba2 { .. } | Operator::ScaledDotProductAttention { .. } => "attention",
-        Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } => "norm",
+        Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } | Operator::AddRmsNorm { .. } => "norm",
+        Operator::GatedActivation { .. } => "elementwise",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
         Operator::Aten { .. } => "aten",
         Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. }
@@ -2598,6 +2599,11 @@ impl LlmBackend for CandleBackend {
                 Err(scan_err) => return Err(scan_err),
             }
         };
+        let mut graph = graph;
+        let n_fused = crate::graph::fuse::fuse_elementwise(&mut graph);
+        if n_fused > 0 {
+            tracing::info!("Fused {n_fused} elementwise blocks (gated activation / residual+RMSNorm)");
+        }
 
         // Pre-transpose dense MatMul weights ONCE here, at load time, instead of
         // redoing `transpose(0, 1)?.contiguous()?` on every forward call (every
@@ -4137,6 +4143,49 @@ impl LlmBackend for CandleBackend {
                         (lhs_t, rhs_t)
                     };
                     ctx.insert(output.clone(), lhs_t.broadcast_add(&rhs_t)?);
+                }
+                Operator::GatedActivation { gate, up, act, output } => {
+                    let g = ctx.get(gate)?;
+                    let u = ctx.get(up)?;
+                    let a = match act {
+                        HiddenAct::SiLU => llm_kernel::fused_elementwise::GateAct::Silu,
+                        HiddenAct::GeLU => llm_kernel::fused_elementwise::GateAct::GeluTanh,
+                        HiddenAct::ReLU2 => llm_kernel::fused_elementwise::GateAct::Relu2,
+                    };
+                    ctx.insert(output.clone(), llm_kernel::fused_elementwise::gated_act(&g, &u, a)?);
+                }
+                Operator::AddRmsNorm { lhs, rhs, weight, eps, sum_output, output } => {
+                    let x = ctx.get(lhs)?;
+                    let y = ctx.get(rhs)?;
+                    // Same promotion as the Add arm: F32 if either side is F32.
+                    let sum_dt = if x.dtype() == DType::F32 || y.dtype() == DType::F32 { DType::F32 } else { x.dtype() };
+                    // Same prepared weight as the RMSNorm arm (dtype-matched,
+                    // Gemma-style `1 + w` already applied).
+                    let key = (weight.clone(), sum_dt, is_gemma_hf);
+                    let cached = self.norm_w_cache.lock().get(&key).cloned();
+                    let w_t = match cached {
+                        Some(w) => w,
+                        None => {
+                            let w = self.get_weight(weight, &mut local_cache)?.to_device(x.device())?;
+                            let w = if is_gemma_hf { w.affine(1.0, 1.0)? } else { w };
+                            let w = w.to_dtype(sum_dt)?;
+                            self.norm_w_cache.lock().insert(key, w.clone());
+                            w
+                        }
+                    };
+                    let last = *x.dims().last().ok_or_else(|| anyhow!("AddRmsNorm: scalar input"))?;
+                    let (sum, normed) = if w_t.elem_count() == last {
+                        llm_kernel::fused_elementwise::add_rms_norm(&x, &y, &w_t, *eps)?
+                    } else {
+                        // Per-head (QK-norm style) weights: the existing norm path.
+                        let x = if x.dtype() == sum_dt { x } else { x.to_dtype(sum_dt)? };
+                        let y = if y.dtype() == sum_dt { y } else { y.to_dtype(sum_dt)? };
+                        let sum = x.broadcast_add(&y)?;
+                        let normed = RmsNorm::new(w_t, *eps as f64, false).forward(&sum)?;
+                        (sum, normed)
+                    };
+                    ctx.insert(sum_output.clone(), sum);
+                    ctx.insert(output.clone(), normed);
                 }
                 Operator::VisualEmbed { pixel_values: _, output } => {
                     let hidden = meta.hidden_dim;

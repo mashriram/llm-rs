@@ -3,6 +3,7 @@ pub mod scan;
 pub mod builder;
 pub mod ir;
 pub mod aten_fuse;
+pub mod fuse;
 
 pub use ops::{ComputeGraph, Operator};
 pub use scan::{scan_tensors, TensorGroupMap, map_gguf_name};

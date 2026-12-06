@@ -78,6 +78,8 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::Mamba2 { .. }
         | Operator::GatedDeltaNet { .. }
         | Operator::Activation { .. }
+        | Operator::GatedActivation { .. }
+        | Operator::AddRmsNorm { .. }
         | Operator::Mul { .. }
         | Operator::Add { .. }
         | Operator::Sub { .. }

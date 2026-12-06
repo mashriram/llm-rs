@@ -272,6 +272,22 @@ pub enum Operator {
         input: String,
         output: String,
     },
+    /// `act(gate) * up` in one kernel (fused gated MLP activation).
+    GatedActivation {
+        gate: String,
+        up: String,
+        act: HiddenAct,
+        output: String,
+    },
+    /// `sum = lhs + rhs; output = rms_norm(sum) * weight`, producing both.
+    AddRmsNorm {
+        lhs: String,
+        rhs: String,
+        weight: String,
+        eps: f32,
+        sum_output: String,
+        output: String,
+    },
     /// One PyTorch core-ATen operation (`aten.<op>.<overload>`), as emitted by
     /// `scripts/export_aten_ir.py` from the original HF implementation.
     /// Executed by `backends::aten` - the architecture-independent path.
@@ -332,6 +348,8 @@ impl Operator {
             Operator::DeepStackFuse { input, .. } => vec![input.clone(), "visual_embeddings".to_string()],
             Operator::PleInput { input_ids, text_embeddings, .. } => vec![input_ids.clone(), text_embeddings.clone()],
             Operator::PleLayer { input, per_layer_input, .. } => vec![input.clone(), per_layer_input.clone()],
+            Operator::GatedActivation { gate, up, .. } => vec![gate.clone(), up.clone()],
+            Operator::AddRmsNorm { lhs, rhs, .. } => vec![lhs.clone(), rhs.clone()],
             Operator::Aten { args, kwargs, .. } => {
                 let mut v = Vec::new();
                 args.iter().chain(kwargs.values()).for_each(|a| a.collect_acts(&mut v));
@@ -384,6 +402,8 @@ impl Operator {
             | Operator::Relu { output, .. }
             | Operator::Exp { output, .. } => vec![output.clone()],
             Operator::Aten { outputs, .. } => outputs.clone(),
+            Operator::GatedActivation { output, .. } => vec![output.clone()],
+            Operator::AddRmsNorm { sum_output, output, .. } => vec![sum_output.clone(), output.clone()],
         }
     }
 }
