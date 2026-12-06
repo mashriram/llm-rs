@@ -192,7 +192,11 @@ fn match_rmsnorm(
         let Operator::Aten { target: rt, args: ra, .. } = &ops[r_idx] else {
             return None;
         };
-        if rt != "aten.rsqrt.default" {
+        // `rsqrt(v)` or the equivalent `pow(v, -0.5)` some exporters emit.
+        let is_rsqrt = rt == "aten.rsqrt.default"
+            || (rt == "aten.pow.Tensor_Scalar"
+                && matches!(ra.get(1), Some(AtenArg::Float(e)) if (*e + 0.5).abs() < 1e-9));
+        if !is_rsqrt {
             return None;
         }
         let Some(AtenArg::Act(add_name)) = ra.first() else {
@@ -843,6 +847,26 @@ fn fuse_causal_lm_with_head_dim(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rmsnorm_matches_pow_minus_half_form() {
+        let ops = vec![
+            aten_op("aten.pow.Tensor_Scalar", vec![AtenArg::Act("x".into()), AtenArg::Int(2)], "p".into()),
+            aten_op("aten.mean.dim", vec![AtenArg::Act("p".into()), AtenArg::Ints(vec![-1]), AtenArg::Bool(true)], "m".into()),
+            aten_op("aten.add.Tensor", vec![AtenArg::Act("m".into()), AtenArg::Float(1e-6)], "a".into()),
+            aten_op("aten.pow.Tensor_Scalar", vec![AtenArg::Act("a".into()), AtenArg::Float(-0.5)], "r".into()),
+            aten_op("aten.mul.Tensor", vec![AtenArg::Act("x".into()), AtenArg::Act("r".into())], "xr".into()),
+        ];
+        let producer: HashMap<String, usize> = ops
+            .iter()
+            .enumerate()
+            .flat_map(|(i, op)| op.output_names().into_iter().map(move |n| (n, i)))
+            .collect();
+        let args = vec![AtenArg::Weight("w".into()), AtenArg::Act("xr".into())];
+        let (x, w, eps) = match_rmsnorm(&args, &ops, &producer).expect("pow(-0.5) RMSNorm should match");
+        assert_eq!((x.as_str(), w.as_str()), ("x", "w"));
+        assert!((eps - 1e-6).abs() < 1e-9);
+    }
+
     use super::*;
     use crate::graph::ir::GRAPH_IR_VERSION;
     use crate::graph::ops::ComputeGraph;
