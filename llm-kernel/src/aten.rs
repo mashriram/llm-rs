@@ -1091,6 +1091,37 @@ where
                 single(fallback(&x, &cos, &sin)?)
             }
         }
+        "_fused_rope_neox_thd" => {
+            // Same rotation as `_fused_rope_neox`, but `x` stays in its
+            // `[B, T, H, D]` layout (no permute round-trip): candle's fused
+            // `rope_thd`. cos/sin keep the `[B, 1, T, D]` layout.
+            let x = c.t(0, "x")?;
+            let cos = c.t(1, "cos")?;
+            let sin = c.t(2, "sin")?;
+            let (b, t, _h, d) = x.dims4()?;
+            let half = d / 2;
+            if d % 2 == 0 && cos.elem_count() == b * t * d && sin.elem_count() == b * t * d {
+                let prep = |cs: &Tensor| -> Result<Tensor> {
+                    let h = cs.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
+                    let h = if b == 1 { h.squeeze(0)? } else { h };
+                    Ok(h.to_dtype(x.dtype())?.contiguous()?)
+                };
+                single(candle_nn::rotary_emb::rope_thd(&x.contiguous()?, &prep(&cos)?, &prep(&sin)?)?)
+            } else {
+                // Exact formula with cos/sin moved to [B, T, 1, D].
+                let ct = cos.transpose(1, 2)?;
+                let st = sin.transpose(1, 2)?;
+                let x1 = x.narrow(D::Minus1, 0, half)?;
+                let x2 = x.narrow(D::Minus1, half, d - half)?;
+                let rot = Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)?;
+                let dt = promote(promote(x.dtype(), ct.dtype()), st.dtype());
+                single(
+                    x.to_dtype(dt)?
+                        .broadcast_mul(&ct.to_dtype(dt)?)?
+                        .broadcast_add(&rot.to_dtype(dt)?.broadcast_mul(&st.to_dtype(dt)?)?)?,
+                )
+            }
+        }
         _ => bail!("aten op `{target}` is not implemented in llm-rs's ATen executor"),
     };
 

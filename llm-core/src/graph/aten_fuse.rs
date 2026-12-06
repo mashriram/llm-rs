@@ -42,6 +42,8 @@ pub struct FuseStats {
     /// Counts of remaining unfused ATen op targets after fusion + DCE.
     pub unfused_aten_counts: BTreeMap<String, usize>,
     /// `aten.alias`-style identity ops copy-propagated away.
+    /// Permute round-trips (and permute-wrapped RoPE) removed.
+    pub permutes_folded: usize,
     pub aliases_folded: usize,
 }
 
@@ -838,6 +840,7 @@ fn fuse_causal_lm_with_head_dim(
         .zip(keep)
         .filter_map(|(op, k)| k.then_some(op))
         .collect();
+    stats.permutes_folded = fold_permutes(ir);
     stats.aliases_folded = fold_aliases(ir);
     stats.ops_after = ir.graph.ops.len();
     for op in &ir.graph.ops {
@@ -1231,5 +1234,120 @@ mod alias_tests {
         assert_eq!(ir.graph.ops.len(), 2);
         assert!(matches!(&ir.graph.ops[0], Operator::Aten { target, args, .. }
             if target == "aten.neg.default" && args[0] == AtenArg::Act("x".into())));
+    }
+}
+
+
+fn permute_dims(op: &Operator) -> Option<(String, Vec<i64>, String)> {
+    let Operator::Aten { target, args, outputs, .. } = op else { return None };
+    if target != "aten.permute.default" || outputs.len() != 1 {
+        return None;
+    }
+    match (args.first(), args.get(1)) {
+        (Some(AtenArg::Act(x)), Some(AtenArg::Ints(d))) => {
+            let n = d.len() as i64;
+            Some((x.clone(), d.iter().map(|&v| if v < 0 { v + n } else { v }).collect(), outputs[0].clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Remove layout round-trips the exporter leaves around attention:
+/// - `permute(permute(x, p1), p2)` whose composition is the identity -> `x`
+///   (as an alias, folded later);
+/// - `permute(rope_neox(permute(x, [0,2,1,3])), [0,2,1,3])` ->
+///   `rope_neox_thd(x)`, rotating in place in `[B, T, H, D]`.
+/// Only when every intermediate has exactly one consumer.
+fn fold_permutes(ir: &mut GraphIr) -> usize {
+    let mut consumers: HashMap<String, usize> = HashMap::new();
+    for op in &ir.graph.ops {
+        for n in op.input_names() {
+            *consumers.entry(n).or_insert(0) += 1;
+        }
+    }
+    let outputs: std::collections::HashSet<String> = ir.outputs.iter().cloned().collect();
+    let single = |n: &str| consumers.get(n) == Some(&1) && !outputs.contains(n);
+    let producer: HashMap<String, usize> = ir
+        .graph
+        .ops
+        .iter()
+        .enumerate()
+        .flat_map(|(i, op)| op.output_names().into_iter().map(move |n| (n, i)))
+        .collect();
+    let swap = [0i64, 2, 1, 3];
+    let mut remove = vec![false; ir.graph.ops.len()];
+    let mut replace: HashMap<usize, Operator> = HashMap::new();
+    let mut folded = 0usize;
+    for i in 0..ir.graph.ops.len() {
+        let Some((src, d2, out)) = permute_dims(&ir.graph.ops[i]) else { continue };
+        let Some(&j) = producer.get(&src) else { continue };
+        if remove[j] || replace.contains_key(&j) || !single(&src) {
+            continue;
+        }
+        // Case 1: permute(permute(x, d1), d2) == x
+        if let Some((x, d1, _)) = permute_dims(&ir.graph.ops[j]) {
+            if d1.len() == d2.len() && (0..d2.len()).all(|k| d1[d2[k] as usize] == k as i64) {
+                remove[j] = true;
+                replace.insert(i, aten_op("aten.alias.default", vec![AtenArg::Act(x)], out));
+                folded += 1;
+            }
+            continue;
+        }
+        // Case 2: permute(rope(permute(x, swap)), swap) -> rope_thd(x)
+        if d2 != swap {
+            continue;
+        }
+        let Operator::Aten { target, args, .. } = &ir.graph.ops[j] else { continue };
+        if target != "aten._fused_rope_neox.default" {
+            continue;
+        }
+        let (Some(AtenArg::Act(rin)), Some(cos), Some(sin)) = (args.first(), args.get(1), args.get(2)) else { continue };
+        let Some(&k) = producer.get(rin) else { continue };
+        if remove[k] || replace.contains_key(&k) || !single(rin) {
+            continue;
+        }
+        let Some((x, d1, _)) = permute_dims(&ir.graph.ops[k]) else { continue };
+        if d1 != swap {
+            continue;
+        }
+        remove[j] = true;
+        remove[k] = true;
+        replace.insert(i, aten_op("aten._fused_rope_neox_thd.default", vec![AtenArg::Act(x), cos.clone(), sin.clone()], out));
+        folded += 1;
+    }
+    if folded == 0 {
+        return 0;
+    }
+    let ops = std::mem::take(&mut ir.graph.ops);
+    ir.graph.ops = ops
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, op)| if remove[i] { None } else { Some(replace.remove(&i).unwrap_or(op)) })
+        .collect();
+    folded
+}
+
+#[cfg(test)]
+mod permute_tests {
+    use super::*;
+    use crate::graph::{ComputeGraph, GRAPH_IR_VERSION};
+
+    #[test]
+    fn rope_round_trip_becomes_thd_and_identity_pairs_vanish() {
+        let p = |x: &str, out: &str| aten_op("aten.permute.default", vec![AtenArg::Act(x.into()), AtenArg::Ints(vec![0, 2, 1, 3])], out.into());
+        let mut g = ComputeGraph::new();
+        g.add_op(p("q", "q1"));
+        g.add_op(aten_op("aten._fused_rope_neox.default", vec![AtenArg::Act("q1".into()), AtenArg::Act("c".into()), AtenArg::Act("s".into())], "qr".into()));
+        g.add_op(p("qr", "q2"));
+        g.add_op(p("v", "v1"));
+        g.add_op(p("v1", "v2"));
+        g.add_op(aten_op("aten.add.Tensor", vec![AtenArg::Act("q2".into()), AtenArg::Act("v2".into())], "out".into()));
+        let mut ir = GraphIr { version: GRAPH_IR_VERSION, model_type: "t".into(), task: "causal_lm".into(),
+            inputs: vec!["q".into(), "v".into(), "c".into(), "s".into()], outputs: vec!["out".into()], meta: Default::default(), graph: g };
+        assert_eq!(fold_permutes(&mut ir), 2);
+        assert_eq!(fold_aliases(&mut ir), 1);
+        assert_eq!(ir.graph.ops.len(), 2);
+        assert!(matches!(&ir.graph.ops[0], Operator::Aten { target, .. } if target == "aten._fused_rope_neox_thd.default"));
+        assert!(matches!(&ir.graph.ops[1], Operator::Aten { args, .. } if args[1] == AtenArg::Act("v".into())));
     }
 }
