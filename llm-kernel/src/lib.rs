@@ -60,6 +60,7 @@ pub mod aten;
 pub mod deltanet;
 pub mod flash_paged;
 pub mod fused_delta;
+pub mod fused_mamba2;
 pub mod gpu_sampler;
 pub mod linear;
 pub mod mamba2;

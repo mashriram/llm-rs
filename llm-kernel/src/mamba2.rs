@@ -172,22 +172,28 @@ where
         let dt_val = (dt_plus.relu()? + (dt_plus.abs()?.neg()?.exp()? + 1.0)?.log()?)?; // [B, H]
         let da_all = dt_val.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?;                // [B, H]
 
-        // 4. Batched recurrent state gather -> update -> in-place scatter
-        let state_flat = n_heads * d_head * d_state;
-        let state = rec_pool.index_select(seq_slots, 0)?.to_dtype(DType::F32)?.reshape((b, n_heads, d_head, d_state))?;
-        let dt_4d = dt_val.reshape((b, n_heads, 1, 1))?;
-        let da_4d = da_all.reshape((b, n_heads, 1, 1))?;
-        let b_4d = b_exp.unsqueeze(2)?; // [B, H, 1, N]
-        let c_4d = c_exp.unsqueeze(2)?; // [B, H, 1, N]
-        let dx = x_raw.unsqueeze(3)?.broadcast_mul(&dt_4d)?; // [B, H, P, 1]
-        let new_state = (state.broadcast_mul(&da_4d)? + dx.broadcast_mul(&b_4d)?)?;
-        let idx_rec = seq_slots.unsqueeze(1)?.broadcast_as((b, state_flat))?.contiguous()?;
-        rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0)?;
+        // 4. State update + readout. CUDA: one fused kernel (state read and
+        //    written once, see fused_mamba2.rs); elsewhere: tensor ops.
+        let y_flat = if fused_ok(&dev, d_state) {
+            fused_decode(&rec_pool, seq_slots, &x_raw, &b_exp, &c_exp, &dt_val, &da_all, &ssm_d_w)?
+                .reshape((b, d_inner))?
+        } else {
+            let state_flat = n_heads * d_head * d_state;
+            let state = rec_pool.index_select(seq_slots, 0)?.to_dtype(DType::F32)?.reshape((b, n_heads, d_head, d_state))?;
+            let dt_4d = dt_val.reshape((b, n_heads, 1, 1))?;
+            let da_4d = da_all.reshape((b, n_heads, 1, 1))?;
+            let b_4d = b_exp.unsqueeze(2)?; // [B, H, 1, N]
+            let c_4d = c_exp.unsqueeze(2)?; // [B, H, 1, N]
+            let dx = x_raw.unsqueeze(3)?.broadcast_mul(&dt_4d)?; // [B, H, P, 1]
+            let new_state = (state.broadcast_mul(&da_4d)? + dx.broadcast_mul(&b_4d)?)?;
+            let idx_rec = seq_slots.unsqueeze(1)?.broadcast_as((b, state_flat))?.contiguous()?;
+            rec_pool.scatter_set(&idx_rec, &new_state.reshape((b, state_flat))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0)?;
 
-        let d_skip = ssm_d_w.reshape((1, n_heads, 1))?;
-        let y_flat = (new_state.broadcast_mul(&c_4d)?.sum(3)? + x_raw.broadcast_mul(&d_skip)?)?
-            .reshape((b, d_inner))?;
-
+            let d_skip = ssm_d_w.reshape((1, n_heads, 1))?;
+            let y_flat = (new_state.broadcast_mul(&c_4d)?.sum(3)? + x_raw.broadcast_mul(&d_skip)?)?
+                .reshape((b, d_inner))?;
+            y_flat
+        };
         // 5. Gated Group RMSNorm
         let z_act = candle_nn::ops::silu(&z_all)?;
         let yz_grp = (y_flat * z_act)?.reshape((b, n_groups, group_size))?;
@@ -261,27 +267,32 @@ where
         let dt_val = (dt_plus.relu()? + (dt_plus.abs()?.neg()?.exp()? + 1.0)?.log()?)?; // [T, H]
         let da_all = dt_val.broadcast_mul(&a_neg.unsqueeze(0)?)?.exp()?;                // [T, H]
 
-        // 4. Recurrent Mamba-2 state update: S [n_heads, d_head, d_state]
-        let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads, d_head, d_state))?;
-        let d_skip = ssm_d_w.reshape((n_heads, 1))?;
+        // 4. Recurrent state update. CUDA: one fused launch walks all tokens
+        //    with the state in registers; elsewhere: per-token tensor ops.
+        let y_flat = if fused_ok(&dev, d_state) {
+            fused_prefill(&rec_pool, slot_u32, &x_raw, &b_exp, &c_exp, &dt_val, &da_all, &ssm_d_w)?
+                .reshape((this_len, d_inner))?
+        } else {
+            let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads, d_head, d_state))?;
+            let d_skip = ssm_d_w.reshape((n_heads, 1))?;
 
-        let mut y_steps = Vec::with_capacity(this_len);
-        for t in 0..this_len {
-            let x_t = x_raw.narrow(0, t, 1)?.squeeze(0)?;                        // [H, P]
-            let b_t = b_exp.narrow(0, t, 1)?.squeeze(0)?.unsqueeze(1)?;          // [H, 1, N]
-            let c_t = c_exp.narrow(0, t, 1)?.squeeze(0)?.unsqueeze(1)?;          // [H, 1, N]
-            let dt_t = dt_val.narrow(0, t, 1)?.reshape((n_heads, 1, 1))?;        // [H, 1, 1]
-            let da_t = da_all.narrow(0, t, 1)?.reshape((n_heads, 1, 1))?;        // [H, 1, 1]
+            let mut y_steps = Vec::with_capacity(this_len);
+            for t in 0..this_len {
+                let x_t = x_raw.narrow(0, t, 1)?.squeeze(0)?;                        // [H, P]
+                let b_t = b_exp.narrow(0, t, 1)?.squeeze(0)?.unsqueeze(1)?;          // [H, 1, N]
+                let c_t = c_exp.narrow(0, t, 1)?.squeeze(0)?.unsqueeze(1)?;          // [H, 1, N]
+                let dt_t = dt_val.narrow(0, t, 1)?.reshape((n_heads, 1, 1))?;        // [H, 1, 1]
+                let da_t = da_all.narrow(0, t, 1)?.reshape((n_heads, 1, 1))?;        // [H, 1, 1]
 
-            let dx_t = x_t.unsqueeze(2)?.broadcast_mul(&dt_t)?;                  // [H, P, 1]
-            state = (state.broadcast_mul(&da_t)? + dx_t.broadcast_mul(&b_t)?)?;  // [H, P, N]
-            let y_t = (state.broadcast_mul(&c_t)?.sum(2)? + x_t.broadcast_mul(&d_skip)?)?; // [H, P]
-            y_steps.push(y_t.unsqueeze(0)?);
-        }
-        rec_pool.slice_set(&state.reshape((1, n_heads * d_head * d_state))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0, slot)?;
-
+                let dx_t = x_t.unsqueeze(2)?.broadcast_mul(&dt_t)?;                  // [H, P, 1]
+                state = (state.broadcast_mul(&da_t)? + dx_t.broadcast_mul(&b_t)?)?;  // [H, P, N]
+                let y_t = (state.broadcast_mul(&c_t)?.sum(2)? + x_t.broadcast_mul(&d_skip)?)?; // [H, P]
+                y_steps.push(y_t.unsqueeze(0)?);
+            }
+            rec_pool.slice_set(&state.reshape((1, n_heads * d_head * d_state))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0, slot)?;
+            Tensor::cat(&y_steps, 0)?.reshape((this_len, d_inner))?
+        };
         // 5. Gated Group RMSNorm: rms_norm_per_group(y * silu(z)) * ssm_norm_w
-        let y_flat = Tensor::cat(&y_steps, 0)?.reshape((this_len, d_inner))?;
         let z_act = candle_nn::ops::silu(&z_seq)?;
         let yz = (y_flat * z_act)?;
         let yz_grp = yz.reshape((this_len, n_groups, group_size))?;
@@ -298,4 +309,37 @@ where
     } else {
         Ok(out)
     }
+}
+
+/// Fused kernels apply on CUDA when NVRTC works and d_state fits registers;
+/// `LLM_FUSED_SSM=0` selects the tensor formulation (reference).
+fn fused_ok(dev: &candle_core::Device, d_state: usize) -> bool {
+    matches!(dev, candle_core::Device::Cuda(_))
+        && d_state <= crate::fused_mamba2::MAX_D_STATE
+        && std::env::var("LLM_FUSED_SSM").as_deref() != Ok("0")
+        && crate::fused_delta::nvrtc_available()
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
+    crate::fused_mamba2::decode(pool, slots, x, b, c, dt, da, d)
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn fused_decode(_p: &Tensor, _s: &Tensor, _x: &Tensor, _b: &Tensor, _c: &Tensor, _dt: &Tensor, _da: &Tensor, _d: &Tensor) -> Result<Tensor> {
+    anyhow::bail!("fused Mamba-2 requires the `cuda` feature")
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn fused_prefill(pool: &Tensor, slot: u32, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
+    crate::fused_mamba2::prefill(pool, slot, x, b, c, dt, da, d)
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
+fn fused_prefill(_p: &Tensor, _s: u32, _x: &Tensor, _b: &Tensor, _c: &Tensor, _dt: &Tensor, _da: &Tensor, _d: &Tensor) -> Result<Tensor> {
+    anyhow::bail!("fused Mamba-2 requires the `cuda` feature")
 }
