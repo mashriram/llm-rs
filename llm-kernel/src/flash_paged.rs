@@ -193,6 +193,10 @@ pub struct PagedStep {
     pub max_k: usize,
     /// Largest physical block id referenced this step.
     pub max_block: usize,
+    /// Prefill steps (`max_q > 1`) only: the distinct pages the batch reads
+    /// (`[n]` u32) and the block table renumbered into that list. Int8 pools
+    /// dequantize just these pages for the flash kernel.
+    pub compact: Option<(Tensor, Tensor)>,
 }
 
 impl PagedStep {
@@ -234,6 +238,29 @@ impl PagedStep {
                 table[i * max_blocks + j] = blk;
             }
         }
+        let compact = if max_q > 1 {
+            let mut index: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+            let mut src = Vec::new();
+            let mut ctable = vec![0u32; b * max_blocks];
+            for i in 0..b {
+                let total = (cu_k[i + 1] - cu_k[i]) as usize;
+                let used = total.div_ceil(PAGED_BLOCK_SIZE).min(block_tables[i].len());
+                for (j, &blk) in block_tables[i][..used].iter().enumerate() {
+                    let id = *index.entry(blk).or_insert_with(|| {
+                        src.push(blk);
+                        (src.len() - 1) as u32
+                    });
+                    ctable[i * max_blocks + j] = id;
+                }
+            }
+            if src.is_empty() {
+                src.push(0);
+            }
+            let n = src.len();
+            Some((Tensor::from_vec(src, n, device)?, Tensor::from_vec(ctable, (b, max_blocks), device)?))
+        } else {
+            None
+        };
         Ok(Self {
             slots: Tensor::from_vec(slots.clone(), slots.len(), device)?,
             block_table: Tensor::from_vec(table, (b, max_blocks), device)?,
@@ -242,6 +269,7 @@ impl PagedStep {
             max_q,
             max_k,
             max_block,
+            compact,
         })
     }
 }
@@ -268,6 +296,19 @@ pub fn paged_attention(
     softmax_scale: f32,
     window_len: Option<usize>,
 ) -> Result<Tensor> {
+    paged_attention_table(q, k_pool, v_pool, step, &step.block_table, softmax_scale, window_len)
+}
+
+#[cfg(feature = "cuda")]
+fn paged_attention_table(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    step: &PagedStep,
+    block_table: &Tensor,
+    softmax_scale: f32,
+    window_len: Option<usize>,
+) -> Result<Tensor> {
     let q = q.to_dtype(k_pool.dtype())?.contiguous()?;
     let left = window_len.map(|w| w.saturating_sub(1));
     Ok(candle_flash_attn::flash_attn_varlen_paged_windowed(
@@ -276,7 +317,7 @@ pub fn paged_attention(
         v_pool,
         &step.seqlens_q,
         &step.seqlens_k,
-        &step.block_table,
+        block_table,
         None,
         step.max_q,
         step.max_k,
@@ -300,10 +341,101 @@ pub fn paged_attention(
     Err(anyhow::anyhow!("paged KV attention requires the `cuda` feature"))
 }
 
+/// One layer's paged K/V storage: activation-dtype pages, or int8 pages
+/// (`u8`, value + 128) with one F32 scale per `(token, kv head)`.
+#[derive(Clone)]
+pub struct PagedPool {
+    pub k: Tensor,
+    pub v: Tensor,
+    pub k_scale: Option<Tensor>,
+    pub v_scale: Option<Tensor>,
+    /// Activation dtype attention runs in (F16/BF16).
+    pub act_dtype: candle_core::DType,
+}
+
+impl PagedPool {
+    pub fn zeros(blocks: usize, n_kv: usize, head_dim: usize, act_dtype: candle_core::DType, q8: bool, device: &Device) -> Result<Self> {
+        use candle_core::DType;
+        let shape = (blocks, PAGED_BLOCK_SIZE, n_kv, head_dim);
+        let page_dt = if q8 { DType::U8 } else { act_dtype };
+        let scale = || Tensor::zeros((blocks, PAGED_BLOCK_SIZE, n_kv), DType::F32, device);
+        Ok(Self {
+            k: Tensor::zeros(shape, page_dt, device)?,
+            v: Tensor::zeros(shape, page_dt, device)?,
+            k_scale: if q8 { Some(scale()?) } else { None },
+            v_scale: if q8 { Some(scale()?) } else { None },
+            act_dtype,
+        })
+    }
+
+    pub fn blocks(&self) -> Result<usize> {
+        Ok(self.k.dim(0)?)
+    }
+
+    pub fn is_q8(&self) -> bool {
+        self.k_scale.is_some()
+    }
+
+    /// Copy every page of `old` (smaller, same layout) into the front of `self`.
+    pub fn copy_from(&self, old: &PagedPool) -> Result<()> {
+        self.k.slice_set(&old.k, 0, 0)?;
+        self.v.slice_set(&old.v, 0, 0)?;
+        if let (Some(a), Some(b)) = (&self.k_scale, &old.k_scale) {
+            a.slice_set(b, 0, 0)?;
+        }
+        if let (Some(a), Some(b)) = (&self.v_scale, &old.v_scale) {
+            a.slice_set(b, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Store this step's new K/V rows (`[tokens, n_kv * head_dim]`).
+    pub fn write(&self, slots: &Tensor, k_rows: &Tensor, v_rows: &Tensor) -> Result<()> {
+        match (&self.k_scale, &self.v_scale) {
+            (Some(ks), Some(vs)) => {
+                crate::paged_q8::write(&self.k, ks, slots, &k_rows.to_dtype(self.act_dtype)?)?;
+                crate::paged_q8::write(&self.v, vs, slots, &v_rows.to_dtype(self.act_dtype)?)
+            }
+            _ => {
+                write_pool(&self.k, slots, k_rows)?;
+                write_pool(&self.v, slots, v_rows)
+            }
+        }
+    }
+
+    /// Attention for the whole batch. `q`: `[tokens, heads, hd]`.
+    pub fn attention(&self, q: &Tensor, step: &PagedStep, softmax_scale: f32, window_len: Option<usize>) -> Result<Tensor> {
+        let (Some(ks), Some(vs)) = (&self.k_scale, &self.v_scale) else {
+            return paged_attention(q, &self.k, &self.v, step, softmax_scale, window_len);
+        };
+        let left = window_len.map(|w| w.saturating_sub(1));
+        if step.max_q <= 1 {
+            let q = q.to_dtype(self.act_dtype)?;
+            return crate::paged_q8::decode(&q, &self.k, ks, &self.v, vs, &step.block_table, &step.seqlens_k, softmax_scale, left);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let (src, table) = step
+                .compact
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("int8 paged KV: prefill step built without its page list"))?;
+            let k = crate::paged_q8::dequant(&self.k, ks, src, self.act_dtype)?;
+            let v = crate::paged_q8::dequant(&self.v, vs, src, self.act_dtype)?;
+            paged_attention_table(q, &k, &v, step, table, softmax_scale, window_len)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(anyhow::anyhow!("int8 paged KV requires the `cuda` feature"))
+        }
+    }
+}
+
 /// Whether the paged KV path applies: CUDA build, CUDA device, F16/BF16 KV,
 /// every layer's head_dim supported by the kernel. Decided once at load.
 pub fn paged_eligible(dtype: KvDtype, device: &Device, head_dims: impl IntoIterator<Item = usize>) -> bool {
-    if !cfg!(feature = "cuda") || !matches!(device, Device::Cuda(_)) || !matches!(dtype, KvDtype::F16 | KvDtype::BF16) {
+    // Int8 pages need the NVRTC kernels in `paged_q8`.
+    let q8_ok = dtype == KvDtype::Q8 && crate::fused_delta::nvrtc_available();
+    if !cfg!(feature = "cuda") || !matches!(device, Device::Cuda(_)) || !(matches!(dtype, KvDtype::F16 | KvDtype::BF16) || q8_ok) {
         return false;
     }
     if matches!(std::env::var("LLM_PAGED_KV").as_deref(), Ok("0") | Ok("false")) {

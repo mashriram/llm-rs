@@ -1,5 +1,26 @@
 # Progress
 
+## Int8 paged KV cache, auto-selected under VRAM pressure (#11), 2026-12-06
+
+- `llm-kernel/src/paged_q8.rs`: NVRTC kernels for int8 pages (u8 value+128,
+  one F32 absmax scale per token x kv head). Quantize-on-write scatter; fused
+  decode attention reading int8 pages through the block table (GQA, sliding
+  window, online softmax over 8 warps; fixed shapes, CUDA-graph capturable);
+  prefill steps dequantize only the pages the batch references and reuse the
+  flash paged kernel. Unit test vs F32 reference passes on the RTX 2000 Ada.
+- `flash_paged::PagedPool` wraps one layer's pages (+ scales); candle.rs uses
+  it for write/attention/growth.
+- `LLM_KV_DTYPE=auto` (default): int8 when F16 KV for `LLM_KV_TARGET_TOKENS`
+  (default 32768) exceeds free VRAM after weights minus `LLM_VRAM_RESERVE_MB`.
+  `f16`/`q8`/`q4` force a choice.
+- KV pools are now allocated only for layers with an attention op (KV-shared
+  layers resolved to their source). Hybrid models no longer pay for SSM
+  layers: Qwen3.5-2B 24 -> 6 pools, Gemma-4-E2B 35 -> 15.
+- Measured (RTX 2000 Ada, F16 vs int8 KV): single-stream decode Qwen2.5-0.5B
+  221/210, Gemma-4-E2B 77/79, Qwen3.5-2B 82/79 tok/s; Gemma-4 bench
+  c=1/8/32 73/219/789 vs 70/213/844 agg tok/s. Outputs coherent; Gemma-4 and
+  Qwen3.5 near-identical text, Qwen2.5-0.5B diverges earlier (K outliers).
+
 ## Qwen3.5 / Gated-DeltaNet serving fixes, 2026-12-06
 
 From an external comparison report (Qwen3.5-4B on RTX 2000 Ada 8 GB): llm-rs

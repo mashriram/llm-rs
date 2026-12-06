@@ -419,6 +419,7 @@ mod imp {
                     max_q: 1,
                     max_k: cap * PAGED_BLOCK_SIZE,
                     max_block: host.max_block,
+                    compact: None,
                 },
                 seq_slots,
             })

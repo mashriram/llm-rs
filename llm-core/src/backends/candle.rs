@@ -317,6 +317,53 @@ fn rebuild_kv_history_from_blocks(
     Ok((k_hist_rep, v_hist_rep))
 }
 
+/// KV bytes per cached token across `kv_layers` at `elem_bytes` per value,
+/// plus `extra` bytes per (layer, kv head) (int8 scales).
+fn kv_bytes_per_token(meta: &ModelMeta, kv_layers: &[usize], elem_bytes: usize, extra: usize) -> usize {
+    kv_layers
+        .iter()
+        .map(|&l| 2 * meta.n_kv_heads * (meta.get_head_dim(l) * elem_bytes + extra))
+        .sum()
+}
+
+/// `LLM_KV_DTYPE=auto` policy: int8 pages when the F16 cache for the target
+/// token budget (`LLM_KV_TARGET_TOKENS`, default 32768 = the default serving
+/// block pool) does not fit in free device memory after weights minus the
+/// activation reserve (`LLM_VRAM_RESERVE_MB`, default 1024). Decided once at
+/// load from measured free memory - no per-model rules.
+fn auto_kv_wants_q8(device: &Device, meta: &ModelMeta, kv_layers: &[usize]) -> bool {
+    if kv_layers.is_empty() {
+        return false;
+    }
+    let Some(free) = crate::profile::device_free_bytes(device) else {
+        return false;
+    };
+    let reserve = std::env::var("LLM_VRAM_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb << 20)
+        .unwrap_or(1 << 30);
+    let target = std::env::var("LLM_KV_TARGET_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(32768);
+    let f16 = kv_bytes_per_token(meta, kv_layers, 2, 0) as u64 * target;
+    let q8 = kv_bytes_per_token(meta, kv_layers, 1, 4) as u64 * target;
+    let avail = free.saturating_sub(reserve);
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    if f16 > avail {
+        println!(
+            "  [kv] auto: F16 KV for {target} tokens needs {:.2} GiB, {:.2} GiB available -> int8 KV ({:.2} GiB)",
+            gib(f16),
+            gib(avail),
+            gib(q8)
+        );
+        true
+    } else {
+        false
+    }
+}
+
 pub struct CandleBackend {
     /// Full-precision weights (safetensors path; loaded directly onto device)
     weights: HashMap<String, Tensor>,
@@ -373,8 +420,12 @@ pub struct CandleBackend {
     /// `gpu_kv_cache` (see the call site's `is_quantized` branch).
     kv_history_cache: Mutex<HashMap<(SeqId, usize), (usize, Tensor, Tensor)>>,
     /// Paged KV pools (`[blocks, PAGE, n_kv, head_dim]`) per source layer,
-    /// used when `use_paged_kv` (CUDA, F16/BF16 KV). See `flash_paged`.
-    paged_kv_pools: Mutex<HashMap<usize, (Tensor, Tensor)>>,
+    /// used when `use_paged_kv` (CUDA; activation-dtype or int8 pages). See `flash_paged`.
+    paged_kv_pools: Mutex<HashMap<usize, flash_paged::PagedPool>>,
+    /// Source layers that own a KV pool: the `layer_idx` of every attention
+    /// op (KV-shared layers resolved to their source). SSM/recurrent layers
+    /// have no KV and get no pool.
+    kv_layers: Vec<usize>,
     /// Generation counter bumped whenever any paged KV pool is reallocated, so
     /// captured CUDA graphs never reference freed pool addresses.
     paged_kv_pool_gen: std::sync::atomic::AtomicU64,
@@ -512,6 +563,7 @@ impl CandleBackend {
             seq_blocks: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
             paged_kv_pools: Mutex::new(HashMap::new()),
+            kv_layers: Vec::new(),
             paged_kv_pool_gen: std::sync::atomic::AtomicU64::new(0),
             use_paged_kv: false,
             weights_from_gguf: false,
@@ -787,15 +839,9 @@ impl CandleBackend {
     fn ensure_paged_kv_pools(&self, meta: &ModelMeta, need_blocks: usize) -> Result<u64> {
         let mut pools = self.paged_kv_pools.lock();
         let mut grew = false;
-        for layer_idx in 0..meta.n_layers {
-            if meta.is_kv_shared(layer_idx) {
-                continue;
-            }
-            let cur = pools
-                .get(&layer_idx)
-                .map(|(k, _)| k.dim(0))
-                .transpose()?
-                .unwrap_or(0);
+        let q8 = self.kv_config.dtype == KvDtype::Q8;
+        for &layer_idx in &self.kv_layers {
+            let cur = pools.get(&layer_idx).map(|p| p.blocks()).transpose()?.unwrap_or(0);
             if cur < need_blocks {
                 if !grew && cur > 0 {
                     // Queued work (a launched CUDA graph) may still read the
@@ -804,14 +850,11 @@ impl CandleBackend {
                 }
                 let cap = need_blocks.next_power_of_two().max(256);
                 let head_dim = meta.get_head_dim(layer_idx);
-                let shape = (cap, flash_paged::PAGED_BLOCK_SIZE, meta.n_kv_heads, head_dim);
-                let kz = Tensor::zeros(shape, self.compute_dtype, &self.device)?;
-                let vz = Tensor::zeros(shape, self.compute_dtype, &self.device)?;
-                if let Some((ko, vo)) = pools.get(&layer_idx) {
-                    kz.slice_set(ko, 0, 0)?;
-                    vz.slice_set(vo, 0, 0)?;
+                let pool = flash_paged::PagedPool::zeros(cap, meta.n_kv_heads, head_dim, self.compute_dtype, q8, &self.device)?;
+                if let Some(old) = pools.get(&layer_idx) {
+                    pool.copy_from(old)?;
                 }
-                pools.insert(layer_idx, (kz, vz));
+                pools.insert(layer_idx, pool);
                 grew = true;
             }
         }
@@ -2753,13 +2796,42 @@ impl LlmBackend for CandleBackend {
 
         let kv_cache = RawKvCache::new();
 
+        // KV pools exist only for layers whose attention owns a cache.
+        let mut kv_layers: Vec<usize> = graph
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Operator::PagedAttention { layer_idx, .. } => Some(if meta.is_kv_shared(*layer_idx) {
+                    meta.get_kv_source_layer(*layer_idx)
+                } else {
+                    *layer_idx
+                }),
+                _ => None,
+            })
+            .collect();
+        kv_layers.sort_unstable();
+        kv_layers.dedup();
+        let head_dims: Vec<usize> = kv_layers.iter().map(|&l| meta.get_head_dim(l)).collect();
+        let half_ok = matches!(self.compute_dtype, DType::F16 | DType::BF16);
         let kv_dtype = match std::env::var("LLM_KV_DTYPE").as_deref() {
             Ok("q8") | Ok("Q8") => KvDtype::Q8,
             Ok("q4") | Ok("Q4") => KvDtype::Q4,
-            _ => KvDtype::F16,
+            Ok("f16") | Ok("F16") | Ok("bf16") | Ok("BF16") => KvDtype::F16,
+            // Default `auto`: int8 pages when the F16 cache would not fit.
+            _ => {
+                let q8_ok = half_ok && flash_paged::paged_eligible(KvDtype::Q8, &self.device, head_dims.iter().copied());
+                if q8_ok && auto_kv_wants_q8(&self.device, &meta, &kv_layers) {
+                    KvDtype::Q8
+                } else {
+                    KvDtype::F16
+                }
+            }
         };
-        self.use_paged_kv = matches!(self.compute_dtype, DType::F16 | DType::BF16)
-            && flash_paged::paged_eligible(kv_dtype, &self.device, (0..meta.n_layers).map(|l| meta.get_head_dim(l)));
+        self.use_paged_kv = half_ok && flash_paged::paged_eligible(kv_dtype, &self.device, head_dims.iter().copied());
+        if kv_dtype == KvDtype::Q8 && !self.use_paged_kv && !self.device.is_cpu() {
+            tracing::info!("int8 KV requested without paged KV support on this device; using the block-store Q8 path");
+        }
+        self.kv_layers = kv_layers;
         self.paged_kv_pools.lock().clear();
         self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.decode_graphs.lock().clear();
@@ -2767,7 +2839,12 @@ impl LlmBackend for CandleBackend {
             *self.one_f32.lock() = Tensor::new(1.0f32, &self.device).ok();
         }
         if self.use_paged_kv {
-            println!("  [kv] paged KV cache: {}-token pages, fused paged flash-attention", flash_paged::PAGED_BLOCK_SIZE);
+            println!(
+                "  [kv] paged KV cache: {}-token pages, {} pages, {} attention layers",
+                flash_paged::PAGED_BLOCK_SIZE,
+                if kv_dtype == KvDtype::Q8 { "int8" } else { "F16/BF16" },
+                self.kv_layers.len()
+            );
         }
         self.kv_config = KvCacheConfig {
             n_layers: meta.n_layers,
@@ -3706,32 +3783,29 @@ impl LlmBackend for CandleBackend {
                     };
 
                     let att_out_flat = if let Some(ps) = paged_step {
-                        let (k_pool, v_pool) = {
+                        let pool = {
                             let mut pools = self.paged_kv_pools.lock();
                             let need = ps.max_block + 1;
-                            let cur = pools.get(&src_layer).map(|(k, _)| k.dim(0)).transpose()?.unwrap_or(0);
+                            let cur = pools.get(&src_layer).map(|p| p.blocks()).transpose()?.unwrap_or(0);
                             if cur < need {
                                 // Grow by doubling; existing pages are copied once.
                                 let cap = need.next_power_of_two().max(256);
-                                let shape = (cap, flash_paged::PAGED_BLOCK_SIZE, n_kv_heads, layer_head_dim);
-                                let kz = Tensor::zeros(shape, self.compute_dtype, q_dev)?;
-                                let vz = Tensor::zeros(shape, self.compute_dtype, q_dev)?;
-                                if let Some((ko, vo)) = pools.get(&src_layer) {
-                                    kz.slice_set(ko, 0, 0)?;
-                                    vz.slice_set(vo, 0, 0)?;
+                                let q8 = self.kv_config.dtype == KvDtype::Q8;
+                                let grown = flash_paged::PagedPool::zeros(cap, n_kv_heads, layer_head_dim, self.compute_dtype, q8, q_dev)?;
+                                if let Some(old) = pools.get(&src_layer) {
+                                    grown.copy_from(old)?;
                                 }
-                                pools.insert(src_layer, (kz, vz));
+                                pools.insert(src_layer, grown);
                                 self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             }
                             pools.get(&src_layer).cloned().ok_or_else(|| anyhow!("paged KV pool for layer {src_layer} missing"))?
                         };
                         if let (Some(k4), Some(v4)) = (k_4d.as_ref(), v_4d.as_ref()) {
                             let d = n_kv_heads * layer_head_dim;
-                            flash_paged::write_pool(&k_pool, &ps.slots, &k4.reshape((seq_len, d))?)?;
-                            flash_paged::write_pool(&v_pool, &ps.slots, &v4.reshape((seq_len, d))?)?;
+                            pool.write(&ps.slots, &k4.reshape((seq_len, d))?, &v4.reshape((seq_len, d))?)?;
                         }
                         let q3 = q_4d_rotated.squeeze(0)?;
-                        let out = flash_paged::paged_attention(&q3, &k_pool, &v_pool, ps, softmax_scale, window_len)?;
+                        let out = pool.attention(&q3, ps, softmax_scale, window_len)?;
                         out.reshape((seq_len, layer_n_heads * layer_head_dim))?
                     } else {
                     for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
