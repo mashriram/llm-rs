@@ -78,11 +78,32 @@ def lower_exported_program(
     for fx_name, ir_name in zip(user_inputs, input_names):
         refs[fx_name] = ("act", ir_name)
 
+    def _strip(n):
+        return n[len(strip_prefix):] if (strip_prefix and n.startswith(strip_prefix)) else n
+
+    # Tied parameters share storage: map each storage to a checkpoint name so
+    # any alias (e.g. `lm_head.weight` tied to a nested embedding table) is
+    # referenced instead of copied - whatever the architecture names it.
+    storage_to_ckpt = {}
+    if reuse_weights is not None:
+        for n, t in list(state.items()) + list(consts.items()):
+            if isinstance(t, torch.Tensor) and _strip(n) in reuse_weights:
+                try:
+                    storage_to_ckpt.setdefault((t.untyped_storage().data_ptr(), t.storage_offset(), tuple(t.shape)), _strip(n))
+                except RuntimeError:
+                    pass
+
     def weight_ref(src_name, tensor):
-        stripped = src_name[len(strip_prefix):] if (strip_prefix and src_name.startswith(strip_prefix)) else src_name
+        stripped = _strip(src_name)
         if reuse_weights is not None:
             if stripped in reuse_weights:
                 return ("weight", stripped)
+            try:
+                key = (tensor.untyped_storage().data_ptr(), tensor.storage_offset(), tuple(tensor.shape))
+            except RuntimeError:
+                key = None
+            if key is not None and key in storage_to_ckpt:
+                return ("weight", storage_to_ckpt[key])
             # Tied embeddings: PyTorch's state_dict often names the shared tensor
             # `lm_head.weight` while the safetensors file stores `model.embed_tokens.weight`.
             if stripped == "lm_head.weight" and "model.embed_tokens.weight" in reuse_weights:

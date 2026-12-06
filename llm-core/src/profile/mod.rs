@@ -231,6 +231,20 @@ impl HardwareProfile {
                     }
                     return Ok(self.backend);
                 }
+                // Larger than VRAM: still run on the accelerator and keep the
+                // overflow in host RAM (weight placement fills VRAM first, in
+                // execution order) - partial offload beats CPU-only. Only when
+                // host RAM can't hold the overflow either do we fall through.
+                if required.saturating_sub(free_bytes) < self.system_ram_free_bytes
+                    && !matches!(std::env::var("LLM_NO_OFFLOAD").as_deref(), Ok("1") | Ok("true"))
+                {
+                    warn!(
+                        "Model: {:.2} MB (with 15% headroom: {:.2} MB) exceeds free VRAM ({:.2} MB) → {:?} with \
+                         the overflow in host RAM (set LLM_NO_OFFLOAD=1 for CPU-only).",
+                        mb(estimated_bytes), mb(required), mb(free_bytes), self.backend
+                    );
+                    return Ok(self.backend);
+                }
                 warn!(
                     "Model: {:.2} MB (with 15% headroom: {:.2} MB) exceeds VRAM/Unified Memory: {:.2} MB. → CPU.",
                     mb(estimated_bytes), mb(required), mb(free_bytes)

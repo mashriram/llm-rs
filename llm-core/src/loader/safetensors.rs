@@ -149,6 +149,37 @@ pub fn load_filtered(
 /// Tensors that belong to a separately loaded multimodal tower/projector
 /// (loaded by `VisionEncoder` / `AudioEncoder` / an exported graph), so the
 /// text-model loader skips them.
+/// Bytes of the text model's tensors in one `.safetensors` file, read from
+/// its header only (no data touched). Media-tower tensors are excluded: they
+/// are loaded by their own encoders, lazily, not with the text weights.
+pub fn text_tensor_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut len = [0u8; 8];
+    f.read_exact(&mut len)?;
+    let n = u64::from_le_bytes(len);
+    if n > 256 << 20 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "safetensors header too large"));
+    }
+    let mut hdr = vec![0u8; n as usize];
+    f.read_exact(&mut hdr)?;
+    let v: serde_json::Value = serde_json::from_slice(&hdr).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut total = 0u64;
+    if let Some(map) = v.as_object() {
+        for (name, info) in map {
+            if name == "__metadata__" || is_media_tower_tensor(name) {
+                continue;
+            }
+            if let Some([a, b]) = info.get("data_offsets").and_then(|o| o.as_array()).map(|o| [o.first().and_then(|x| x.as_u64()), o.get(1).and_then(|x| x.as_u64())]) {
+                if let (Some(a), Some(b)) = (a, b) {
+                    total += b.saturating_sub(a);
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
 pub fn is_media_tower_tensor(name: &str) -> bool {
     const PARTS: &[&str] = &[
         "vision_tower.", "audio_tower.", "vision_model.", "embed_vision.", "embed_audio.",

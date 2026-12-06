@@ -217,6 +217,27 @@ fn find_mmproj_path(base_path: &Path) -> Option<std::path::PathBuf> {
                 }
             }
         }
+        // HF GGUF repos commonly ship a bare `mmproj-<dtype>.gguf` next to the
+        // model (one projector per folder). Prefer the highest-precision
+        // half/full format, deterministically.
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            let rank = |n: &str| -> u8 {
+                if n.contains("f16") && !n.contains("bf16") { 0 } else if n.contains("bf16") { 1 } else if n.contains("f32") { 2 } else { 3 }
+            };
+            let mut cands: Vec<(u8, String, std::path::PathBuf)> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .filter_map(|p| {
+                    let n = p.file_name()?.to_string_lossy().to_lowercase();
+                    (n.starts_with("mmproj") && n.ends_with(".gguf")).then(|| (rank(&n), n, p))
+                })
+                .collect();
+            cands.sort();
+            if let Some((_, _, p)) = cands.into_iter().next() {
+                return Some(p);
+            }
+        }
     }
     None
 }
@@ -400,8 +421,14 @@ pub struct CandleBackend {
     device: Device,
     /// Compute dtype: F32 on CPU (prevents f16 overflow), F16 on CUDA.
     compute_dtype: DType,
-    vision_encoder: Option<VisionEncoder>,
-    audio_encoder: Option<AudioEncoder>,
+    /// Media encoders load lazily onto the device on the first request that
+    /// carries that media type (text-only serving never pays their memory).
+    /// Their embedding counts are measured at load by a host-side probe.
+    vision_encoder: Mutex<Option<std::sync::Arc<VisionEncoder>>>,
+    audio_encoder: Mutex<Option<std::sync::Arc<AudioEncoder>>>,
+    /// Where to load each encoder from (set when its load-time probe passed).
+    vision_src: Option<std::path::PathBuf>,
+    audio_src: Option<std::path::PathBuf>,
     gpu_kv_cache: Mutex<HashMap<(usize, BlockId), BlockData>>,
     seq_blocks: Mutex<HashMap<SeqId, Vec<BlockId>>>,
     /// Per-(sequence, source-layer) cache of the already-repeated/transposed/
@@ -557,8 +584,10 @@ impl CandleBackend {
             // F32 on CPU prevents f16 accumulation overflow in matmul;
             // updated to F16 when CUDA device is selected at load time.
             compute_dtype: DType::F32,
-            vision_encoder: None,
-            audio_encoder: None,
+            vision_encoder: Mutex::new(None),
+            audio_encoder: Mutex::new(None),
+            vision_src: None,
+            audio_src: None,
             gpu_kv_cache: Mutex::new(HashMap::new()),
             seq_blocks: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
@@ -982,6 +1011,36 @@ impl CandleBackend {
     ///
     /// This keeps the ~20 call sites in `forward_pass` unchanged while the
     /// actual resolution logic lives in `weights.rs`.
+    /// The vision encoder on the compute device, loading it on first use.
+    fn vision_encoder_on_device(&self) -> Result<std::sync::Arc<VisionEncoder>> {
+        let mut slot = self.vision_encoder.lock();
+        if let Some(enc) = slot.as_ref() {
+            return Ok(enc.clone());
+        }
+        let src = self.vision_src.as_ref().ok_or_else(|| anyhow!("this model has no usable vision encoder"))?;
+        println!("  [mmproj] loading vision encoder onto the device (first image request)");
+        let enc = std::sync::Arc::new(
+            VisionEncoder::load(src, &self.device).context("loading the vision encoder onto the device")?,
+        );
+        *slot = Some(enc.clone());
+        Ok(enc)
+    }
+
+    /// The audio encoder on the compute device, loading it on first use.
+    fn audio_encoder_on_device(&self) -> Result<std::sync::Arc<AudioEncoder>> {
+        let mut slot = self.audio_encoder.lock();
+        if let Some(enc) = slot.as_ref() {
+            return Ok(enc.clone());
+        }
+        let src = self.audio_src.as_ref().ok_or_else(|| anyhow!("this model has no usable audio encoder"))?;
+        println!("  [mmproj] loading audio encoder onto the device (first audio request)");
+        let enc = std::sync::Arc::new(
+            AudioEncoder::load(src, &self.device).context("loading the audio encoder onto the device")?,
+        );
+        *slot = Some(enc.clone());
+        Ok(enc)
+    }
+
     fn get_weight(&self, name: &str, local_cache: &mut HashMap<String, Tensor>) -> Result<Tensor> {
         let store = WeightStore {
             weights: &self.weights,
@@ -1002,6 +1061,35 @@ impl CandleBackend {
 /// rather than by exact `Operator` variant name, since several variants
 /// (Rope/RopeQ/RopeSkip, Softcap/Scale/TensorScale) are cheap and only
 /// meaningful in aggregate.
+/// One line per load: where the dense weights ended up. Host-resident
+/// weights read every token are the usual reason for slow decode, so the
+/// largest ones are named.
+fn log_weight_placement(weights: &HashMap<String, Tensor>, device: &Device) {
+    if device.is_cpu() || weights.is_empty() {
+        return;
+    }
+    let (mut gpu, mut host) = (0u64, 0u64);
+    let mut host_list: Vec<(u64, &str)> = Vec::new();
+    for (name, t) in weights {
+        let b = (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+        if t.device().is_cpu() {
+            host += b;
+            host_list.push((b, name.as_str()));
+        } else {
+            gpu += b;
+        }
+    }
+    host_list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let top: Vec<String> = host_list.iter().take(3).map(|(b, n)| format!("{n} {:.2} GiB", gib(*b))).collect();
+    println!(
+        "  [weights] {:.2} GiB on device, {:.2} GiB in host RAM{}",
+        gib(gpu),
+        gib(host),
+        if top.is_empty() { String::new() } else { format!(" (largest host: {})", top.join(", ")) }
+    );
+}
+
 /// State-pool key offset for SSM primitives mapped from ATen IR, so their
 /// pools never share keys with builder ops keyed by layer index.
 const SSM_PRIMITIVE_STATE_BASE: usize = 1 << 20;
@@ -1147,7 +1235,15 @@ impl LlmBackend for CandleBackend {
                     if p.is_file() {
                         if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                             let ext_lower = ext.to_lowercase();
-                            if ext_lower == "safetensors" || ext_lower == "bin" || ext_lower == "gguf" {
+                            // Weight files only: IR sidecars (`*.ir.*`) and
+                            // `mmproj` media projectors are not text weights.
+                            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                            let sidecar = fname.contains(".ir.") || fname.starts_with("mmproj");
+                            if ext_lower == "safetensors" && !sidecar {
+                                // Text tensors only (header read); media towers load lazily.
+                                estimated_bytes += crate::loader::safetensors::text_tensor_bytes(&p)
+                                    .unwrap_or_else(|_| std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+                            } else if (ext_lower == "bin" || ext_lower == "gguf") && !sidecar {
                                 estimated_bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                             }
                         }
@@ -1888,6 +1984,12 @@ impl LlmBackend for CandleBackend {
                         if fname.contains("_mtp.") || fname.starts_with("mtp.") {
                             continue;
                         }
+                        // Graph-IR sidecars (`graph.ir.constants.safetensors`,
+                        // `vision.ir.safetensors`, ...) are loaded by the IR
+                        // loader / media encoders, not as checkpoint weights.
+                        if fname.contains(".ir.") {
+                            continue;
+                        }
                         sf_files.push(p);
                     }
                 }
@@ -2603,10 +2705,42 @@ impl LlmBackend for CandleBackend {
          -> Result<ComputeGraph> {
             let consts_path = ir_file.with_file_name("graph.ir.constants.safetensors");
             if consts_path.exists() {
-                let consts = crate::loader::safetensors::load_filtered(&consts_path, dev, |_| true)
+                // Load on the host first: a large lifted constant is usually a
+                // copy of a checkpoint tensor (tied weights an exporter could
+                // not name-match). A bit-identical checkpoint tensor (after
+                // casting the constant to its dtype) is aliased instead, so
+                // the copy never reaches device memory. Small constants
+                // (scales, inv_freq) move to the device as-is.
+                let consts = crate::loader::safetensors::load_filtered(&consts_path, &Device::Cpu, |_| true)
                     .map_err(|e| anyhow!("loading IR constants {}: {e}", consts_path.display()))?;
                 for (k, v) in consts {
-                    weights_map.insert(k, v);
+                    let mut aliased = None;
+                    if v.elem_count() >= 1 << 16 {
+                        for (name, w) in weights_map.iter() {
+                            if name != &k && w.dims() == v.dims() && w.dtype() != DType::U8 {
+                                let same = v
+                                    .to_dtype(w.dtype())
+                                    .and_then(|c| c.eq(&w.to_device(&Device::Cpu)?))
+                                    .and_then(|m| m.to_dtype(DType::F32)?.min_all()?.to_scalar::<f32>())
+                                    .map(|m| m == 1.0)
+                                    .unwrap_or(false);
+                                if same {
+                                    aliased = Some((name.clone(), w.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match aliased {
+                        Some((src, w)) => {
+                            println!("  [aten-ir] constant {k} is a copy of checkpoint tensor {src}: aliased (saves {:.2} GiB)",
+                                (v.elem_count() * v.dtype().size_in_bytes()) as f64 / (1u64 << 30) as f64);
+                            weights_map.insert(k, w);
+                        }
+                        None => {
+                            weights_map.insert(k, v.to_device(dev)?);
+                        }
+                    }
                 }
             }
             let mut ir = crate::graph::GraphIr::from_file(ir_file)?;
@@ -2628,7 +2762,7 @@ impl LlmBackend for CandleBackend {
         };
 
         let graph = if ir_path.exists() {
-            load_and_fuse_ir(&ir_path, &mut self.weights, &self.device, &meta)?
+            load_and_fuse_ir(&ir_path, &mut weights, &self.device, &meta)?
         } else {
             match scan_tensors(&names) {
                 Ok(group) => {
@@ -2642,7 +2776,7 @@ impl LlmBackend for CandleBackend {
                         path.display()
                     );
                     try_auto_export_aten(path)?;
-                    load_and_fuse_ir(&ir_path, &mut self.weights, &self.device, &meta)?
+                    load_and_fuse_ir(&ir_path, &mut weights, &self.device, &meta)?
                 }
                 Err(scan_err) => return Err(scan_err),
             }
@@ -2861,6 +2995,7 @@ impl LlmBackend for CandleBackend {
 
         self.weights = weights;
         self.quantized_weights = quantized_weights;
+        log_weight_placement(&self.weights, &self.device);
         self.graph = Some(graph);
         *self.evict_plan.lock() = std::sync::Arc::new(Vec::new());
         self.norm_w_cache.lock().clear();
@@ -3048,15 +3183,18 @@ impl LlmBackend for CandleBackend {
         // purely from op structure and weight device placement (zero model-name checks).
         let (main_embed_on_gpu, ple_on_gpu) = if let Some(ref g) = self.graph {
             let mut tmp = self.deq_cache.lock().clone();
-            let emb_name = g.ops.iter().find_map(|op| match op {
+            // Every lookup table must be device-resident (a host-resident
+            // one, e.g. a large per-layer table kept in RAM, does a host copy).
+            let emb_names: Vec<&str> = g.ops.iter().filter_map(|op| match op {
                 Operator::Embed { weight, .. } => Some(weight.as_str()),
                 _ => None,
-            }).unwrap_or("model.embed_tokens.weight");
+            }).collect();
             let ple_name = g.ops.iter().find_map(|op| match op {
                 Operator::PleInput { per_layer_token_embd, .. } => Some(per_layer_token_embd.as_str()),
                 _ => None,
             });
-            let main_ok = self.get_weight(emb_name, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false);
+            let main_ok = !emb_names.is_empty()
+                && emb_names.iter().all(|n| self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false));
             let ple_ok = match ple_name {
                 Some(n) => self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false),
                 None => true,
@@ -3119,95 +3257,127 @@ impl LlmBackend for CandleBackend {
 
         let custom_mmproj = self.custom_mmproj_path.clone();
 
-        if meta.has_vision_encoder {
-            // Explicit mmproj path from CLI/caller, or model-agnostic mmproj discovery,
-            // falling back to the base model path itself.
-            let vision_path = custom_mmproj.clone().unwrap_or_else(|| {
-                if is_gguf {
-                    find_mmproj_path(path).unwrap_or_else(|| path.to_path_buf())
-                } else {
-                    path.to_path_buf()
-                }
-            });
-            println!("  [mmproj] Loading VisionEncoder weights from: {}", vision_path.display());
-            match VisionEncoder::load(&vision_path, &dev) {
-                Ok(enc) => {
-                    println!("  [mmproj] VisionEncoder loaded successfully ✓");
-                    self.vision_encoder = Some(enc);
-                }
-                Err(e) => {
-                    println!("  [mmproj] VisionEncoder load skipped: {e}");
-                }
-            }
-        }
-
-        if meta.has_audio_encoder {
-            let audio_path = custom_mmproj.clone().unwrap_or_else(|| {
-                if is_gguf {
-                    find_mmproj_path(path).unwrap_or_else(|| path.to_path_buf())
-                } else {
-                    path.to_path_buf()
-                }
-            });
-            println!("  [mmproj] Loading AudioEncoder weights from: {}", audio_path.display());
-            match AudioEncoder::load(&audio_path, &dev) {
-                Ok(enc) => {
-                    println!("  [mmproj] AudioEncoder loaded successfully ✓");
-                    self.audio_encoder = Some(enc);
-                }
-                Err(e) => {
-                    println!("  [mmproj] AudioEncoder load skipped: {e}");
-                }
-            }
-        }
-
-        // Measure how many embeddings one image / one audio clip becomes by
-        // running the real loaded encoder once. Callers size the prompt's
-        // placeholder runs from these numbers, so they can never drift from
-        // what the encoder actually emits (projector merges, pooling,
-        // multi-layer concat, conv subsampling - whatever the model does).
+        // Media encoders: probe each once on the HOST to measure how many
+        // embeddings one image / audio clip becomes (callers size prompt
+        // placeholder runs from these numbers, so they never drift from what
+        // the encoder emits), then drop it. The device copy loads lazily on
+        // the first request carrying that media type, so text-only serving
+        // spends no device memory on media towers. LLM_EAGER_MEDIA=1 loads
+        // them onto the device now instead.
         //
         // An encoder that cannot run its probe is DISABLED, not fatal: the
-        // text model still serves, `*_token_count` stays None, and any request
-        // that attaches that media type gets an explicit "this model does not
-        // accept image/audio input" error (see `media::check_placeholders`).
-        if let Some(enc) = self.vision_encoder.as_ref() {
-            let probe = Tensor::zeros((1, 3, enc.image_size, enc.image_size), self.compute_dtype, &dev)
-                .map_err(anyhow::Error::from)
-                .and_then(|px| enc.encode(&px))
-                .and_then(|t| Ok(t.dim(1)?));
+        // text model still serves and a request attaching that media type
+        // gets an explicit "this model does not accept image/audio input".
+        let eager_media = matches!(std::env::var("LLM_EAGER_MEDIA").as_deref(), Ok("1") | Ok("true"));
+        let media_path = || {
+            custom_mmproj.clone().unwrap_or_else(|| {
+                if is_gguf {
+                    find_mmproj_path(path).unwrap_or_else(|| path.to_path_buf())
+                } else {
+                    path.to_path_buf()
+                }
+            })
+        };
+        self.vision_src = None;
+        self.audio_src = None;
+        *self.vision_encoder.lock() = None;
+        *self.audio_encoder.lock() = None;
+        // Media can only reach the model through the graph's splice ops. A
+        // graph without them (e.g. a text-only ATen export, which does not
+        // contain the HF media merge) cannot consume images/audio: skip the
+        // encoders and let requests carrying media fail explicitly instead
+        // of silently ignoring the attachment.
+        let (graph_takes_images, graph_takes_audio) = self.graph.as_ref().map_or((false, false), |g| {
+            (
+                g.ops.iter().any(|o| matches!(o, Operator::SpliceTensors { .. })),
+                g.ops.iter().any(|o| matches!(o, Operator::SpliceAudioTensors { .. })),
+            )
+        });
+        for (has, takes, kind) in [
+            (&mut meta.has_vision_encoder, graph_takes_images, "image"),
+            (&mut meta.has_audio_encoder, graph_takes_audio, "audio"),
+        ] {
+            if *has && !takes {
+                println!("  [mmproj] {kind} input not available: this graph has no media splice (text-only export); requests with {kind}s are rejected");
+                *has = false;
+            }
+        }
+        if meta.has_vision_encoder {
+            let vision_path = media_path();
+            let probe_on = |d: &Device| -> Result<usize> {
+                let enc = VisionEncoder::load(&vision_path, d)?;
+                let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
+                let px = Tensor::zeros((1, 3, enc.image_size, enc.image_size), dt, d)?;
+                let n = enc.encode(&px)?.dim(1)?;
+                d.synchronize()?;
+                Ok(n)
+            };
+            // On the device while it is still empty (fast); the encoder is
+            // dropped right after. The host probe only measures, it never
+            // serves requests - those always run on the compute device.
+            // Retry on the host only when the device lacked memory; any other
+            // failure (unsupported weights, ...) would fail there too.
+            let probe = probe_on(&dev).or_else(|e| {
+                if format!("{e:?}").contains("OUT_OF_MEMORY") {
+                    tracing::info!("vision probe ran out of device memory; measuring on the host");
+                    probe_on(&Device::Cpu)
+                } else {
+                    Err(e)
+                }
+            });
             match probe {
                 Ok(n) => {
-                    println!("  [mmproj] one image = {n} embeddings");
+                    println!("  [mmproj] vision encoder: one image = {n} embeddings (loads onto the device on first image)");
                     meta.image_token_count = Some(n);
+                    self.vision_src = Some(vision_path.clone());
+                    if eager_media {
+                        *self.vision_encoder.lock() = Some(std::sync::Arc::new(VisionEncoder::load(&vision_path, &dev)?));
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("vision encoder failed its load-time probe; image input DISABLED: {e:#}");
                     println!("  [mmproj] vision encoder DISABLED (probe failed: {e:#})");
-                    self.vision_encoder = None;
                 }
             }
         }
-        if let Some(enc) = self.audio_encoder.as_ref() {
-            let wav = crate::types::MediaSource::Bytes(silent_wav_16k(16_000).into());
-            let probe = crate::backends::audio::load_audio(&wav, &dev, enc.architecture)
-                .and_then(|(mel, valid)| enc.encode(&mel.to_dtype(self.compute_dtype)?, valid))
-                .and_then(|t| Ok(t.dim(1)?));
+        if meta.has_audio_encoder {
+            let audio_path = media_path();
+            let probe_on = |d: &Device| -> Result<usize> {
+                let enc = AudioEncoder::load(&audio_path, d)?;
+                let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
+                let wav = crate::types::MediaSource::Bytes(silent_wav_16k(16_000).into());
+                let (mel, valid) = crate::backends::audio::load_audio(&wav, d, enc.architecture)?;
+                let n = enc.encode(&mel.to_dtype(dt)?, valid)?.dim(1)?;
+                d.synchronize()?;
+                Ok(n)
+            };
+            // Retry on the host only when the device lacked memory; any other
+            // failure (unsupported weights, ...) would fail there too.
+            let probe = probe_on(&dev).or_else(|e| {
+                if format!("{e:?}").contains("OUT_OF_MEMORY") {
+                    tracing::info!("audio probe ran out of device memory; measuring on the host");
+                    probe_on(&Device::Cpu)
+                } else {
+                    Err(e)
+                }
+            });
             match probe {
                 Ok(n) => {
-                    println!("  [mmproj] one audio clip = {n} embeddings");
+                    println!("  [mmproj] audio encoder: one clip = {n} embeddings (loads onto the device on first clip)");
                     meta.audio_token_count = Some(n);
+                    self.audio_src = Some(audio_path.clone());
+                    if eager_media {
+                        *self.audio_encoder.lock() = Some(std::sync::Arc::new(AudioEncoder::load(&audio_path, &dev)?));
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("audio encoder failed its load-time probe; audio input DISABLED: {e:#}");
                     println!("  [mmproj] audio encoder DISABLED (probe failed: {e:#})");
-                    self.audio_encoder = None;
                 }
             }
         }
-        if meta.image_token_count.is_some() || meta.audio_token_count.is_some() {
-            self.meta = Some(meta.clone());
-        }
+        // Media availability/counts were settled above.
+        self.meta = Some(meta.clone());
 
         Ok(meta)
     }
@@ -3300,7 +3470,7 @@ impl LlmBackend for CandleBackend {
                 continue;
             }
             if !m.images.is_empty() {
-                if !meta.has_vision_encoder || self.vision_encoder.is_none() {
+                if !meta.has_vision_encoder || self.vision_src.is_none() {
                     return Err(anyhow!(
                         "sequence {} has {} image(s) attached but this model has no loaded vision \
                          encoder (pass the matching mmproj / use a vision-capable checkpoint)",
@@ -3310,7 +3480,7 @@ impl LlmBackend for CandleBackend {
                 image_seqs.push((i, &m.images));
             }
             if !m.audio.is_empty() {
-                if !meta.has_audio_encoder || self.audio_encoder.is_none() {
+                if !meta.has_audio_encoder || self.audio_src.is_none() {
                     return Err(anyhow!(
                         "sequence {} has {} audio clip(s) attached but this model has no loaded \
                          audio encoder",
@@ -4269,8 +4439,7 @@ impl LlmBackend for CandleBackend {
                 Operator::VisualEmbed { pixel_values: _, output } => {
                     let hidden = meta.hidden_dim;
                     if visual_segs.is_empty() && !image_seqs.is_empty() {
-                        let enc = self.vision_encoder.as_ref()
-                            .ok_or_else(|| anyhow!("vision encoder not loaded"))?;
+                        let enc = self.vision_encoder_on_device()?;
                         for (si, sources) in &image_seqs {
                             let mut encoded = Vec::with_capacity(sources.len());
                             for src in sources.iter() {
@@ -4302,8 +4471,7 @@ impl LlmBackend for CandleBackend {
                 Operator::AudioEmbed { audio_values: _, output } => {
                     let hidden = meta.hidden_dim;
                     if audio_segs.is_empty() && !audio_seqs.is_empty() {
-                        let enc = self.audio_encoder.as_ref()
-                            .ok_or_else(|| anyhow!("audio encoder not loaded"))?;
+                        let enc = self.audio_encoder_on_device()?;
                         for (si, sources) in &audio_seqs {
                             let mut encoded = Vec::with_capacity(sources.len());
                             for src in sources.iter() {

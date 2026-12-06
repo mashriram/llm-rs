@@ -1,5 +1,39 @@
 # Progress
 
+## Memory-aware placement + lazy media encoders (#12), 2026-12-06
+
+Gemma-4-E2B HF checkpoint (10.2 GB, RTX 2000 Ada 8 GB): decode 3.3 -> 34-35
+tok/s, load 55 s -> 5.5 s, tokens unchanged. All generic:
+- Size estimate counts only text tensors (safetensors header read; media
+  towers, `*.ir.*` sidecars and mmproj files excluded). It summed every file
+  in the folder (12 GB) and sent the whole model to the CPU.
+- Larger than VRAM no longer means CPU-only: the accelerator runs it and the
+  overflow stays in host RAM (llama.cpp-style partial offload;
+  `LLM_NO_OFFLOAD=1` restores CPU-only). Placement keeps the 4.4 GB per-layer
+  lookup table in RAM and every per-token weight on the device.
+- The checkpoint glob skipped IR sidecars only by luck before: it loaded
+  `graph.ir.constants.safetensors` (a 1.6 GB F32 copy of the tied embedding)
+  as weights. Sidecars are now excluded; a lifted IR constant that is
+  bit-identical to a checkpoint tensor is aliased (no copy on device).
+- Exporter: tied parameters are matched by shared storage, not by one
+  hard-coded name pair, so `lm_head` tied to a nested embedding (Gemma-4) is
+  referenced instead of lifted (constants file 1.6 GB -> 2 KB).
+- Media encoders: probed once at load (on the still-empty device; host only
+  if it runs out of memory) to measure embeddings per image/clip, then
+  dropped; the device copy loads on the first request carrying that media
+  (`LLM_EAGER_MEDIA=1` to preload). Text-only serving spends no VRAM on them.
+- Graphs without media splice ops (text-only ATen exports) reject image/audio
+  requests explicitly instead of silently ignoring the attachment.
+  Open gap: media merge in ATen exports (HF merges after its embedding scale).
+- CUDA-graph capture safety checks every Embed table (a host-resident one is
+  a segment boundary): Gemma-4 HF now captures 1400/1403 ops piecewise.
+- mmproj auto-discovery accepts a bare `mmproj-<dtype>.gguf` beside the model
+  (HF GGUF repo layout), preferring F16 > BF16 > F32.
+- Load log: `[weights] X GiB on device, Y GiB in host RAM (largest host: ...)`.
+- Regression: Qwen2.5-0.5B / Gemma-4 / Qwen3.5-2B GGUF tokens bit-identical,
+  Qwen2-0.5B HF identical (94 tok/s); Gemma-4 GGUF + mmproj image description
+  correct with lazy encoder load.
+
 ## SSM layers through ATen IR: stateful primitives fused at load (#7), 2026-12-06
 
 Generic method for recurrent (SSM / linear-attention) layers on the ATen path,
