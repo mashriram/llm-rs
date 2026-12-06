@@ -23,12 +23,25 @@ jobs:
       - name: Check release CLI build
         run: cargo build --release -p llm-cli --bin llm -j 2
 
+  test-arm64:
+    name: Workspace Tests (Linux ARM64 / NEON)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Core, kernel and scheduler tests
+        run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -j 2
+
   test-macos-metal:
-    name: Metal Build Check (Apple Silicon)
-    runs-on: macos-14
+    name: Metal Build + Tests (Apple Silicon)
+    # `macos-14` is no longer an accepted label; jobs using it never start.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check Metal build
         run: cargo check -p llm-core -p llm-cli --features metal -j 2
+      - name: Core, kernel and scheduler tests
+        run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
