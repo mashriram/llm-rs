@@ -2,7 +2,7 @@ use std::path::Path;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail, Context};
-use candle_core::{Device, Tensor, DType, Module};
+use candle_core::{Device, Tensor, DType};
 use candle_core::quantized::QMatMul;
 use parking_lot::Mutex;
 
@@ -385,6 +385,25 @@ fn auto_kv_wants_q8(device: &Device, meta: &ModelMeta, kv_layers: &[usize]) -> b
     }
 }
 
+/// MoE execution thresholds: grouped (permute + per-expert GEMM) from
+/// `LLM_MOE_GROUPED_MIN_TOKENS` tokens (default 16, always above the largest
+/// CUDA-graph-captured decode batch so captured steps keep the sync-free
+/// fused path); host experts upload for segments of `LLM_MOE_UPLOAD_MIN_ROWS`
+/// rows or more (default 1: measured on Qwen1.5-MoE Q4_K_S, RTX 2000 Ada,
+/// uploading every used host expert gave 29 vs 16 tok/s decode and 64 vs 9
+/// tok/s prefill over CPU execution - candle's CPU Q5_0/Q5_1 kernels are scalar).
+fn moe_exec_opts() -> crate::backends::moe::MoeExecOpts {
+    static V: std::sync::OnceLock<crate::backends::moe::MoeExecOpts> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let graph_max = crate::backends::cuda_graph::max_capture_batch();
+        crate::backends::moe::MoeExecOpts {
+            grouped_min_tokens: env("LLM_MOE_GROUPED_MIN_TOKENS", 16).max(graph_max + 1),
+            upload_min_rows: env("LLM_MOE_UPLOAD_MIN_ROWS", 1).max(1),
+        }
+    })
+}
+
 pub struct CandleBackend {
     /// Full-precision weights (safetensors path; loaded directly onto device)
     weights: HashMap<String, Tensor>,
@@ -490,6 +509,10 @@ pub struct CandleBackend {
     use_vram_embeddings: bool,
     custom_mmproj_path: Option<std::path::PathBuf>,
     qmatmul_cache: Mutex<HashMap<String, QMatMul>>,
+    /// Stacked `[E, out, in]` expert tensors the fused CUDA MoE kernel cannot
+    /// run (host-resident after placement, Metal, unsupported formats), split
+    /// once at load into per-expert matrices on their own device.
+    moe_split_experts: HashMap<String, Vec<QMatMul>>,
     /// quant-performance-plan.md Phase 1.3: `apply_rope`/`apply_rope_q`
     /// rebuilt the `inv_freq` table (`1/theta^(2i/head_dim)`) from a fresh
     /// host `Vec<f32>` + device upload on EVERY call - i.e. every layer,
@@ -611,6 +634,7 @@ impl CandleBackend {
             use_vram_embeddings,
             custom_mmproj_path: None,
             qmatmul_cache: Mutex::new(HashMap::new()),
+            moe_split_experts: HashMap::new(),
             inv_freq_cache: Mutex::new(HashMap::new()),
             hadamard_cache: Mutex::new(HashMap::new()),
             causal_mask_cache: Mutex::new(HashMap::new()),
@@ -698,7 +722,7 @@ impl CandleBackend {
                     };
                     let mut y = if let Some(qm) = qm_opt {
                         let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x };
-                        qm.forward(&x_f32)?
+                        crate::backends::moe::qmatmul_forward_any(&qm, &x_f32)?
                     } else {
                         let w = self.get_weight(weight, &mut local_cache)?.to_device(x.device())?;
                         let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x };
@@ -865,6 +889,104 @@ impl CandleBackend {
     /// `need_blocks` pages. Called BEFORE CUDA graph capture/replay so no pool
     /// reallocation can happen inside a captured graph. Returns the current pool
     /// generation counter.
+    /// Whether `name`'s weights live on the accelerator (no host copy when
+    /// used). Names this backend does not hold count as resident.
+    fn weight_on_device(&self, name: &str) -> bool {
+        if let Some(qm) = self.qmatmul_cache.lock().get(name) {
+            return !crate::backends::moe::qmatmul_device(qm).is_cpu();
+        }
+        if let Some(qt) = self.quantized_weights.get(name) {
+            return !qt.device().is_cpu();
+        }
+        if let Some(v) = self.moe_split_experts.get(name) {
+            return v.first().is_some_and(|qm| !crate::backends::moe::qmatmul_device(qm).is_cpu());
+        }
+        if let Some(t) = self.deq_cache.lock().get(name) {
+            return !t.device().is_cpu();
+        }
+        self.weights.get(name).map_or(true, |t| !t.device().is_cpu())
+    }
+
+    /// Per-op verdict for CUDA-graph capture from weight residency: a MatMul
+    /// with a host-resident weight copies through the host, and a MoE layer is
+    /// capturable only on its fused device path (stacked device experts, device
+    /// router and shared expert); host-grouped MoE layers sync on segment sizes.
+    fn op_capture_residency(&self, g: &ComputeGraph) -> Vec<bool> {
+        g.ops
+            .iter()
+            .map(|op| match op {
+                Operator::MatMul { weight, .. } => self.weight_on_device(weight),
+                Operator::MoE { router_weight, packed_experts, shared_expert, .. } => {
+                    let Some(p) = packed_experts else { return false };
+                    let stacked = [&p.gate_exps, &p.up_exps, &p.down_exps].iter().all(|n| {
+                        self.quantized_weights
+                            .get(n.as_str())
+                            .is_some_and(crate::backends::moe::qtensor_supports_fused_cuda_moe)
+                    });
+                    let shared_ok = shared_expert.as_ref().map_or(true, |sh| {
+                        [&sh.gate_proj, &sh.up_proj, &sh.down_proj].iter().all(|n| self.weight_on_device(n))
+                    });
+                    let gate_ok = p.shared_expert_gate.as_ref().map_or(true, |n| self.weight_on_device(n));
+                    stacked && shared_ok && gate_ok && self.weight_on_device(router_weight)
+                }
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Decide, per MoE layer, how its stacked experts execute: a layer whose
+    /// three `[E, out, in]` tensors all sit on CUDA in a fused-kernel format
+    /// keeps them stacked; any other layer (host-resident after placement,
+    /// Metal, other formats) is split once into per-expert matrices so the
+    /// forward pass never re-slices or re-copies expert bytes.
+    fn prepare_moe_experts(&mut self) -> Result<()> {
+        self.moe_split_experts.clear();
+        let Some(g) = self.graph.as_ref() else { return Ok(()) };
+        let triples: Vec<[String; 3]> = g
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Operator::MoE { packed_experts: Some(p), .. } => {
+                    Some([p.gate_exps.clone(), p.up_exps.clone(), p.down_exps.clone()])
+                }
+                _ => None,
+            })
+            .collect();
+        let (mut stacked, mut split_dev, mut split_host) = (0usize, 0usize, 0usize);
+        for names in triples {
+            let fused = names.iter().all(|n| {
+                self.quantized_weights
+                    .get(n)
+                    .is_some_and(crate::backends::moe::qtensor_supports_fused_cuda_moe)
+            });
+            if fused {
+                stacked += 1;
+                continue;
+            }
+            let mut any = false;
+            for n in names {
+                if let Some(qt) = self.quantized_weights.remove(&n) {
+                    let parts = crate::backends::moe::split_stacked_experts(&qt)
+                        .with_context(|| format!("splitting MoE experts {n}"))?;
+                    any = true;
+                    if qt.device().is_cpu() { split_host += 1 } else { split_dev += 1 }
+                    self.moe_split_experts.insert(n, parts);
+                }
+            }
+            if !any {
+                // Dense (unquantized) stacked experts: executed via get_weight.
+                continue;
+            }
+        }
+        if stacked + split_dev + split_host > 0 {
+            println!(
+                "  [moe] {stacked} layer(s) stacked on device (fused decode + grouped prefill), \
+                 {split_dev} expert tensor(s) split on device, {split_host} split in host RAM"
+            );
+        }
+        Ok(())
+    }
+
     fn ensure_paged_kv_pools(&self, meta: &ModelMeta, need_blocks: usize) -> Result<u64> {
         let mut pools = self.paged_kv_pools.lock();
         let mut grew = false;
@@ -1096,8 +1218,8 @@ const SSM_PRIMITIVE_STATE_BASE: usize = 1 << 20;
 
 fn profile_operator_category(op: &Operator) -> &'static str {
     match op {
-        Operator::MatMul { .. } | Operator::MoE { .. }
-        | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
+        Operator::MatMul { .. } | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
+        Operator::MoE { .. } => "moe",
         Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. }
         | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. }
         | Operator::Mamba2 { .. } | Operator::ScaledDotProductAttention { .. } => "attention",
@@ -1573,43 +1695,95 @@ impl LlmBackend for CandleBackend {
             // For Gemma, always tie (embed_scale requires the shared weight).
             let tie_word_embeddings = is_gemma || !has_dedicated_lm_head;
 
-            let mut remaining_vram_budget = self.gpu_cache_budget;
-            for name in model.tensor_infos.keys() {
-                let name_lower = name.to_lowercase();
-                let is_token_embd = name == "token_embd.weight";
-                let is_per_layer_embd = name_lower.contains("per_layer_token_embd");
-                let is_non_matmul = name_lower.contains("embed") 
-                    || name_lower.contains("embd")
-                    || name_lower.contains("norm") 
-                    || name_lower.contains("bias") 
-                    || name_lower.contains("scale")
-                    || name_lower.contains("freq")
-                    || name_lower.contains("rotors")
-                    || name_lower.contains("rot")
-                    || name_lower.contains("ssm_conv1d")
-                    || name_lower.ends_with("ssm_a")
-                    || name_lower.ends_with("ssm_d");
-                let mut fit_in_vram = false;
-                if is_non_matmul && !name_lower.contains("freq") && !name_lower.contains("rot") && !is_per_layer_embd && !self.device.is_cpu() {
-                    if let Some(info) = model.tensor_infos.get(name) {
-                        // dequantize() produces F32 tensors (4 bytes per element)
-                        let size_bytes = (info.shape.dims().iter().product::<usize>() as u64) * 4;
-                        if remaining_vram_budget >= size_bytes {
-                            remaining_vram_budget -= size_bytes;
-                            fit_in_vram = true;
+            // Budgeted device placement (partial offload). Tensors are ranked
+            // generically and placed on the accelerator in order while they
+            // fit `gpu_cache_budget` (free memory minus the KV/activation
+            // headroom); the rest stay in host RAM and run there:
+            //   0. small non-matmul tensors (norms, biases; dequantized F32)
+            //   1. dense 2D matmuls, layer order (attention, dense/shared FFN,
+            //      router, output head) - touched by every token
+            //   2. stacked [E, out, in] expert tensors, layer order - each token
+            //      reads only K of E experts, so they are the cheapest to host
+            //   3. token-embedding tables (F32; a host lookup costs one row copy)
+            // Previously matmuls were put on the device until an allocation
+            // failed, leaving no memory for the embedding/KV/activations.
+            let tensor_class = |name: &str| -> (bool, bool, bool) {
+                let l = name.to_lowercase();
+                let is_per_layer_embd = l.contains("per_layer_token_embd");
+                let host_only = l.contains("freq") || l.contains("rot") || is_per_layer_embd;
+                let is_non_matmul = l.contains("embed") || l.contains("embd") || l.contains("norm")
+                    || l.contains("bias") || l.contains("scale") || l.contains("freq")
+                    || l.contains("rotors") || l.contains("rot") || l.contains("ssm_conv1d")
+                    || l.ends_with("ssm_a") || l.ends_with("ssm_d");
+                (is_non_matmul, host_only, is_per_layer_embd)
+            };
+            const TIED_HEAD_KEY: &str = "\0tied_lm_head";
+            let mut on_device: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if !self.device.is_cpu() && !self.explicit_dequantize {
+                let quant_bytes = |info: &candle_core::quantized::gguf_file::TensorInfo| -> u64 {
+                    let n = info.shape.elem_count() as u64;
+                    let bs = info.ggml_dtype.block_size() as u64;
+                    n.div_ceil(bs) * info.ggml_dtype.type_size() as u64
+                };
+                let layer_of = |name: &str| -> usize {
+                    name.strip_prefix("blk.")
+                        .and_then(|r| r.split('.').next())
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(usize::MAX)
+                };
+                let mut ranked: Vec<(u8, usize, String, u64)> = Vec::new();
+                for (name, info) in model.tensor_infos.iter() {
+                    let (is_non_matmul, host_only, _) = tensor_class(name);
+                    if host_only {
+                        continue;
+                    }
+                    let l = name.to_lowercase();
+                    let f32_bytes = info.shape.elem_count() as u64 * 4;
+                    let rank = if is_non_matmul {
+                        if l.contains("embed") || l.contains("embd") { (3, f32_bytes) } else { (0, f32_bytes) }
+                    } else if info.shape.rank() == 3 {
+                        (2, quant_bytes(info))
+                    } else {
+                        (1, quant_bytes(info))
+                    };
+                    ranked.push((rank.0, layer_of(name), name.clone(), rank.1));
+                    if name == "token_embd.weight" && tie_word_embeddings {
+                        ranked.push((1, usize::MAX, TIED_HEAD_KEY.to_string(), quant_bytes(info)));
+                    }
+                }
+                ranked.sort();
+                let (mut used, mut host_bytes, mut host_experts) = (0u64, 0u64, 0usize);
+                for (prio, _, name, bytes) in &ranked {
+                    if used + bytes <= self.gpu_cache_budget {
+                        used += bytes;
+                        on_device.insert(name.clone());
+                    } else {
+                        host_bytes += bytes;
+                        if *prio == 2 {
+                            host_experts += 1;
                         }
                     }
                 }
+                if host_bytes > 0 {
+                    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                    println!(
+                        "  [weights] GGUF partial offload: {:.2} GiB on device, {:.2} GiB in host RAM \
+                         ({host_experts} stacked expert tensor(s) on host; budget {:.2} GiB)",
+                        gib(used),
+                        gib(host_bytes),
+                        gib(self.gpu_cache_budget)
+                    );
+                }
+            }
+            for name in model.tensor_infos.keys() {
+                let is_token_embd = name == "token_embd.weight";
+                let (is_non_matmul, _, _) = tensor_class(name);
                 let load_device = if self.explicit_dequantize {
                     Device::Cpu
-                } else if is_non_matmul {
-                    if fit_in_vram || self.use_vram_embeddings {
-                        self.device.clone()
-                    } else {
-                        Device::Cpu
-                    }
-                } else {
+                } else if on_device.contains(name) || (is_non_matmul && self.use_vram_embeddings) {
                     self.device.clone()
+                } else {
+                    Device::Cpu
                 };
                 let qt = match model.tensor(&mut file, name, &load_device) {
                     Ok(qt) => qt,
@@ -1625,7 +1799,9 @@ impl LlmBackend for CandleBackend {
 
                 // For tied-embedding architectures (Gemma), also load the token embedding on CUDA
                 // so the lm_head MatMul can use it as a QMatMul without CPU→GPU copy every decode step.
-                if is_token_embd && tie_word_embeddings && !self.explicit_dequantize {
+                if is_token_embd && tie_word_embeddings && !self.explicit_dequantize
+                    && (self.device.is_cpu() || on_device.contains(TIED_HEAD_KEY))
+                {
                     if let Ok(qt_cuda) = model.tensor(&mut file, name, &self.device) {
                         quantized_weights.insert("lm_head.weight".to_string(), qt_cuda);
                     }
@@ -3176,6 +3352,7 @@ impl LlmBackend for CandleBackend {
                          gpu_deq_bytes as f64 / (1024.0 * 1024.0));
                 println!("  - Cached QMatMul layers: {} weights", self.qmatmul_cache.lock().len());
                 self.densify_unquantized_matmuls()?;
+                self.prepare_moe_experts()?;
             }
         }
 
@@ -3203,6 +3380,7 @@ impl LlmBackend for CandleBackend {
         } else {
             (false, false)
         };
+        let op_ok = self.graph.as_ref().map(|g| self.op_capture_residency(g)).unwrap_or_default();
         self.has_ssm_ops = self
             .graph
             .as_ref()
@@ -3220,7 +3398,7 @@ impl LlmBackend for CandleBackend {
             && ssm_graphs_ok
             && self.use_paged_kv
             && self.graph.as_ref().is_some_and(|g| {
-                crate::backends::cuda_graph::graph_ops_capture_safe(g, main_embed_on_gpu, ple_on_gpu)
+                crate::backends::cuda_graph::graph_ops_capture_safe(g, main_embed_on_gpu, ple_on_gpu, &op_ok)
             });
         self.cuda_graph_segments.clear();
         if self.cuda_graph_eligible {
@@ -3231,6 +3409,7 @@ impl LlmBackend for CandleBackend {
                     g,
                     main_embed_on_gpu,
                     ple_on_gpu,
+                    &op_ok,
                 );
                 let captured_segs = segs
                     .iter()
@@ -3684,9 +3863,10 @@ impl LlmBackend for CandleBackend {
                             let max_abs = in_t_f32.abs()?.max_all()?;
                             let scale = (max_abs / 128.0)?.maximum(one)?;
                             let scaled_in = in_t_f32.broadcast_div(&scale)?;
-                            qmatmul.forward(&scaled_in)?.broadcast_mul(&scale)?
+                            crate::backends::moe::qmatmul_forward_any(qmatmul, &scaled_in)?.broadcast_mul(&scale)?
                         } else {
-                            qmatmul.forward(&in_t_f32)?
+                            // Weight may be host-resident (partial offload).
+                            crate::backends::moe::qmatmul_forward_any(qmatmul, &in_t_f32)?
                         }
                     } else {
                         // Align input dtype to F32 for the matmul itself, same invariant as
@@ -4620,7 +4800,7 @@ impl LlmBackend for CandleBackend {
 
                     let context_proj = if let Some(qmatmul) = qmatmul_opt {
                         let text_emb_flat_f32 = text_emb_flat.to_dtype(DType::F32)?;
-                        let out_f32 = qmatmul.forward(&text_emb_flat_f32)?;
+                        let out_f32 = crate::backends::moe::qmatmul_forward_any(&qmatmul, &text_emb_flat_f32)?;
                         out_f32.to_dtype(text_emb_flat.dtype())?
                     } else {
                         let model_proj_w = self.get_weight(per_layer_model_proj, &mut local_cache)?
@@ -4676,7 +4856,7 @@ impl LlmBackend for CandleBackend {
 
                     let gate_input = if let Some(qmatmul) = qmatmul_gate_opt {
                         let in_flat_f32 = in_flat.to_dtype(DType::F32)?;
-                        let out_f32 = qmatmul.forward(&in_flat_f32)?;
+                        let out_f32 = crate::backends::moe::qmatmul_forward_any(&qmatmul, &in_flat_f32)?;
                         out_f32.to_dtype(in_flat.dtype())?
                     } else {
                         let gate_w = self.get_weight(per_layer_input_gate, &mut local_cache)?
@@ -4708,7 +4888,7 @@ impl LlmBackend for CandleBackend {
 
                     let proj_out = if let Some(qmatmul) = qmatmul_proj_opt {
                         let gated_f32 = gated.to_dtype(DType::F32)?;
-                        let out_f32 = qmatmul.forward(&gated_f32)?;
+                        let out_f32 = crate::backends::moe::qmatmul_forward_any(&qmatmul, &gated_f32)?;
                         out_f32.to_dtype(gated.dtype())?
                     } else {
                         let proj_w = self.get_weight(per_layer_projection, &mut local_cache)?
@@ -4794,7 +4974,7 @@ impl LlmBackend for CandleBackend {
                             if let Some(qm) = qm_opt {
                                 let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
                                 let (b, m, k) = x_f32.dims3()?;
-                                let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                                let y = crate::backends::moe::qmatmul_forward_any(&qm, &x_f32.reshape((b * m, k))?)?;
                                 let n = y.dim(1)?;
                                 Ok(y.reshape((b, m, n))?)
                             } else {
@@ -4906,7 +5086,7 @@ impl LlmBackend for CandleBackend {
                             if let Some(qm) = qm_opt {
                                 let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
                                 let (b, m, k) = x_f32.dims3()?;
-                                let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
+                                let y = crate::backends::moe::qmatmul_forward_any(&qm, &x_f32.reshape((b * m, k))?)?;
                                 let n = y.dim(1)?;
                                 Ok(y.reshape((b, m, n))?)
                             } else {
@@ -4935,7 +5115,42 @@ impl LlmBackend for CandleBackend {
                     output,
                 } => {
                     let in_t = ctx.get(input)?;
+                    // Shared/router projection: QMatMul may live on another
+                    // device than the activations (partial offload).
+                    let proj = |x: &Tensor, w_name: &str, lc: &mut HashMap<String, Tensor>| -> Result<Tensor> {
+                        let qm_opt = if self.explicit_dequantize {
+                            None
+                        } else {
+                            self.qmatmul_cache.lock().get(w_name).cloned()
+                        };
+                        let (b, m, k) = x.dims3()?;
+                        let y = if let Some(qm) = qm_opt {
+                            let x_f32 = x.to_dtype(DType::F32)?.reshape((b * m, k))?;
+                            crate::backends::moe::qmatmul_forward_any(&qm, &x_f32)?
+                        } else {
+                            let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
+                            let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
+                            let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
+                            x_al.reshape((b * m, k))?.matmul(&w_t)?
+                        };
+                        let n = y.dim(1)?;
+                        Ok(y.reshape((b, m, n))?)
+                    };
                     let out = if let Some(packed) = packed_experts {
+                        use crate::backends::moe::ExpertMats;
+                        let mat = |n: &str| -> Option<ExpertMats<'_>> {
+                            if let Some(v) = self.moe_split_experts.get(n) {
+                                return Some(ExpertMats::Split(v.as_slice()));
+                            }
+                            self.quantized_weights
+                                .get(n)
+                                .filter(|qt| crate::backends::moe::qtensor_supports_fused_cuda_moe(qt))
+                                .map(ExpertMats::Stacked)
+                        };
+                        let mats = match (mat(&packed.gate_exps), mat(&packed.up_exps), mat(&packed.down_exps)) {
+                            (Some(g), Some(u), Some(d)) => Some((g, u, d)),
+                            _ => None,
+                        };
                         crate::backends::moe::run_packed_moe(
                             &in_t,
                             router_weight,
@@ -4945,29 +5160,9 @@ impl LlmBackend for CandleBackend {
                             *norm_topk_prob,
                             *act,
                             &mut local_cache,
-                            &self.quantized_weights,
-                            |x, w_name, lc| {
-                                let qm_opt = if self.explicit_dequantize {
-                                    None
-                                } else {
-                                    self.qmatmul_cache.lock().get(w_name).cloned()
-                                };
-                                if let Some(qm) = qm_opt {
-                                    let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
-                                    let (b, m, k) = x_f32.dims3()?;
-                                    let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
-                                    let n = y.dim(1)?;
-                                    Ok(y.reshape((b, m, n))?)
-                                } else {
-                                    let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
-                                    let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
-                                    let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
-                                    let (b, m, k) = x_al.dims3()?;
-                                    let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
-                                    let n = y.dim(1)?;
-                                    Ok(y.reshape((b, m, n))?)
-                                }
-                            },
+                            mats,
+                            moe_exec_opts(),
+                            proj,
                             |w_name, lc| self.get_weight(w_name, lc),
                         )?
                     } else {
@@ -4979,28 +5174,7 @@ impl LlmBackend for CandleBackend {
                             *top_k,
                             *norm_topk_prob,
                             *act,
-                            |x, w_name| {
-                                let qm_opt = if self.explicit_dequantize {
-                                    None
-                                } else {
-                                    self.qmatmul_cache.lock().get(w_name).cloned()
-                                };
-                                if let Some(qm) = qm_opt {
-                                    let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
-                                    let (b, m, k) = x_f32.dims3()?;
-                                    let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
-                                    let n = y.dim(1)?;
-                                    Ok(y.reshape((b, m, n))?)
-                                } else {
-                                    let w = self.get_weight(w_name, &mut local_cache)?.to_device(x.device())?;
-                                    let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
-                                    let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
-                                    let (b, m, k) = x_al.dims3()?;
-                                    let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
-                                    let n = y.dim(1)?;
-                                    Ok(y.reshape((b, m, n))?)
-                                }
-                            },
+                            |x, w_name| proj(x, w_name, &mut local_cache),
                         )?
                     };
                     ctx.insert(output.clone(), out);
@@ -5108,6 +5282,7 @@ impl LlmBackend for CandleBackend {
         let is_whole_cuda_graph = is_pure_decode
             && self.cuda_graph_eligible
             && !self.decode_graphs.lock().is_disabled();
+        self.segment_graphs.lock().reap_disabled(&self.device);
         let is_segmented_cuda_graph = is_pure_decode
             && !self.cuda_graph_eligible
             && !self.cuda_graph_segments.is_empty()

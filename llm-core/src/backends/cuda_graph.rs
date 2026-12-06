@@ -57,7 +57,9 @@ pub(crate) fn max_blocks_bucket(used_blocks: usize) -> usize {
 /// - `Mamba2` and `GatedDeltaNet` are capture-safe via fixed-address `SsmStatePool`.
 /// - Multimodal ops (`VisualEmbed`, `SpliceTensors`, `AudioEmbed`, `SpliceAudioTensors`,
 ///   `DeepStackFuse`) are capture-safe on pure text decode where `batch.media` is empty.
-/// - `MoE` (host-side Top-K routing) acts as a barrier op for segmented capture.
+/// - `MoE` is capture-safe on its fused decode path; the backend's per-op
+///   residency check (`op_ok`) rejects MoE layers that group tokens on the host.
+/// - Any op whose weights are host-resident (partial offload) is rejected by `op_ok`.
 pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: bool) -> bool {
     match op {
         Operator::Embed { .. } => embed_on_gpu,
@@ -91,9 +93,8 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::Softcap { .. }
         | Operator::Slice { .. }
         | Operator::PleLayer { .. }
+        | Operator::MoE { .. }
         | Operator::Aten { .. } => true,
-        // MoE acts as a piecewise CUDA graph barrier (all surrounding attention/norm
-        // blocks still capture & replay) so inactive experts are never executed.
         _ => false,
     }
 }
@@ -103,12 +104,20 @@ pub(crate) fn graph_ops_capture_safe(
     graph: &ComputeGraph,
     embed_on_gpu: bool,
     ple_on_gpu: bool,
+    op_ok: &[bool],
 ) -> bool {
     !graph.ops.is_empty()
         && graph
             .ops
             .iter()
-            .all(|op| op_is_capture_safe(op, embed_on_gpu, ple_on_gpu))
+            .enumerate()
+            .all(|(i, op)| op_capture_ok(op, i, embed_on_gpu, ple_on_gpu, op_ok))
+}
+
+/// Static op rule AND the backend's per-op residency verdict (`op_ok[i]`,
+/// missing entries count as ok).
+fn op_capture_ok(op: &Operator, i: usize, embed_on_gpu: bool, ple_on_gpu: bool, op_ok: &[bool]) -> bool {
+    op_is_capture_safe(op, embed_on_gpu, ple_on_gpu) && op_ok.get(i).copied().unwrap_or(true)
 }
 
 /// Returns `true` if the graph contains any stateful recurrent SSM/DeltaNet op.
@@ -122,6 +131,16 @@ pub(crate) fn graph_has_ssm_ops(graph: &ComputeGraph) -> bool {
                 Operator::Mamba2 { .. } | Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. }
             )
         })
+}
+
+/// Largest decode batch captured as a CUDA graph (`LLM_CUDA_GRAPH_MAX_BATCH`,
+/// default 8). Ops with batch-dependent strategies (MoE) read this to keep
+/// captured batch sizes on their sync-free path.
+pub(crate) fn max_capture_batch() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LLM_CUDA_GRAPH_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+    })
 }
 
 /// One segment in a piecewise-captured execution plan.
@@ -147,6 +166,7 @@ pub(crate) fn partition_graph_segments(
     graph: &ComputeGraph,
     embed_on_gpu: bool,
     ple_on_gpu: bool,
+    op_ok: &[bool],
 ) -> Vec<ExecSegment> {
     let n = graph.ops.len();
     // Precompute every op's inputs and outputs.
@@ -163,7 +183,7 @@ pub(crate) fn partition_graph_segments(
     produced_before.insert("audio_values".to_string());
 
     while i < n {
-        if !op_is_capture_safe(&graph.ops[i], embed_on_gpu, ple_on_gpu) {
+        if !op_capture_ok(&graph.ops[i], i, embed_on_gpu, ple_on_gpu, op_ok) {
             for name in &op_outs[i] {
                 produced_before.insert(name.clone());
             }
@@ -172,7 +192,7 @@ pub(crate) fn partition_graph_segments(
             continue;
         }
         let start = i;
-        while i < n && op_is_capture_safe(&graph.ops[i], embed_on_gpu, ple_on_gpu) {
+        while i < n && op_capture_ok(&graph.ops[i], i, embed_on_gpu, ple_on_gpu, op_ok) {
             i += 1;
         }
         let end = i;
@@ -471,10 +491,7 @@ mod imp {
 
     /// Largest decode batch captured as a CUDA graph (`LLM_CUDA_GRAPH_MAX_BATCH`).
     pub(crate) fn max_graph_batch() -> usize {
-        static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *V.get_or_init(|| {
-            std::env::var("LLM_CUDA_GRAPH_MAX_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
-        })
+        super::max_capture_batch()
     }
 
     /// Captured decode graphs kept at once (each owns its activation memory).
@@ -646,11 +663,25 @@ mod imp {
                         // states advance exactly once for this decode token.
                         entry.bufs.upload_from_host(host, false)?;
                     }
-                    entry
-                        .graph
-                        .0
-                        .launch()
-                        .map_err(|e| anyhow!("cuda_graph initial launch failed: {e}"))?;
+                    if let Err(e) = entry.graph.0.launch() {
+                        // e.g. OUT_OF_MEMORY instantiating the graph's own
+                        // activation memory: free every captured graph and
+                        // serve this step eagerly instead of failing it.
+                        let CapturedDecodeGraph { graph, bufs, logits_out: captured, .. } = entry;
+                        drop(graph);
+                        // Tensors allocated during capture are graph memory
+                        // nodes that only materialize on the first launch,
+                        // which failed: freeing them would free addresses
+                        // that were never allocated (CUDA_ERROR_INVALID_VALUE
+                        // on the next call). Forget them instead.
+                        std::mem::forget(captured);
+                        std::mem::forget(logits_out);
+                        self.disable(format!("initial launch failed: {e}"));
+                        if has_ssm {
+                            return run_forward(&bufs.input_ids, &bufs.positions, &bufs.paged_step, bufs.seq_slots.as_ref());
+                        }
+                        return Ok(warmup_logits);
+                    }
                     // Bounded LRU set: every captured graph owns its activation
                     // memory, so an unbounded cache exhausts VRAM.
                     let max = max_cached_graphs();
@@ -768,6 +799,26 @@ mod imp {
             self.disabled_reason = Some(reason);
         }
 
+        /// Stop capturing WITHOUT destroying the captured graphs: called in
+        /// the middle of a step, whose earlier segments' outputs live in the
+        /// other graphs' memory and are still read by this step. The graphs
+        /// are freed by `reap_disabled` before the next step.
+        fn disable_deferred(&mut self, reason: String) {
+            tracing::warn!("Disabling segmented CUDA graph capture (falling back to eager): {reason}");
+            self.disabled_reason = Some(reason);
+        }
+
+        /// Free graphs left alive by `disable_deferred` (between steps).
+        pub(crate) fn reap_disabled(&mut self, device: &Device) {
+            if self.disabled_reason.is_some() && !self.entries.is_empty() {
+                if let Device::Cuda(cd) = device {
+                    let _ = cd.cuda_stream().synchronize();
+                }
+                self.entries.clear();
+                trim_graph_memory(device);
+            }
+        }
+
         pub(crate) fn clear(&mut self) {
             self.entries.clear();
             self.step_bufs.clear();
@@ -862,6 +913,19 @@ mod imp {
                 bail!("cuda_graph segment: prepare_step was not called");
             };
 
+            // Capture was disabled earlier in this step (`disable_deferred`):
+            // run the remaining segments eagerly instead of capturing them.
+            if self.disabled_reason.is_some() {
+                let ins: Vec<(String, Tensor)> = live_ins
+                    .iter()
+                    .map(|(n, t)| Ok((n.clone(), if t.device().is_cpu() { t.to_device(device)? } else { t.clone() })))
+                    .collect::<Result<_>>()?;
+                if !host.seq_slots.is_empty() {
+                    bufs.upload_from_host(host, false)?;
+                }
+                return run_segment(&ins, &bufs.input_ids, &bufs.positions, &bufs.paged_step, bufs.seq_slots.as_ref());
+            }
+
             // Allocate fixed-address contiguous GPU staging buffers for each live-in tensor.
             let mut in_bufs: Vec<(String, Tensor)> = Vec::with_capacity(live_ins.len());
             for (name, t) in live_ins {
@@ -940,11 +1004,29 @@ mod imp {
                     if has_ssm {
                         bufs.upload_from_host(host, false)?;
                     }
-                    entry
-                        .graph
-                        .0
-                        .launch()
-                        .map_err(|e| anyhow!("cuda_graph segment #{seg_idx} initial launch failed: {e}"))?;
+                    if let Err(e) = entry.graph.0.launch() {
+                        // Same recovery as the whole-graph path: free the
+                        // captured graphs and serve this segment eagerly.
+                        let CapturedSegmentGraph { graph, live_in_bufs, live_out_bufs, .. } = entry;
+                        drop(graph);
+                        // Capture-allocated outputs never materialized (the
+                        // first launch failed): forget rather than free them.
+                        std::mem::forget(live_out_bufs);
+                        std::mem::forget(out_bufs);
+                        let res = if has_ssm {
+                            run_segment(
+                                &live_in_bufs,
+                                &bufs.input_ids,
+                                &bufs.positions,
+                                &bufs.paged_step,
+                                bufs.seq_slots.as_ref(),
+                            )
+                        } else {
+                            Ok(warmup_outs)
+                        };
+                        self.disable_deferred(format!("segment #{seg_idx} initial launch failed: {e}"));
+                        return res;
+                    }
                     if self.entries.contains_key(&seg_key) {
                         if let Device::Cuda(cd) = device {
                             let _ = cd.cuda_stream().synchronize();
@@ -1205,6 +1287,7 @@ mod imp {
         pub(crate) fn is_disabled(&self) -> bool {
             true
         }
+        pub(crate) fn reap_disabled(&mut self, _device: &Device) {}
         #[allow(dead_code)]
         pub(crate) fn disable(&mut self, _reason: String) {}
         pub(crate) fn clear(&mut self) {}
@@ -1283,7 +1366,7 @@ mod tests {
                 output: format!("h{}", i + 1),
             });
         }
-        // Barrier op (MoE)
+        // MoE (barrier only when the backend marks it host-grouped)
         g.add_op(Operator::MoE {
             input: "h5".into(),
             router_weight: "r".into(),
@@ -1304,7 +1387,13 @@ mod tests {
             });
         }
 
-        let segs = partition_graph_segments(&g, true, true);
+        // Fused (device-resident) MoE captures with its neighbours...
+        let all = partition_graph_segments(&g, true, true, &[]);
+        assert_eq!(all.len(), 1);
+        // ...a host-grouping MoE (backend residency verdict false) is a barrier.
+        let mut op_ok = vec![true; g.ops.len()];
+        op_ok[6] = false;
+        let segs = partition_graph_segments(&g, true, true, &op_ok);
         assert_eq!(segs.len(), 3);
         assert!(matches!(segs[0], ExecSegment::CaptureSafe { start_op: 0, end_op: 6, .. }));
         assert!(matches!(segs[1], ExecSegment::Eager { op_idx: 6 }));

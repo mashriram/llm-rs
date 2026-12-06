@@ -67,6 +67,8 @@ pub mod fused_metal;
 pub mod gpu_sampler;
 pub mod linear;
 pub mod mamba2;
+pub mod cpu_qgemv;
+pub mod moe_indexed;
 pub mod paged_q8;
 pub mod ssm_conv;
 pub mod moe;

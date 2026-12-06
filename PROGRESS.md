@@ -1,5 +1,58 @@
 # Progress
 
+## MoE: token permutation + grouped expert GEMM, budgeted GGUF offload (#13), 2026-12-07
+
+Qwen1.5-MoE-A2.7B Q4_K_S GGUF (8.7 GB, 60 experts top-4, RTX 2000 Ada 8 GB):
+did not run at all before (OOM); now decode 33 tok/s, prefill 619 tok/s on a
+676-token prompt, `bench -c 1,8,32`: 25 / 74 / 157 aggregate tok/s. Same-GPU
+llama.cpp (`-ngl 99 -ncmoe 8`): 1218 pp512 / 69 tg64, so prefill is ~2x and
+decode ~2x behind it (gap: host-resident experts, below). All generic:
+- GGUF placement is budgeted and ranked instead of "device until an
+  allocation fails" (which filled VRAM with matmuls and then OOMed on the
+  embedding): norms, then dense 2D matmuls (every token touches them), then
+  stacked `[E, out, in]` experts by layer (a token reads only K of E), then
+  embedding tables, within `gpu_cache_budget`. Rest stays in host RAM.
+  Log: `[weights] GGUF partial offload: X GiB on device, Y GiB in host RAM`.
+- MoE prefill/large batches: one counting sort of the `T*K` router
+  assignments makes each active expert's tokens a contiguous segment; each
+  expert runs ONE batched GEMM (candle MMQ) over its segment, one gather
+  un-permutes. 619 vs 176 tok/s for the per-token indexed kernel on the same
+  prompt, identical greedy tokens. Host sync: one `T*K` id read per layer.
+- MoE decode (< `LLM_MOE_GROUPED_MIN_TOKENS`, default 16, kept above the
+  largest captured batch): fused indexed GEMV on device ids, no host sync, so
+  MoE is no longer a CUDA-graph barrier (per-op residency check decides).
+  New NVRTC kernel `moe_indexed` covers Q4_0/Q4_1/Q5_0/Q5_1, which candle's
+  kernel lacks (this checkpoint's down experts are Q5_0/Q5_1, so it had no
+  fused layer before), and Q8_0, where candle 0.11.1's kernel returns WRONG
+  values (found by the new reference test; any Q8_0 MoE GGUF was affected).
+- Experts that are host-resident, on Metal, or in other formats are split
+  once at load into per-expert matrices (the old path re-sliced, and on CUDA
+  round-tripped the whole 3D tensor through the host, on every call).
+  Host experts upload per use (`LLM_MOE_UPLOAD_MIN_ROWS`, default 1:
+  measured 33 vs 27 tok/s decode and 68 vs 14 tok/s prefill over CPU
+  execution); CPU execution batches one host round trip per layer.
+- Weights may live on another device than activations (partial offload):
+  every QMatMul call goes through `qmatmul_forward_any`; a MatMul with a
+  host-resident weight is a capture boundary.
+- CPU GEMV for Q4_1/Q5_0/Q5_1 (`cpu_qgemv`: int8 activations, AVX2 maddubs
+  selected at runtime, candle's worker pool): candle's are scalar. 0.13 vs
+  0.37 ms per 2048x1408 matrix; pure-CPU Qwen1.5-MoE decode 6.3 -> 8.4 tok/s.
+- CUDA-graph robustness: a captured graph whose first launch fails (OOM under
+  memory pressure, seen at c=8 here) no longer fails the step: its outputs
+  come from the warmup pass, capture-allocated tensors (never materialized)
+  are forgotten instead of freed (freeing them gave CUDA_ERROR_INVALID_VALUE),
+  other segments' graphs stay alive until the step ends, remaining segments
+  run eagerly.
+- Tests: grouped / fused / host-split MoE vs dequantized reference (CPU and
+  CUDA, Q4_0..Q8_0, Q4K, Q6K), `moe_indexed` vs reference, `cpu_qgemv`.
+  Regression: Qwen2.5-0.5B / Gemma-4 / Qwen3.5-2B GGUF tokens bit-identical,
+  same speed.
+- Open: host experts stream over PCIe from pageable memory (~3 ms/layer at
+  decode); pinned host memory or an on-device LRU of hot experts would close
+  most of the decode gap. CPU execution of host experts is ~4x slower in the
+  serving process than in isolation (thread contention, not yet pinned down).
+  HF MoE checkpoints via ATen IR need an opaque MoE hook (like the SSM hooks).
+
 ## Memory-aware placement + lazy media encoders (#12), 2026-12-06
 
 Gemma-4-E2B HF checkpoint (10.2 GB, RTX 2000 Ada 8 GB): decode 3.3 -> 34-35

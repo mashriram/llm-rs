@@ -3,27 +3,24 @@
 //!
 //! Hardware- and quantization-agnostic, strictly sparse (never executes inactive experts):
 //!
-//! 1. **On-device Top-K routing (`device_topk_indices_and_weights`)**: computes exact
-//!    `[T, K]` expert indices and normalized weights directly on the active device (no
-//!    full `[T, E]` GPU→CPU transfer or host sort).
-//! 2. **CUDA fused quantized packed MoE (`QTensor::indexed_moe_forward`)**: when 3D
-//!    stacked GGUF expert tensors (`[E, out, in]`) live on CUDA in a supported GGML
-//!    quant format (`Q2_K..Q6_K`, `Q8_0`), executes ALL active experts in a single
-//!    fused quantized CUDA kernel — zero host sync, zero inactive expert compute, zero
-//!    FP32 dequantization, and 100% CUDA-graph capture-safe.
-//! 3. **Per-expert quantized slicing (`slice_qtensor_expert`)**: when packed 3D expert
-//!    tensors live on CPU/Metal or in a non-fused quant format, slices ONLY the active
-//!    expert's raw quantized byte range into a 2D `QTensor` → `QMatMul` — never
-//!    dequantizing or uploading the `E - K` inactive experts and never inflating to FP32.
-//! 4. **Unpacked sparse MoE (`run_moe`)**: groups tokens by active expert and executes
-//!    only active experts in batched projections, regardless of `E` (never runs inactive
-//!    experts even for `E <= 8`).
+//! 1. **On-device Top-K routing (`device_topk_indices_and_weights`)**: exact `[T, K]`
+//!    expert ids and normalized weights on the active device.
+//! 2. **Decode: fused indexed kernels** (`QTensor::indexed_moe_forward`) when stacked
+//!    `[E, out, in]` GGUF experts live on CUDA in a supported format: no host sync,
+//!    CUDA-graph capture-safe.
+//! 3. **Prefill / large batches: token permutation + grouped expert GEMM.** One
+//!    counting sort of the `T*K` assignments makes each active expert's tokens a
+//!    contiguous segment; each expert then runs ONE batched GEMM over its segment
+//!    (instead of one GEMV per token), and a single gather un-permutes the outputs.
+//! 4. **Partial offload**: experts that did not fit in device memory are pre-split
+//!    per expert at load and run on the CPU for small segments, or are uploaded
+//!    for the step when a segment is large enough that one transfer is cheaper.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
-use candle_core::{DType, Device, Module, Tensor};
+use candle_core::{DType, Device, Module, Tensor, D};
 use serde::{Deserialize, Serialize};
 
 use crate::HiddenAct;
@@ -57,6 +54,24 @@ fn apply_act(t: &Tensor, act: HiddenAct) -> Result<Tensor> {
 /// Pure-device Top-K routing: given softmax probabilities `probs` of shape `[T, E]` (F32),
 /// returns `(topk_ids: [T, K] u32, topk_weights: [T, K] f32)` entirely on-device with zero
 /// CPU synchronization.
+/// `[1, E]` u32 `0..E` on `dev`, built once per (E, device): the routing
+/// step runs inside captured CUDA graphs, where a per-call host upload is not
+/// allowed.
+fn expert_range(e: usize, dev: &Device) -> Result<Tensor> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, String), Tensor>>> = std::sync::OnceLock::new();
+    let key = (e, format!("{:?}", dev.location()));
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow!("expert_range cache poisoned"))?;
+    if let Some(t) = cache.get(&key) {
+        return Ok(t.clone());
+    }
+    let t = Tensor::arange(0u32, e as u32, dev)?.unsqueeze(0)?;
+    cache.insert(key, t.clone());
+    Ok(t)
+}
+
 pub fn device_topk_indices_and_weights(
     probs: &Tensor,
     k: usize,
@@ -65,7 +80,7 @@ pub fn device_topk_indices_and_weights(
     let (t, e) = probs.dims2()?;
     let k = k.clamp(1, e.max(1));
     let dev = probs.device();
-    let e_range = Tensor::arange(0u32, e as u32, dev)?.unsqueeze(0)?; // [1, E]
+    let e_range = expert_range(e, dev)?; // [1, E]
     let ones = Tensor::ones((t, e), DType::F32, dev)?;
     let mut remaining = probs.clone();
     let mut idx_cols = Vec::with_capacity(k);
@@ -98,75 +113,323 @@ pub fn device_topk_indices_and_weights(
     Ok((topk_ids.contiguous()?, topk_w.contiguous()?))
 }
 
-/// Group `(token_idx, weight)` assignments per active expert from compact `[T, K]`
-/// device Top-K outputs (transfers only `T * K` elements instead of `T * E`, and does
-/// zero sorting on CPU).
-fn group_active_experts(
-    topk_ids: &Tensor,
-    topk_w: &Tensor,
-    n_experts: usize,
-) -> Result<Vec<Vec<(u32, f32)>>> {
-    let (t, k) = topk_ids.dims2()?;
-    let ids_vec: Vec<u32> = topk_ids.flatten_all()?.to_vec1()?;
-    let w_vec: Vec<f32> = topk_w.flatten_all()?.to_vec1()?;
-    let mut expert_tokens: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_experts];
-    for tok in 0..t {
-        for slot in 0..k {
-            let e_idx = ids_vec[tok * k + slot] as usize;
-            let w = w_vec[tok * k + slot];
-            if e_idx < n_experts {
-                expert_tokens[e_idx].push((tok as u32, w));
-            }
-        }
-    }
-    Ok(expert_tokens)
-}
 
-/// Returns `true` iff a 3D `QTensor` can execute directly via `QTensor::indexed_moe_forward`
-/// (single fused quantized CUDA kernel, zero host sync, zero FP32 dequant).
+/// Returns `true` iff a stacked 3D `QTensor` can run the fused indexed MoE
+/// GEMV on CUDA: candle's kernels (`Q2_K..Q6_K`) or ours (`moe_indexed`:
+/// `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`).
 pub fn qtensor_supports_fused_cuda_moe(qt: &QTensor) -> bool {
     matches!(qt.device(), Device::Cuda(_))
         && qt.rank() == 3
-        && matches!(
+        && (matches!(
             qt.dtype(),
-            GgmlDType::Q8_0
-                | GgmlDType::Q2K
-                | GgmlDType::Q3K
-                | GgmlDType::Q4K
-                | GgmlDType::Q5K
-                | GgmlDType::Q6K
-        )
+            GgmlDType::Q8_0 | GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
+        ) || crate::moe_indexed::supports(qt.dtype()))
 }
 
-/// Slice a single active expert `e_idx` out of a 3D `[E, out, in]` `QTensor` WITHOUT
-/// dequantizing the other `E - 1` inactive experts, preserving its native quantized
-/// representation as a 2D `QMatMul` on `target_dev`.
-fn slice_qtensor_expert_qmatmul(
-    qt: &QTensor,
-    e_idx: usize,
-    target_dev: &Device,
-) -> Result<QMatMul> {
-    let dims = qt.shape().dims();
-    if dims.len() != 3 || e_idx >= dims[0] {
-        return Err(anyhow!(
-            "slice_qtensor_expert_qmatmul: invalid expert {e_idx} for shape {dims:?}"
-        ));
+/// Fused indexed GEMV over stacked experts: `[B, 1|K, in]` x `[B, K]` ids
+/// -> `[B, K, out]`, dispatched to whichever kernel supports the format.
+fn indexed_forward(qt: &QTensor, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+    if crate::moe_indexed::supports(qt.dtype()) {
+        crate::moe_indexed::forward(qt, x, ids)
+    } else {
+        Ok(qt.indexed_moe_forward(x, ids)?)
     }
-    let raw = qt.data()?;
-    let n_experts = dims[0];
-    let bytes_per_expert = raw.len() / n_experts;
-    let start = e_idx * bytes_per_expert;
-    let end = start + bytes_per_expert;
-    let slice_bytes = &raw[start..end];
-    let storage = QStorage::from_data(Cow::Borrowed(slice_bytes), target_dev, qt.dtype())?;
-    let expert_qt = QTensor::new(storage, (dims[1], dims[2]))?;
-    Ok(QMatMul::from_qtensor(expert_qt)?)
 }
 
-/// Execute a strictly sparse Top-K Mixture-of-Experts block on `x` of shape `[1, T, H]`.
+/// Execution knobs for the MoE block, decided by the caller (backend) once.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeExecOpts {
+    /// Batches with at least this many tokens use token permutation plus a
+    /// grouped per-expert GEMM; smaller ones (decode) use the fused indexed
+    /// kernel when the experts allow it. The backend keeps this above the
+    /// largest CUDA-graph-captured decode batch so captured steps never take
+    /// the grouped path (it reads expert segment sizes on the host).
+    pub grouped_min_tokens: usize,
+    /// A host-resident expert that receives at least this many rows in one
+    /// step is uploaded to the accelerator for that step (one PCIe transfer
+    /// beats re-reading it on the CPU per row); below this it runs on the CPU.
+    pub upload_min_rows: usize,
+}
+
+impl Default for MoeExecOpts {
+    fn default() -> Self {
+        Self { grouped_min_tokens: 16, upload_min_rows: 1 }
+    }
+}
+
+/// How one stacked expert projection (`[E, out, in]`) is held.
+#[derive(Clone, Copy)]
+pub enum ExpertMats<'a> {
+    /// The 3D quantized tensor resident on CUDA in a format the fused
+    /// indexed kernel supports (`qtensor_supports_fused_cuda_moe`).
+    Stacked(&'a QTensor),
+    /// One matrix per expert, prepared at load (`split_stacked_experts`), on
+    /// whatever device placement gave it (CPU, Metal, or CUDA).
+    Split(&'a [QMatMul]),
+}
+
+/// Split a stacked `[E, out, in]` quantized tensor into `E` per-expert
+/// matrices on `qt`'s own device. Done once at load for experts the fused
+/// CUDA kernel cannot run (host-resident, Metal, unsupported formats), so the
+/// forward pass never re-slices or re-copies them.
+pub fn split_stacked_experts(qt: &QTensor) -> Result<Vec<QMatMul>> {
+    let (n_exp, n, k) = qt.shape().dims3()?;
+    let dt = qt.dtype();
+    let elems = n * k;
+    if elems % dt.block_size() != 0 {
+        return Err(anyhow!("split_stacked_experts: {n}x{k} not a multiple of {dt:?} block size"));
+    }
+    let bytes = elems / dt.block_size() * dt.type_size();
+    let dev = qt.device();
+    let raw = qt.data()?;
+    if raw.len() < n_exp * bytes {
+        return Err(anyhow!("split_stacked_experts: {} bytes < {n_exp} x {bytes}", raw.len()));
+    }
+    (0..n_exp)
+        .map(|e| {
+            let storage = QStorage::from_data(Cow::Borrowed(&raw[e * bytes..(e + 1) * bytes]), &dev, dt)?;
+            Ok(QMatMul::from_qtensor(QTensor::new(storage, (n, k))?)?)
+        })
+        .collect()
+}
+
+/// Device a `QMatMul`'s weights live on.
+pub fn qmatmul_device(qm: &QMatMul) -> Device {
+    match qm {
+        QMatMul::QTensor(qt) => qt.device(),
+        QMatMul::Tensor(t) | QMatMul::TensorF16(t) => t.device().clone(),
+    }
+}
+
+/// `qm.forward(x)` where the weight may live on a different device than `x`
+/// (partial offload): runs on the weight's device and returns on `x`'s.
+pub fn qmatmul_forward_any(qm: &QMatMul, x: &Tensor) -> Result<Tensor> {
+    let w_dev = qmatmul_device(qm);
+    if let QMatMul::QTensor(qt) = qm {
+        if w_dev.is_cpu() && qt.rank() == 2 && crate::cpu_qgemv::supports(qt.dtype()) {
+            let (n, k) = qt.shape().dims2()?;
+            let mut dims = x.dims().to_vec();
+            if dims.last() != Some(&k) {
+                return Err(anyhow!("qmatmul: input {dims:?} does not end in {k}"));
+            }
+            let m = x.elem_count() / k;
+            let xs: Vec<f32> = x.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+            let y = crate::cpu_qgemv::matmul_t(qt.dtype(), &qt.data()?, n, k, &xs, m)?;
+            if let Some(last) = dims.last_mut() {
+                *last = n;
+            }
+            return Ok(Tensor::from_vec(y, dims, x.device())?);
+        }
+    }
+    if w_dev.same_device(x.device()) {
+        return Ok(qm.forward(x)?);
+    }
+    Ok(qm.forward(&x.to_device(&w_dev)?)?.to_device(x.device())?)
+}
+
+/// Copy of `qm` on `dev` (identity when already there).
+fn place_on<'a>(qm: Cow<'a, QMatMul>, dev: &Device) -> Result<Cow<'a, QMatMul>> {
+    if qmatmul_device(&qm).same_device(dev) {
+        return Ok(qm);
+    }
+    Ok(Cow::Owned(match qm.as_ref() {
+        QMatMul::QTensor(qt) => {
+            let storage = QStorage::from_data(qt.data()?, dev, qt.dtype())?;
+            QMatMul::from_qtensor(QTensor::new(storage, qt.shape().clone())?)?
+        }
+        QMatMul::Tensor(t) => QMatMul::Tensor(t.to_device(dev)?),
+        QMatMul::TensorF16(t) => QMatMul::TensorF16(t.to_device(dev)?),
+    }))
+}
+
+/// Expert `e` of a stacked CUDA tensor as a standalone 2D matrix: one
+/// device-to-device copy of its byte range, so candle's batched MMQ GEMM can
+/// run it over the expert's whole token segment.
+#[cfg(feature = "cuda")]
+fn cuda_expert_view(qt: &QTensor, e: usize) -> Result<QMatMul> {
+    use candle_core::cuda_backend::cudarc::driver::result::memcpy_dtod_async;
+    use candle_core::quantized::cuda::QCudaStorage;
+    let (n_exp, n, k) = qt.shape().dims3()?;
+    let Device::Cuda(cdev) = qt.device() else {
+        return Err(anyhow!("cuda_expert_view: tensor is not on CUDA"));
+    };
+    let dt = qt.dtype();
+    let elems = n * k;
+    if e >= n_exp || elems % dt.block_size() != 0 {
+        return Err(anyhow!("cuda_expert_view: bad expert {e} for [{n_exp}, {n}, {k}] {dt:?}"));
+    }
+    let bytes = elems / dt.block_size() * dt.type_size();
+    if qt.storage_size_in_bytes() < n_exp * bytes {
+        return Err(anyhow!("cuda_expert_view: storage smaller than {n_exp} x {bytes} bytes"));
+    }
+    let dst = QCudaStorage::zeros(&cdev, elems, dt)?;
+    let src = qt.device_ptr()? as u64 + (e * bytes) as u64;
+    let dst_ptr = dst.device_ptr()? as u64;
+    let stream = cdev.cuda_stream();
+    // SAFETY: the source range [e*bytes, (e+1)*bytes) lies inside `qt`'s
+    // allocation (checked against storage_size_in_bytes above); `dst` was
+    // just allocated with at least `bytes` (padded) bytes on the same device.
+    // The copy is enqueued on the device's compute stream, so it completes
+    // before any later kernel on that stream reads `dst`, and `qt` outlives
+    // the call (it is borrowed from the backend's weight map).
+    unsafe { memcpy_dtod_async(dst_ptr, src, bytes, stream.cu_stream())? };
+    Ok(QMatMul::from_qtensor(QTensor::new(QStorage::Cuda(dst), (n, k))?)?)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn cuda_expert_view(_qt: &QTensor, _e: usize) -> Result<QMatMul> {
+    Err(anyhow!("stacked CUDA experts require the `cuda` feature"))
+}
+
+fn resolve_expert<'a>(m: ExpertMats<'a>, e: usize) -> Result<Cow<'a, QMatMul>> {
+    match m {
+        ExpertMats::Stacked(qt) => Ok(Cow::Owned(cuda_expert_view(qt, e)?)),
+        ExpertMats::Split(v) => v
+            .get(e)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| anyhow!("expert {e} out of range ({} experts)", v.len())),
+    }
+}
+
+/// `x @ down` with the CUDA Q8_1 guard: MMQ/MMVQ quantize activations into
+/// Q8_1 blocks whose sum is stored as f16, and un-normalized SwiGLU products
+/// can exceed its range. Pre-scaling by `max|x|/128` keeps them in range (same
+/// guard the dense `down_proj` matmul uses).
+fn down_forward(d: &QMatMul, inter: &Tensor) -> Result<Tensor> {
+    if inter.device().is_cuda() && matches!(d, QMatMul::QTensor(_)) {
+        let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(0)? / 128.0)?.maximum(1.0f64)?;
+        return Ok(d.forward(&inter.broadcast_div(&scale)?)?.broadcast_mul(&scale)?);
+    }
+    qmatmul_forward_any(d, inter)
+}
+
+/// Gated expert MLP on `x` `[M, H]` F32 (all three matrices on `x`'s device).
+fn expert_ffn(g: &QMatMul, u: &QMatMul, d: &QMatMul, x: &Tensor, act: HiddenAct) -> Result<Tensor> {
+    let gate = qmatmul_forward_any(g, x)?.to_dtype(DType::F32)?;
+    let up = qmatmul_forward_any(u, x)?.to_dtype(DType::F32)?;
+    let inter = (apply_act(&gate, act)? * up)?;
+    Ok(down_forward(d, &inter)?.to_dtype(DType::F32)?)
+}
+
+/// Token → expert assignment sorted by expert: `tok_idx[p]` is the token of
+/// the `p`-th sorted (token, slot) pair, `inv[pair]` its sorted position, and
+/// `segments` the contiguous `(expert, offset, len)` runs of active experts.
+pub struct ExpertGroups {
+    pub tok_idx: Tensor,
+    pub inv: Tensor,
+    pub segments: Vec<(usize, usize, usize)>,
+}
+
+/// Build the permutation from compact `[T, K]` device Top-K ids with one
+/// `T*K`-element read and an O(T*K) counting sort (no per-expert uploads).
+pub fn group_by_expert(topk_ids: &Tensor, n_experts: usize) -> Result<ExpertGroups> {
+    let (_t, k) = topk_ids.dims2()?;
+    let ids: Vec<u32> = topk_ids.flatten_all()?.to_vec1()?;
+    let mut counts = vec![0usize; n_experts];
+    for &e in &ids {
+        let e = e as usize;
+        if e >= n_experts {
+            return Err(anyhow!("router chose expert {e} but the layer has {n_experts}"));
+        }
+        counts[e] += 1;
+    }
+    let mut offsets = vec![0usize; n_experts];
+    let mut acc = 0usize;
+    for e in 0..n_experts {
+        offsets[e] = acc;
+        acc += counts[e];
+    }
+    let mut cursor = offsets.clone();
+    let mut tok_idx = vec![0u32; ids.len()];
+    let mut inv = vec![0u32; ids.len()];
+    for (pair, &e) in ids.iter().enumerate() {
+        let pos = cursor[e as usize];
+        cursor[e as usize] += 1;
+        tok_idx[pos] = (pair / k) as u32;
+        inv[pair] = pos as u32;
+    }
+    let segments = (0..n_experts)
+        .filter(|&e| counts[e] > 0)
+        .map(|e| (e, offsets[e], counts[e]))
+        .collect();
+    let dev = topk_ids.device();
+    let n = ids.len();
+    Ok(ExpertGroups {
+        tok_idx: Tensor::from_vec(tok_idx, n, dev)?,
+        inv: Tensor::from_vec(inv, n, dev)?,
+        segments,
+    })
+}
+
+/// Permute tokens into expert-contiguous order, run `ffn(expert, rows)` once
+/// per active expert over its whole segment (a GEMM, not one GEMV per token),
+/// then un-permute and combine the K expert outputs with their router weights.
 ///
-/// Computes Top-K on-device and executes **only active experts** in batched projections
-/// (never runs inactive experts, regardless of `E`).
+/// Segments for which `on_host(expert, rows)` holds receive their rows from a
+/// single host copy of the permuted activations, and all host results return
+/// to the device in one transfer (one round trip per layer, not per expert).
+fn grouped_combine<F, H>(
+    x_flat: &Tensor,
+    groups: &ExpertGroups,
+    topk_w: &Tensor,
+    on_host: H,
+    mut ffn: F,
+) -> Result<Tensor>
+where
+    F: FnMut(usize, &Tensor) -> Result<Tensor>,
+    H: Fn(usize, usize) -> bool,
+{
+    let (t, k) = topk_w.dims2()?;
+    let h = x_flat.dim(1)?;
+    let dev = x_flat.device();
+    let x_perm = x_flat.index_select(&groups.tok_idx, 0)?;
+    let host_mask: Vec<bool> = groups.segments.iter().map(|&(e, _, len)| !dev.is_cpu() && on_host(e, len)).collect();
+    let x_host = if host_mask.iter().any(|&b| b) { Some(x_perm.to_device(&Device::Cpu)?) } else { None };
+    let mut ys: Vec<Option<Tensor>> = Vec::with_capacity(groups.segments.len());
+    let mut host_ys: Vec<Tensor> = Vec::new();
+    for (&(e, off, len), &host) in groups.segments.iter().zip(&host_mask) {
+        match (&x_host, host) {
+            (Some(xh), true) => {
+                host_ys.push(ffn(e, &xh.narrow(0, off, len)?.contiguous()?)?.to_dtype(DType::F32)?);
+                ys.push(None);
+            }
+            _ => {
+                let seg = x_perm.narrow(0, off, len)?.contiguous()?;
+                ys.push(Some(ffn(e, &seg)?.to_dtype(DType::F32)?.to_device(dev)?));
+            }
+        }
+    }
+    if !host_ys.is_empty() {
+        let back = Tensor::cat(&host_ys, 0)?.to_device(dev)?;
+        let mut off = 0usize;
+        for (y, &(_, _, len)) in ys.iter_mut().zip(&groups.segments) {
+            if y.is_none() {
+                *y = Some(back.narrow(0, off, len)?);
+                off += len;
+            }
+        }
+    }
+    let ys: Vec<Tensor> = ys.into_iter().map(|y| y.ok_or_else(|| anyhow!("missing expert output"))).collect::<Result<_>>()?;
+    let y_perm = if ys.len() == 1 { ys[0].clone() } else { Tensor::cat(&ys, 0)? };
+    let y = y_perm.index_select(&groups.inv, 0)?.reshape((t, k, h))?;
+    Ok(y.broadcast_mul(&topk_w.unsqueeze(2)?)?.sum(1)?)
+}
+
+/// Router logits → softmax → device Top-K, for `x` `[1, T, H]`.
+fn route<F>(x: &Tensor, n_tokens: usize, top_k: usize, norm_topk_prob: bool, router: F) -> Result<(Tensor, Tensor, usize)>
+where
+    F: FnOnce(&Tensor) -> Result<Tensor>,
+{
+    let logits = router(x)?.to_dtype(DType::F32)?;
+    let n_experts = logits.dim(D::Minus1)?;
+    let probs = candle_nn::ops::softmax(&logits.reshape((n_tokens, n_experts))?, D::Minus1)?;
+    let k = top_k.clamp(1, n_experts.max(1));
+    let (ids, w) = device_topk_indices_and_weights(&probs, k, norm_topk_prob)?;
+    Ok((ids, w, n_experts))
+}
+
+/// Execute a strictly sparse Top-K Mixture-of-Experts block on `x` of shape `[1, T, H]`
+/// whose experts are separate named 2D projections (`run_proj(x, name)`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_moe<FProj>(
     x: &Tensor,
@@ -183,44 +446,24 @@ where
 {
     let (b_sz, seq_len, hidden) = x.dims3()?;
     let orig_dtype = x.dtype();
-    let dev = x.device().clone();
     let total_tokens = b_sz * seq_len;
     let x_flat = x.reshape((total_tokens, hidden))?;
 
-    // 1. Router logits [1, T, E] -> on-device softmax + on-device Top-K
-    let router_logits = run_proj(x, router_weight)?
-        .to_dtype(DType::F32)?
-        .reshape((total_tokens, experts.len()))?;
-    let probs = candle_nn::ops::softmax(&router_logits, candle_core::D::Minus1)?;
-    let n_experts = experts.len();
-    let k = top_k.clamp(1, n_experts.max(1));
-    let (topk_ids, topk_w) = device_topk_indices_and_weights(&probs, k, norm_topk_prob)?;
-
-    // 2. Group tokens by active expert and execute ONLY active experts (strictly sparse)
-    let expert_tokens = group_active_experts(&topk_ids, &topk_w, n_experts)?;
-    let mut acc = Tensor::zeros((total_tokens, hidden), DType::F32, &dev)?;
-    for (e_idx, assignments) in expert_tokens.iter().enumerate() {
-        if assignments.is_empty() {
-            continue;
-        }
-        let tok_indices: Vec<u32> = assignments.iter().map(|(t, _)| *t).collect();
-        let tok_weights: Vec<f32> = assignments.iter().map(|(_, w)| *w).collect();
-        let idx_t = Tensor::from_vec(tok_indices, (assignments.len(),), &dev)?;
-        let w_t = Tensor::from_vec(tok_weights, (assignments.len(), 1), &dev)?;
-
-        let x_sel = x_flat.index_select(&idx_t, 0)?.unsqueeze(0)?; // [1, M, H]
-        let expert = &experts[e_idx];
-        let gate = run_proj(&x_sel, &expert.gate_proj)?;
-        let up = run_proj(&x_sel, &expert.up_proj)?;
-        let inter = (apply_act(&gate, act)? * up)?;
-        let down = run_proj(&inter, &expert.down_proj)?
-            .squeeze(0)?
-            .to_dtype(DType::F32)?; // [M, H]
-        let weighted = down.broadcast_mul(&w_t)?;
-        acc = acc.index_add(&idx_t, &weighted, 0)?;
+    let (topk_ids, topk_w, n_experts) =
+        route(x, total_tokens, top_k, norm_topk_prob, |x| run_proj(x, router_weight))?;
+    if n_experts != experts.len() {
+        return Err(anyhow!("router has {n_experts} outputs but {} experts are named", experts.len()));
     }
+    let groups = group_by_expert(&topk_ids, n_experts)?;
+    let mut acc = grouped_combine(&x_flat, &groups, &topk_w, |_, _| false, |e, seg| {
+        let ex = &experts[e];
+        let seg3 = seg.unsqueeze(0)?;
+        let gate = run_proj(&seg3, &ex.gate_proj)?.to_dtype(DType::F32)?;
+        let up = run_proj(&seg3, &ex.up_proj)?.to_dtype(DType::F32)?;
+        let inter = (apply_act(&gate, act)? * up)?;
+        Ok(run_proj(&inter, &ex.down_proj)?.squeeze(0)?)
+    })?;
 
-    // 3. Optional shared expert residual (DeepSeek-V2/V3, Qwen2/3-MoE)
     if let Some(sh) = shared_expert {
         let gate = run_proj(x, &sh.gate_proj)?;
         let up = run_proj(x, &sh.up_proj)?;
@@ -232,21 +475,19 @@ where
     }
 
     let out = acc.reshape((b_sz, seq_len, hidden))?;
-    if out.dtype() != orig_dtype {
-        Ok(out.to_dtype(orig_dtype)?)
-    } else {
-        Ok(out)
-    }
+    Ok(if out.dtype() != orig_dtype { out.to_dtype(orig_dtype)? } else { out })
 }
 
-/// Execute a GGUF 3D-stacked sparse Top-K MoE block (`[E, out, in]`) with
-/// optional sigmoid-gated shared expert (e.g. Qwen1.5-MoE / Qwen2-MoE / Mixtral GGUF).
+/// Execute a stacked-expert (`[E, out, in]`) sparse Top-K MoE block with an
+/// optional (sigmoid-gated) shared expert, e.g. GGUF Qwen-MoE / Mixtral / DeepSeek.
 ///
-/// - **Fast path (CUDA GPU-resident `QTensor`s):** executes `QTensor::indexed_moe_forward`
-///   entirely on GPU — zero host sync, zero inactive experts, zero FP32 dequant, and
-///   100% CUDA-graph capture-safe.
-/// - **Fallback (CPU/Metal/spilled `QTensor`s):** slices ONLY the active experts' raw
-///   quantized bytes into 2D `QMatMul`s — never dequantizing or uploading inactive experts.
+/// - Decode-sized batches on CUDA-resident fused-format experts: three fused
+///   indexed kernels, no host sync (CUDA-graph capture-safe).
+/// - Larger batches, and experts held as split per-expert matrices: tokens are
+///   permuted into expert-contiguous segments and each active expert runs ONE
+///   batched GEMM over its segment. Host-resident experts run on the CPU for
+///   small segments and are uploaded for large ones.
+/// - `mats == None`: dense 3D tensors via `get_weight`, same grouped scheme.
 #[allow(clippy::too_many_arguments)]
 pub fn run_packed_moe<FProj, FWeight>(
     x: &Tensor,
@@ -257,7 +498,8 @@ pub fn run_packed_moe<FProj, FWeight>(
     norm_topk_prob: bool,
     act: HiddenAct,
     local_cache: &mut HashMap<String, Tensor>,
-    quantized_weights: &HashMap<String, QTensor>,
+    mats: Option<(ExpertMats<'_>, ExpertMats<'_>, ExpertMats<'_>)>,
+    opts: MoeExecOpts,
     mut run_proj: FProj,
     mut get_weight: FWeight,
 ) -> Result<Tensor>
@@ -271,87 +513,57 @@ where
     let total_tokens = b_sz * seq_len;
     let x_flat = x.reshape((total_tokens, hidden))?.to_dtype(DType::F32)?;
 
-    let router_logits = run_proj(x, router_weight, local_cache)?.to_dtype(DType::F32)?;
-    let n_experts = router_logits.dim(candle_core::D::Minus1)?;
-    let router_2d = router_logits.reshape((total_tokens, n_experts))?;
-    let probs = candle_nn::ops::softmax(&router_2d, candle_core::D::Minus1)?;
-    let k = top_k.clamp(1, n_experts.max(1));
-    let (topk_ids, topk_w) = device_topk_indices_and_weights(&probs, k, norm_topk_prob)?;
+    let (topk_ids, topk_w, n_experts) =
+        route(x, total_tokens, top_k, norm_topk_prob, |x| run_proj(x, router_weight, local_cache))?;
 
-    let g_qt_opt = quantized_weights.get(&packed.gate_exps);
-    let u_qt_opt = quantized_weights.get(&packed.up_exps);
-    let d_qt_opt = quantized_weights.get(&packed.down_exps);
-
-    let mut acc = if let (Some(g_qt), Some(u_qt), Some(d_qt)) = (g_qt_opt, u_qt_opt, d_qt_opt) {
-        if qtensor_supports_fused_cuda_moe(g_qt)
-            && qtensor_supports_fused_cuda_moe(u_qt)
-            && qtensor_supports_fused_cuda_moe(d_qt)
+    let mut acc = match mats {
+        Some((ExpertMats::Stacked(g), ExpertMats::Stacked(u), ExpertMats::Stacked(d)))
+            if total_tokens < opts.grouped_min_tokens =>
         {
-            // Fused quantized CUDA MoE: zero host sync, zero inactive experts, zero FP32 bloat!
             let x_3d = x_flat.unsqueeze(1)?; // [T, 1, H]
-            let gate = g_qt.indexed_moe_forward(&x_3d, &topk_ids)?; // [T, K, D]
-            let up = u_qt.indexed_moe_forward(&x_3d, &topk_ids)?;   // [T, K, D]
+            let gate = indexed_forward(g, &x_3d, &topk_ids)?; // [T, K, I]
+            let up = indexed_forward(u, &x_3d, &topk_ids)?;
             let inter = (apply_act(&gate, act)? * up)?;
-            let down = d_qt.indexed_moe_forward(&inter, &topk_ids)?; // [T, K, H]
-            down.broadcast_mul(&topk_w.unsqueeze(2)?)?.sum(1)?       // [T, H]
-        } else {
-            // Per-expert quantized byte slicing: touches ONLY the K active experts,
-            // preserving quantized storage with zero full-3D FP32 dequantization!
-            let expert_tokens = group_active_experts(&topk_ids, &topk_w, n_experts)?;
-            let mut acc = Tensor::zeros((total_tokens, hidden), DType::F32, &dev)?;
-            for (e_idx, assignments) in expert_tokens.iter().enumerate() {
-                if assignments.is_empty() {
-                    continue;
-                }
-                let tok_indices: Vec<u32> = assignments.iter().map(|(t, _)| *t).collect();
-                let tok_weights: Vec<f32> = assignments.iter().map(|(_, w)| *w).collect();
-                let idx_t = Tensor::from_vec(tok_indices, (assignments.len(),), &dev)?;
-                let w_t = Tensor::from_vec(tok_weights, (assignments.len(), 1), &dev)?;
-
-                let x_sel = x_flat.index_select(&idx_t, 0)?; // [M, H]
-                let g_qm = slice_qtensor_expert_qmatmul(g_qt, e_idx, &dev)?;
-                let u_qm = slice_qtensor_expert_qmatmul(u_qt, e_idx, &dev)?;
-                let d_qm = slice_qtensor_expert_qmatmul(d_qt, e_idx, &dev)?;
-
-                let gate = g_qm.forward(&x_sel)?;
-                let up = u_qm.forward(&x_sel)?;
-                let inter = (apply_act(&gate, act)? * up)?;
-                let down = d_qm.forward(&inter)?;
-                let weighted = down.broadcast_mul(&w_t)?;
-                acc = acc.index_add(&idx_t, &weighted, 0)?;
-            }
-            acc
+            let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(1)?.max_keepdim(0)? / 128.0)?
+                .maximum(1.0f64)?;
+            let down = indexed_forward(d, &inter.broadcast_div(&scale)?.contiguous()?, &topk_ids)?
+                .broadcast_mul(&scale)?; // [T, K, H]
+            down.broadcast_mul(&topk_w.unsqueeze(2)?)?.sum(1)?
         }
-    } else {
-        // Dense 3D expert tensors (e.g. unquantized safetensors): slice ONLY active experts
-        // on their native device/dtype without inflating all E experts to FP32 on GPU.
-        let gate_3d = get_weight(&packed.gate_exps, local_cache)?;
-        let up_3d = get_weight(&packed.up_exps, local_cache)?;
-        let down_3d = get_weight(&packed.down_exps, local_cache)?;
-        let expert_tokens = group_active_experts(&topk_ids, &topk_w, n_experts)?;
-        let mut acc = Tensor::zeros((total_tokens, hidden), DType::F32, &dev)?;
-        for (e_idx, assignments) in expert_tokens.iter().enumerate() {
-            if assignments.is_empty() {
-                continue;
-            }
-            let tok_indices: Vec<u32> = assignments.iter().map(|(t, _)| *t).collect();
-            let tok_weights: Vec<f32> = assignments.iter().map(|(_, w)| *w).collect();
-            let idx_t = Tensor::from_vec(tok_indices, (assignments.len(),), &dev)?;
-            let w_t = Tensor::from_vec(tok_weights, (assignments.len(), 1), &dev)?;
-
-            let g_w = gate_3d.get(e_idx)?.to_device(&dev)?;
-            let u_w = up_3d.get(e_idx)?.to_device(&dev)?;
-            let d_w = down_3d.get(e_idx)?.to_device(&dev)?;
-            let mm_dt = g_w.dtype();
-            let x_sel = x_flat.index_select(&idx_t, 0)?.to_dtype(mm_dt)?;
-            let gate = x_sel.matmul(&g_w.t()?)?;
-            let up = x_sel.matmul(&u_w.t()?)?;
-            let inter = (apply_act(&gate, act)? * up)?;
-            let down = inter.matmul(&d_w.t()?)?.to_dtype(DType::F32)?;
-            let weighted = down.broadcast_mul(&w_t)?;
-            acc = acc.index_add(&idx_t, &weighted, 0)?;
+        Some((g, u, d)) => {
+            let groups = group_by_expert(&topk_ids, n_experts)?;
+            // An expert runs on the host when its matrices live there and its
+            // segment is too small to be worth uploading.
+            let host_resident = |m: ExpertMats<'_>, e: usize| match m {
+                ExpertMats::Split(v) => v.get(e).is_some_and(|qm| qmatmul_device(qm).is_cpu()),
+                ExpertMats::Stacked(_) => false,
+            };
+            let on_host = |e: usize, rows: usize| {
+                rows < opts.upload_min_rows && host_resident(g, e) && host_resident(u, e) && host_resident(d, e)
+            };
+            grouped_combine(&x_flat, &groups, &topk_w, on_host, |e, seg| {
+                let (gm, um, dm) = (resolve_expert(g, e)?, resolve_expert(u, e)?, resolve_expert(d, e)?);
+                let run_dev = seg.device().clone();
+                let (gm, um, dm) = (place_on(gm, &run_dev)?, place_on(um, &run_dev)?, place_on(dm, &run_dev)?);
+                expert_ffn(&gm, &um, &dm, seg, act)
+            })?
         }
-        acc
+        None => {
+            let gate_3d = get_weight(&packed.gate_exps, local_cache)?;
+            let up_3d = get_weight(&packed.up_exps, local_cache)?;
+            let down_3d = get_weight(&packed.down_exps, local_cache)?;
+            let groups = group_by_expert(&topk_ids, n_experts)?;
+            grouped_combine(&x_flat, &groups, &topk_w, |_, _| false, |e, seg| {
+                let g_w = gate_3d.get(e)?.to_device(&dev)?;
+                let u_w = up_3d.get(e)?.to_device(&dev)?;
+                let d_w = down_3d.get(e)?.to_device(&dev)?;
+                let x_sel = seg.to_dtype(g_w.dtype())?;
+                let gate = x_sel.matmul(&g_w.t()?)?.to_dtype(DType::F32)?;
+                let up = x_sel.matmul(&u_w.t()?)?.to_dtype(DType::F32)?;
+                let inter = apply_act(&gate, act)?.mul(&up)?.to_dtype(d_w.dtype())?;
+                Ok(inter.matmul(&d_w.t()?)?.to_dtype(DType::F32)?)
+            })?
+        }
     };
 
     if let Some(sh) = shared_expert {
@@ -373,11 +585,7 @@ where
     }
 
     let out = acc.reshape((b_sz, seq_len, hidden))?;
-    if out.dtype() != orig_dtype {
-        Ok(out.to_dtype(orig_dtype)?)
-    } else {
-        Ok(out)
-    }
+    Ok(if out.dtype() != orig_dtype { out.to_dtype(orig_dtype)? } else { out })
 }
 
 #[cfg(test)]
@@ -454,5 +662,128 @@ mod tests {
         assert!(v[1].abs() < 1e-4);
         assert!(v[2].abs() < 1e-4);
         assert!((v[3] - 3.523188).abs() < 1e-4, "v={v:?}");
+    }
+
+    /// Stacked-expert MoE (`run_packed_moe`) against a dequantized per-token
+    /// reference, for split (host) experts and - on a GPU - for the fused
+    /// decode path and the permuted grouped-GEMM path.
+    struct PackedCase {
+        x: Tensor,      // [1, T, H]
+        router: Tensor, // [E, H]
+        g: QTensor,
+        u: QTensor,
+        d: QTensor,
+        want: Tensor, // [T, H]
+    }
+
+    fn packed_case(dt: GgmlDType, t: usize) -> PackedCase {
+        let dev = Device::Cpu;
+        let (e, h, i, k) = (6usize, 256usize, 512usize, 2usize);
+        let x = Tensor::randn(0f32, 1.0, (1, t, h), &dev).unwrap();
+        let router = Tensor::randn(0f32, 1.0, (e, h), &dev).unwrap();
+        let g = QTensor::quantize(&Tensor::randn(0f32, 0.2, (e, i, h), &dev).unwrap(), dt).unwrap();
+        let u = QTensor::quantize(&Tensor::randn(0f32, 0.2, (e, i, h), &dev).unwrap(), dt).unwrap();
+        let d = QTensor::quantize(&Tensor::randn(0f32, 0.2, (e, h, i), &dev).unwrap(), dt).unwrap();
+        let (gd, ud, dd) = (g.dequantize(&dev).unwrap(), u.dequantize(&dev).unwrap(), d.dequantize(&dev).unwrap());
+        let xf = x.squeeze(0).unwrap();
+        let probs = candle_nn::ops::softmax(&xf.matmul(&router.t().unwrap()).unwrap(), D::Minus1).unwrap();
+        let pv: Vec<Vec<f32>> = probs.to_vec2().unwrap();
+        let mut rows = Vec::new();
+        for (ti, p) in pv.iter().enumerate() {
+            let mut order: Vec<usize> = (0..e).collect();
+            order.sort_by(|a, b| p[*b].total_cmp(&p[*a]));
+            let sel = &order[..k];
+            let norm: f32 = sel.iter().map(|&j| p[j]).sum();
+            let xt = xf.get(ti).unwrap().unsqueeze(0).unwrap();
+            let mut acc = Tensor::zeros((1, h), DType::F32, &dev).unwrap();
+            for &j in sel {
+                let gate = xt.matmul(&gd.get(j).unwrap().t().unwrap()).unwrap();
+                let up = xt.matmul(&ud.get(j).unwrap().t().unwrap()).unwrap();
+                let inter = (candle_nn::ops::silu(&gate).unwrap() * up).unwrap();
+                let y = inter.matmul(&dd.get(j).unwrap().t().unwrap()).unwrap();
+                acc = (acc + (y * (p[j] / norm) as f64).unwrap()).unwrap();
+            }
+            rows.push(acc);
+        }
+        let want = Tensor::cat(&rows, 0).unwrap();
+        PackedCase { x, router, g, u, d, want }
+    }
+
+    fn run_case(c: &PackedCase, dev: &Device, mats: (ExpertMats<'_>, ExpertMats<'_>, ExpertMats<'_>), opts: MoeExecOpts) -> Tensor {
+        let packed = PackedMoeExperts { gate_exps: "g".into(), up_exps: "u".into(), down_exps: "d".into(), shared_expert_gate: None };
+        let router = c.router.to_device(dev).unwrap();
+        let mut lc = HashMap::new();
+        run_packed_moe(
+            &c.x.to_device(dev).unwrap(),
+            "router",
+            &packed,
+            None,
+            2,
+            true,
+            HiddenAct::SiLU,
+            &mut lc,
+            Some(mats),
+            opts,
+            |x, _, _| {
+                let (b, m, hh) = x.dims3()?;
+                Ok(x.reshape((b * m, hh))?.matmul(&router.t()?)?.reshape((b, m, router.dim(0)?))?)
+            },
+            |name, _| Err(anyhow!("unexpected weight {name}")),
+        )
+        .unwrap()
+        .squeeze(0)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+    }
+
+    fn assert_close(got: &Tensor, want: &Tensor, what: &str) {
+        let scale: f32 = want.abs().unwrap().max_all().unwrap().to_scalar().unwrap();
+        let diff: f32 = (got - want).unwrap().abs().unwrap().max_all().unwrap().to_scalar().unwrap();
+        // Quantized-activation paths (MMQ q8_1, CPU int8) bound the error.
+        assert!(diff <= 0.05 * scale.max(1e-3), "{what}: max diff {diff} vs scale {scale}");
+    }
+
+    #[test]
+    fn packed_split_experts_match_reference_on_cpu() {
+        for dt in [GgmlDType::Q8_0, GgmlDType::Q5_0, GgmlDType::Q4_1] {
+            let c = packed_case(dt, 7);
+            let (gs, us, ds) = (
+                split_stacked_experts(&c.g).unwrap(),
+                split_stacked_experts(&c.u).unwrap(),
+                split_stacked_experts(&c.d).unwrap(),
+            );
+            let mats = (ExpertMats::Split(&gs), ExpertMats::Split(&us), ExpertMats::Split(&ds));
+            let got = run_case(&c, &Device::Cpu, mats, MoeExecOpts::default());
+            assert_close(&got, &c.want, &format!("split {dt:?}"));
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn packed_stacked_fused_and_grouped_match_reference_on_cuda() {
+        let Ok(gpu) = Device::new_cuda(0) else { return };
+        let up = |q: &QTensor| QTensor::new(QStorage::from_data(q.data().unwrap(), &gpu, q.dtype()).unwrap(), q.shape().clone()).unwrap();
+        for dt in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q5_1, GgmlDType::Q4_0, GgmlDType::Q8_0] {
+            let c = packed_case(dt, 9);
+            let (g, u, d) = (up(&c.g), up(&c.u), up(&c.d));
+            assert!(qtensor_supports_fused_cuda_moe(&g));
+            let mats = (ExpertMats::Stacked(&g), ExpertMats::Stacked(&u), ExpertMats::Stacked(&d));
+            let fused = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1000, upload_min_rows: 1 });
+            assert_close(&fused, &c.want, &format!("fused {dt:?}"));
+            let grouped = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1, upload_min_rows: 1 });
+            assert_close(&grouped, &c.want, &format!("grouped {dt:?}"));
+            // Host-split experts driven from GPU activations (uploaded per use).
+            let (gs, us, ds) = (
+                split_stacked_experts(&c.g).unwrap(),
+                split_stacked_experts(&c.u).unwrap(),
+                split_stacked_experts(&c.d).unwrap(),
+            );
+            let host = (ExpertMats::Split(&gs), ExpertMats::Split(&us), ExpertMats::Split(&ds));
+            for upload_min_rows in [1, 1000] {
+                let got = run_case(&c, &gpu, host, MoeExecOpts { grouped_min_tokens: 1, upload_min_rows });
+                assert_close(&got, &c.want, &format!("host-split {dt:?} upload_min_rows={upload_min_rows}"));
+            }
+        }
     }
 }
