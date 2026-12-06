@@ -20,6 +20,11 @@ jobs:
         run: cargo test --workspace --exclude llm-py -j 2
       - name: Check Vulkan feature build
         run: cargo check -p llm-kernel -p llm-core -p llm-cli --features vulkan -j 2
+      - name: Vulkan quantized matmul kernels on lavapipe (software Vulkan)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mesa-vulkan-drivers
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          LLM_REQUIRE_VULKAN=1 cargo test -p llm-kernel --features vulkan --lib vulkan -j 2 -- --nocapture
       - name: Check release CLI build
         run: cargo build --release -p llm-cli --bin llm -j 2
 

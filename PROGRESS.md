@@ -1,5 +1,57 @@
 # Progress
 
+## Vulkan: resident quantized weights + WGSL GEMV/GEMM (#14), 2026-12-07
+
+`LLM_FORCE_VULKAN=1` (CPU-device CandleBackend + wgpu context). Every MatMul
+weight is uploaded ONCE at load into a persistent storage buffer in its GGUF
+block format (F16 for dense/AWQ/GPTQ/unsupported quants); only activations
+move per call. Before this the Vulkan path re-uploaded each weight as F32 on
+every matmul (dense Qwen2-0.5B could not finish 16 tokens in 10 minutes).
+Greedy tokens identical to CPU on every model below.
+
+| RTX 2000 Ada, decode / prefill tok/s | CPU | Vulkan (#14) | llama.cpp Vulkan |
+|---|---|---|---|
+| Qwen2.5-0.5B Q4_K_M | 36.6 / 124 | 52-58 / 186-201 | |
+| Qwen2-0.5B dense HF (F16 resident) | 15.4 / 135 | 62.5 / 271 | |
+| Gemma-4-E2B Q4_0 | 11.5 / 16 | 22.9 / 28 | |
+| Qwen3-4B Q4_K_M | 7.45 / 4.9 | 17.8 / 72 (573-tok) | 55.4 / 2021 (pp512) |
+| Qwen3-4B Q4_K_M, AMD 780M iGPU (RADV) | | 7.9 / 25 | 19.7 / 432 |
+
+- Kernels (`llm-kernel/src/vulkan_quant.rs`): WGSL decoders for F16, Q8_0,
+  Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K split as `prep(row, chunk)` (block
+  scales once) + `quad(blk, q)` (4 elements from whole-word reads, coalesced
+  across lanes). GEMV (m <= 8 one pipeline per m via override constant;
+  m <= 16 in 8-row z-blocks), 64x64 GEMM (k-major vec4 tiles, conflict-free),
+  128x128 GEMM (8x8 per thread, BK=16, m >= 128). All tiles fit WebGPU's
+  16 KiB workgroup minimum. Microbench (9728x2560): Q4_K GEMV 0.37 -> 0.26
+  ms, GEMM 0.07 -> 2.6 TFLOP/s; lm_head GEMV 30.8 -> 2.0 ms.
+  Thresholds: `LLM_VULKAN_GEMV_MAX_M` (16), `LLM_VULKAN_GEMM128_MIN_M` (128).
+- MatMuls reading the same input (Q/K/V, gate/up) run as one submit + one
+  readback (`VulkanContext::matmul_weights`, grouping in
+  `vulkan_matmul_groups`): 0.5B decode 42 -> 58 tok/s.
+- Load warms every pipeline and touches every weight buffer once: the
+  driver's first-dispatch residency cost (~14x a warm GEMV) had landed in the
+  first prefill (Qwen3-4B 13-token TTFT 783 -> 310 ms).
+- Removed the per-op Vulkan rmsnorm/silu round trips (each cost ~80 us for
+  microseconds of CPU work) AND they were wrong: the old `vulkan_rmsnorm`
+  produced garbage on Qwen3 (per-head q/k norms); Qwen3-4B output was
+  `[1124, 1124, 15, ...]` on the old Vulkan path, correct now.
+- Tests: all 9 formats x m in {1,3,8,13,70,200} (every kernel, ragged tiles)
+  vs candle dequantize+matmul, batched == single calls; pass on NVIDIA,
+  AMD RADV, and llvmpipe. CI runs them on lavapipe (`LLM_REQUIRE_VULKAN=1`
+  makes a missing adapter fail instead of skip). Grouping rule unit test.
+- Gap to llama.cpp Vulkan (3x decode, ~25x prefill on 4B) is architectural:
+  it keeps the whole graph on the GPU (KV cache, attention, one submit per
+  token, coopmat fp16 GEMM), while this path still syncs per matmul group
+  (~80 us each, ~145 per token) and runs attention on the host. Next step
+  for Vulkan: device-resident activations + KV cache + attention/norm/rope
+  WGSL so a layer (or the whole step) is one submit.
+- Found, not fixed (CPU path, also hits Vulkan): long-context decode
+  collapses (Qwen3-4B 7.45 -> 3.2 tok/s CPU at 575 ctx; attention 193 ms /
+  token). The decode-step K/V append does `Tensor::cat(history, new)
+  .contiguous()` (a full history copy per layer per token) and attention runs
+  per sequence on the host.
+
 ## MoE: token permutation + grouped expert GEMM, budgeted GGUF offload (#13), 2026-12-07
 
 Qwen1.5-MoE-A2.7B Q4_K_S GGUF (8.7 GB, 60 experts top-4, RTX 2000 Ada 8 GB):

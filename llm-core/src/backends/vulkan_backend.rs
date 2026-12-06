@@ -91,9 +91,12 @@ impl LlmBackend for VulkanBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Candle Tensor <-> Vulkan WGSL compute bridges
+// Candle Tensor <-> Vulkan WGSL compute bridges (per-call upload/readback;
+// the serving path uses resident weights via `VulkanContext::matmul_weight`,
+// these remain as tested references for the standalone kernels).
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Execute `A [..., K] @ B [K, N] -> [..., N]` on the Vulkan GPU.
 pub(crate) fn vulkan_matmul(vk: &VulkanContext, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     let orig_dtype = a.dtype();
@@ -122,6 +125,7 @@ pub(crate) fn vulkan_matmul(vk: &VulkanContext, a: &Tensor, b: &Tensor) -> Resul
     }
 }
 
+#[cfg(test)]
 /// Execute row-wise RMSNorm on the Vulkan GPU.
 pub(crate) fn vulkan_rmsnorm(
     vk: &VulkanContext,
@@ -149,6 +153,7 @@ pub(crate) fn vulkan_rmsnorm(
     }
 }
 
+#[cfg(test)]
 /// Execute element-wise SiLU on the Vulkan GPU.
 pub(crate) fn vulkan_silu(vk: &VulkanContext, x: &Tensor) -> Result<Tensor> {
     let orig_dtype = x.dtype();

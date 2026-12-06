@@ -889,6 +889,82 @@ impl CandleBackend {
     /// `need_blocks` pages. Called BEFORE CUDA graph capture/replay so no pool
     /// reallocation can happen inside a captured graph. Returns the current pool
     /// generation counter.
+    /// Vulkan: upload every MatMul weight once into a persistent device
+    /// buffer - GGUF blocks verbatim where a WGSL decoder exists, F16
+    /// otherwise (dense checkpoints, other quant formats). Weights that
+    /// cannot be uploaded (shape, device limits) are listed and stay on the
+    /// CPU path.
+    fn upload_vulkan_weights(&mut self) -> Result<()> {
+        let Some(vk) = self.vulkan.clone() else { return Ok(()) };
+        let Some(g) = self.graph.as_ref() else { return Ok(()) };
+        let names: std::collections::BTreeSet<String> = g
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Operator::MatMul { weight, .. } => Some(weight.clone()),
+                _ => None,
+            })
+            .collect();
+        let upload_f16 = |name: &str, t: &Tensor| -> Result<()> {
+            let (n, k) = t.dims2()?;
+            let halves: Vec<half::f16> = t.to_device(&Device::Cpu)?.to_dtype(DType::F16)?.flatten_all()?.to_vec1()?;
+            let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_bits().to_le_bytes()).collect();
+            vk.upload_weight(name, llm_kernel::VkWeightFormat::F16, &bytes, n, k)
+        };
+        let (mut native, mut as_f16) = (0usize, 0usize);
+        let mut failed: Vec<String> = Vec::new();
+        let t0 = std::time::Instant::now();
+        for name in &names {
+            let qm = self.qmatmul_cache.lock().get(name).cloned();
+            let res: Result<bool> = match qm {
+                Some(QMatMul::QTensor(qt)) => {
+                    let (n, k) = qt.shape().dims2()?;
+                    match llm_kernel::VkWeightFormat::from_ggml(qt.dtype()).filter(|f| k % f.block().0 == 0) {
+                        Some(fmt) => vk.upload_weight(name, fmt, &qt.data()?, n, k).map(|_| true),
+                        None => upload_f16(name, &qt.dequantize(&Device::Cpu)?).map(|_| false),
+                    }
+                }
+                Some(QMatMul::Tensor(t)) | Some(QMatMul::TensorF16(t)) => upload_f16(name, &t).map(|_| false),
+                None => {
+                    let mut lc = HashMap::new();
+                    match self.get_weight(name, &mut lc) {
+                        Ok(w) => {
+                            let w = if self.pretransposed_matmul_weights.contains(name) { w.t()? } else { w };
+                            upload_f16(name, &w).map(|_| false)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match res {
+                Ok(true) => native += 1,
+                Ok(false) => as_f16 += 1,
+                Err(e) => failed.push(format!("{name} ({e})")),
+            }
+        }
+        for fmt in vk.resident_formats() {
+            vk.warm_pipelines(fmt);
+        }
+        // First dispatch on a fresh buffer pays the driver's residency cost
+        // (measured ~14x a warm GEMV); take it here, not in the first prefill.
+        for name in &names {
+            if let Some((_, k)) = vk.weight_shape(name) {
+                vk.matmul_weight(name, &vec![0f32; k], 1)?;
+            }
+        }
+        println!(
+            "  [vulkan] {} matmul weights resident on '{}' ({:.2} GiB, {native} in GGUF block format, {as_f16} as F16) in {:.1}s",
+            native + as_f16,
+            vk.info.name,
+            vk.weight_bytes() as f64 / (1u64 << 30) as f64,
+            t0.elapsed().as_secs_f64()
+        );
+        if !failed.is_empty() {
+            println!("  [vulkan] {} matmul weight(s) stay on the CPU: {}", failed.len(), failed.join(", "));
+        }
+        Ok(())
+    }
+
     /// Whether `name`'s weights live on the accelerator (no host copy when
     /// used). Names this backend does not hold count as resident.
     fn weight_on_device(&self, name: &str) -> bool {
@@ -3356,6 +3432,8 @@ impl LlmBackend for CandleBackend {
             }
         }
 
+        self.upload_vulkan_weights()?;
+
         // Model-agnostic CUDA graph eligibility: decided AFTER weight loading/dequant
         // purely from op structure and weight device placement (zero model-name checks).
         let (main_embed_on_gpu, ple_on_gpu) = if let Some(ref g) = self.graph {
@@ -3737,6 +3815,13 @@ impl LlmBackend for CandleBackend {
             .iter()
             .any(|o| matches!(o, Operator::Aten { .. }));
 
+        // Vulkan: resident-weight MatMuls reading the same input (Q/K/V,
+        // gate/up) run as one device submit; the leader op computes them all.
+        let vk_followers: HashMap<usize, Vec<usize>> = match self.vulkan.as_ref() {
+            Some(vk) => vulkan_matmul_groups(&graph.ops, |w| vk.has_weight(w)),
+            None => HashMap::new(),
+        };
+
         // Shared op-range runner used by eager prefill/decode, whole-graph CUDA capture,
         // and piecewise/segmented CUDA capture.
         let mut run_op_range = |ctx: &mut ExecContext,
@@ -3766,6 +3851,7 @@ impl LlmBackend for CandleBackend {
             let mut audio_segs: Vec<crate::backends::multimodal::SeqMedia> = Vec::new();
             let mut media_spans: Vec<(usize, usize)> = Vec::new();
             let mut cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)> = HashMap::new();
+            let mut vk_pending: HashMap<usize, Tensor> = HashMap::new();
 
         // Execute operators sequentially over `op_range`
         for idx in op_range {
@@ -3821,11 +3907,9 @@ impl LlmBackend for CandleBackend {
                             w
                         }
                     };
-                    let out = if let Some(ref vk) = self.vulkan {
-                        crate::backends::vulkan_backend::vulkan_rmsnorm(vk, &in_t, &w_t, *eps)?
-                    } else {
-                        RmsNorm::new(w_t, *eps as f64, false).forward(&in_t)?
-                    };
+                    // Vulkan keeps norms on the host: a per-op device round
+                    // trip (~80 us) costs far more than a row norm on the CPU.
+                    let out = RmsNorm::new(w_t, *eps as f64, false).forward(&in_t)?;
                     ctx.insert(output.clone(), out);
                 }
                 Operator::MatMul { input, weight, bias, output } => {
@@ -3845,8 +3929,46 @@ impl LlmBackend for CandleBackend {
                         in_t = in_t.index_select(&idx_t, 1)?.contiguous()?;
                     }
                     let qmatmul_opt = compiled_qmatmul.get(idx).and_then(|o| o.as_ref());
+                    // Vulkan: weight resident in device memory (uploaded once
+                    // at load in its storage format); only activations move.
+                    let vk_resident = self.vulkan.as_ref().filter(|vk| vk.has_weight(weight));
 
-                    let out = if let Some(qmatmul) = qmatmul_opt {
+                    let out = if let Some(t) = vk_pending.remove(&idx) {
+                        t
+                    } else if let Some(vk) = vk_resident {
+                        let k = *in_t.dims().last().ok_or_else(|| anyhow!("matmul {weight}: scalar input"))?;
+                        let m = in_t.elem_count() / k.max(1);
+                        let group: Vec<usize> =
+                            std::iter::once(idx).chain(vk_followers.get(&idx).into_iter().flatten().copied()).collect();
+                        let mut names: Vec<&str> = Vec::with_capacity(group.len());
+                        for &j in &group {
+                            let Operator::MatMul { weight: wj, .. } = &graph.ops[j] else {
+                                return Err(anyhow!("vulkan matmul group: op {j} is not a MatMul"));
+                            };
+                            let (_, wk) = vk.weight_shape(wj).ok_or_else(|| anyhow!("vulkan weight {wj} vanished"))?;
+                            if wk != k {
+                                return Err(anyhow!("matmul {wj}: input dim {k} != weight in-features {wk}"));
+                            }
+                            names.push(wj);
+                        }
+                        let xs: Vec<f32> = in_t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                        let ys = vk.matmul_weights(&names, &xs, m)?;
+                        let mut lead = None;
+                        for ((&j, name), y) in group.iter().zip(&names).zip(ys) {
+                            let (n, _) = vk.weight_shape(name).ok_or_else(|| anyhow!("vulkan weight {name} vanished"))?;
+                            let mut dims = in_t.dims().to_vec();
+                            if let Some(last) = dims.last_mut() {
+                                *last = n;
+                            }
+                            let t = Tensor::from_vec(y, dims, in_t.device())?;
+                            if j == idx {
+                                lead = Some(t);
+                            } else {
+                                vk_pending.insert(j, t);
+                            }
+                        }
+                        lead.ok_or_else(|| anyhow!("vulkan matmul group lost its leader {weight}"))?
+                    } else if let Some(qmatmul) = qmatmul_opt {
                         let in_t_f32 = if in_t.dtype() != DType::F32 {
                             in_t.to_dtype(DType::F32)?
                         } else {
@@ -3954,9 +4076,7 @@ impl LlmBackend for CandleBackend {
                         };
 
                         let rank_in = in_t_aligned.rank();
-                        let res = if let Some(ref vk) = self.vulkan {
-                            crate::backends::vulkan_backend::vulkan_matmul(vk, &in_t_aligned, &w_t_final)?
-                        } else if rank_in == 3 {
+                        let res = if rank_in == 3 {
                             let (b, m, k) = in_t_aligned.dims3()?;
                             let in_t_2d = in_t_aligned.reshape((b * m, k))?;
                             let res_2d = in_t_2d.matmul(&w_t_final)?;
@@ -4521,13 +4641,7 @@ impl LlmBackend for CandleBackend {
                 Operator::Activation { input, output, act } => {
                     let in_t = ctx.get(input)?;
                     let out = match act {
-                        HiddenAct::SiLU => {
-                            if let Some(ref vk) = self.vulkan {
-                                crate::backends::vulkan_backend::vulkan_silu(vk, &in_t)?
-                            } else {
-                                candle_nn::ops::silu(&in_t)?
-                            }
-                        }
+                        HiddenAct::SiLU => candle_nn::ops::silu(&in_t)?,
                         HiddenAct::GeLU => in_t.gelu()?,
                         HiddenAct::ReLU2 => in_t.relu()?.sqr()?,
                     };
@@ -5608,10 +5722,67 @@ fn silent_wav_16k(samples: u32) -> Vec<u8> {
     w
 }
 
+/// Groups of resident-weight `MatMul`s that read the same input, for one
+/// batched Vulkan submit: leader op index -> follower op indices. A follower
+/// must come before anything rewrites the shared input, and logits
+/// projections (whose input is sliced per sequence first) never join a group.
+fn vulkan_matmul_groups(ops: &[Operator], resident: impl Fn(&str) -> bool) -> HashMap<usize, Vec<usize>> {
+    const WINDOW: usize = 16;
+    let is_logits = |o: &str| o == "logits" || o == "raw_logits";
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut taken = vec![false; ops.len()];
+    for (i, op) in ops.iter().enumerate() {
+        let Operator::MatMul { input, weight, output, .. } = op else { continue };
+        if taken[i] || is_logits(output) || !resident(weight) {
+            continue;
+        }
+        let mut followers = Vec::new();
+        for (j, later) in ops.iter().enumerate().skip(i + 1).take(WINDOW) {
+            if followers.len() + 1 >= llm_kernel::VK_MATMUL_MAX_BATCH {
+                break;
+            }
+            if let Operator::MatMul { input: ij, weight: wj, output: oj, .. } = later {
+                if ij == input && !taken[j] && !is_logits(oj) && resident(wj) {
+                    followers.push(j);
+                    taken[j] = true;
+                }
+            }
+            if later.output_names().iter().any(|o| o == input) {
+                break;
+            }
+        }
+        if !followers.is_empty() {
+            groups.insert(i, followers);
+        }
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use candle_core::{Tensor, Device};
+
+    #[test]
+    fn vulkan_matmul_groups_share_input_until_rewritten() {
+        let mm = |i: &str, w: &str, o: &str| Operator::MatMul { input: i.into(), weight: w.into(), bias: None, output: o.into() };
+        let norm = |i: &str, o: &str| Operator::RMSNorm { input: i.into(), weight: "nw".into(), output: o.into(), eps: 1e-6 };
+        let ops = vec![
+            norm("x", "h"),
+            mm("h", "q", "q_out"),
+            mm("h", "k", "k_out"),
+            mm("h", "cpu_only", "c_out"),
+            mm("h", "v", "v_out"),
+            norm("q_out", "h"), // rewrites `h`: later readers see a new tensor
+            mm("h", "gate", "g_out"),
+            mm("h", "up", "u_out"),
+            mm("h", "lm", "logits"),
+        ];
+        let g = vulkan_matmul_groups(&ops, |w| w != "cpu_only");
+        assert_eq!(g.get(&1), Some(&vec![2, 4]));
+        assert_eq!(g.get(&6), Some(&vec![7]));
+        assert_eq!(g.len(), 2, "{g:?}");
+    }
 
     #[test]
     fn test_hadamard_orthogonal() {

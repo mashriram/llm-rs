@@ -74,5 +74,7 @@ pub mod ssm_conv;
 pub mod moe;
 pub mod ssm_pool;
 pub mod vulkan;
+pub mod vulkan_quant;
 
-pub use vulkan::{VulkanContext, VulkanDeviceInfo};
+pub use vulkan::{VulkanContext, VulkanDeviceInfo, VK_MATMUL_MAX_BATCH};
+pub use vulkan_quant::VkWeightFormat;

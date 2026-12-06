@@ -133,6 +133,52 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d: u32,
     }
 
+    use crate::vulkan_quant::{shader_source, VkWeightFormat, GEMV_MAX_M};
+    use std::collections::HashMap;
+
+    /// A weight resident in device memory in its storage format.
+    struct VkWeight {
+        buf: wgpu::Buffer,
+        fmt: VkWeightFormat,
+        n: usize,
+        k: usize,
+    }
+
+    /// Grow-only per-call buffers (activations in, results out, readback).
+    fn env_usize(key: &str, default: usize) -> usize {
+        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+
+    /// Matmul kernel for a given activation row count.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(crate) enum QKernel {
+        /// GEMV over `M` rows per dispatch z-block.
+        Gemv(u32),
+        Gemm64,
+        Gemm128,
+    }
+
+    /// Most weights one [`VulkanContext::matmul_weights`] call accepts.
+    pub const MAX_BATCH: usize = 8;
+
+    struct Scratch {
+        uni: wgpu::Buffer,
+        x: wgpu::Buffer,
+        y: wgpu::Buffer,
+        staging: wgpu::Buffer,
+        x_cap: u64,
+        y_cap: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+    struct QParams {
+        n: u32,
+        k: u32,
+        m: u32,
+        row_bytes: u32,
+    }
+
     pub struct VulkanContext {
         pub info: VulkanDeviceInfo,
         device: wgpu::Device,
@@ -141,6 +187,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rmsnorm_pipeline: wgpu::ComputePipeline,
         silu_pipeline: wgpu::ComputePipeline,
         softmax_pipeline: wgpu::ComputePipeline,
+        weights: parking_lot::RwLock<HashMap<String, VkWeight>>,
+        weight_bytes: std::sync::atomic::AtomicU64,
+        /// (format, is_gemm) -> pipeline, compiled on first use.
+        qpipelines: parking_lot::Mutex<HashMap<(VkWeightFormat, QKernel), wgpu::ComputePipeline>>,
+        scratch: parking_lot::Mutex<Option<Scratch>>,
+        max_binding: u64,
+        /// Largest m run as blocked GEMV (`LLM_VULKAN_GEMV_MAX_M`); above it, tiled GEMM.
+        gemv_max_m: usize,
+        /// Smallest m using the 128x128 GEMM tile (`LLM_VULKAN_GEMM128_MIN_M`).
+        gemm128_min_m: usize,
     }
 
     fn run_sync<F: std::future::Future>(fut: F) -> F::Output {
@@ -189,8 +245,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }))
             .map_err(|e| anyhow!("No Vulkan GPU adapter found: {e:?}"))?;
             let adapter_info = adapter.get_info();
+            // The adapter's real limits (WebGPU defaults cap a storage
+            // binding at 128 MiB, smaller than many embedding/lm_head tensors).
+            let limits = adapter.limits();
+            let max_binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
             let (device, queue) = run_sync(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("llm-rs-vulkan"),
+                required_limits: limits,
                 ..Default::default()
             }))
             .map_err(|e| anyhow!("Failed to create Vulkan device: {e}"))?;
@@ -227,7 +288,249 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 rmsnorm_pipeline,
                 silu_pipeline,
                 softmax_pipeline,
+                weights: parking_lot::RwLock::new(HashMap::new()),
+                weight_bytes: std::sync::atomic::AtomicU64::new(0),
+                qpipelines: parking_lot::Mutex::new(HashMap::new()),
+                scratch: parking_lot::Mutex::new(None),
+                max_binding,
+                gemv_max_m: env_usize("LLM_VULKAN_GEMV_MAX_M", 16),
+                gemm128_min_m: env_usize("LLM_VULKAN_GEMM128_MIN_M", 128),
             })
+        }
+
+        /// Upload weight `name` (`[n, k]`, rows of `fmt` blocks in `bytes`)
+        /// into a persistent device buffer. Called once at load; matmuls then
+        /// move only activations.
+        pub fn upload_weight(&self, name: &str, fmt: VkWeightFormat, bytes: &[u8], n: usize, k: usize) -> Result<()> {
+            let (be, _) = fmt.block();
+            if k % be != 0 {
+                return Err(anyhow!("vulkan weight {name}: k={k} not a multiple of the {fmt:?} block ({be})"));
+            }
+            let need = fmt.row_bytes(k) * n;
+            if bytes.len() < need {
+                return Err(anyhow!("vulkan weight {name}: {} bytes < {need} for [{n}, {k}] {fmt:?}", bytes.len()));
+            }
+            // One spare word: unaligned shader reads load the following word.
+            let padded = (need + 4).next_multiple_of(4) as u64;
+            if padded > self.max_binding {
+                return Err(anyhow!(
+                    "vulkan weight {name}: {padded} bytes exceeds the device's {} byte storage binding limit",
+                    self.max_binding
+                ));
+            }
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(name),
+                size: padded,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: true,
+            });
+            {
+                let mut view = buf.slice(..).get_mapped_range_mut();
+                view[..need].copy_from_slice(&bytes[..need]);
+            }
+            buf.unmap();
+            self.weight_bytes.fetch_add(padded, std::sync::atomic::Ordering::Relaxed);
+            self.weights.write().insert(name.to_string(), VkWeight { buf, fmt, n, k });
+            Ok(())
+        }
+
+        /// Whether `name` is resident on the device.
+        pub fn has_weight(&self, name: &str) -> bool {
+            self.weights.read().contains_key(name)
+        }
+
+        /// Bytes of device memory held by resident weights.
+        pub fn weight_bytes(&self) -> u64 {
+            self.weight_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// `[n, k]` of resident weight `name`.
+        pub fn weight_shape(&self, name: &str) -> Option<(usize, usize)> {
+            self.weights.read().get(name).map(|w| (w.n, w.k))
+        }
+
+        fn qpipeline(&self, fmt: VkWeightFormat, kernel: QKernel) -> wgpu::ComputePipeline {
+            let mut c = self.qpipelines.lock();
+            c.entry((fmt, kernel))
+                .or_insert_with(|| {
+                    let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("qmatmul"),
+                        source: wgpu::ShaderSource::Wgsl(shader_source(fmt).into()),
+                    });
+                    let (entry, m) = match kernel {
+                        QKernel::Gemv(m) => ("gemv", m),
+                        QKernel::Gemm64 => ("gemm", 1),
+                        QKernel::Gemm128 => ("gemm128", 1),
+                    };
+                    self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("qmatmul"),
+                        layout: None,
+                        module: &shader,
+                        entry_point: Some(entry),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[("M", f64::from(m))],
+                            ..Default::default()
+                        },
+                        cache: None,
+                    })
+                })
+                .clone()
+        }
+
+        pub(crate) fn kernel_for(&self, m: usize) -> QKernel {
+            if m <= GEMV_MAX_M {
+                QKernel::Gemv(m as u32)
+            } else if m <= self.gemv_max_m {
+                QKernel::Gemv(GEMV_MAX_M as u32)
+            } else if m < self.gemm128_min_m {
+                QKernel::Gemm64
+            } else {
+                QKernel::Gemm128
+            }
+        }
+
+        /// `y [m, n] = x [m, k] @ W^T` for resident weight `name`: GEMV for
+        /// up to `GEMV_MAX_M` rows, tiled GEMM above.
+        pub fn matmul_weight(&self, name: &str, x: &[f32], m: usize) -> Result<Vec<f32>> {
+            let mut out = self.matmul_weights(&[name], x, m)?;
+            out.pop().ok_or_else(|| anyhow!("vulkan matmul {name}: no output"))
+        }
+
+        /// [`Self::matmul_weight`] for several resident weights sharing the
+        /// same input (e.g. Q/K/V, gate/up): one upload of `x`, one dispatch
+        /// per weight, one submit and one readback for all outputs.
+        pub fn matmul_weights(&self, names: &[&str], x: &[f32], m: usize) -> Result<Vec<Vec<f32>>> {
+            const ALIGN: u64 = 256; // >= every device's storage/uniform offset alignment
+            if names.is_empty() || names.len() > MAX_BATCH {
+                return Err(anyhow!("vulkan matmul batch of {} weights (1..={MAX_BATCH})", names.len()));
+            }
+            let ws = self.weights.read();
+            let mut plan = Vec::with_capacity(names.len());
+            let mut y_total = 0u64;
+            for &name in names {
+                let w = ws.get(name).ok_or_else(|| anyhow!("vulkan weight {name} is not resident"))?;
+                if m == 0 || x.len() != m * w.k {
+                    return Err(anyhow!("vulkan matmul {name}: x has {} values, expected {m} x {}", x.len(), w.k));
+                }
+                let bytes = (m * w.n * 4) as u64;
+                if bytes > self.max_binding {
+                    return Err(anyhow!("vulkan matmul {name}: {m} rows exceed the device binding limit"));
+                }
+                plan.push((w, y_total, bytes));
+                y_total = (y_total + bytes).next_multiple_of(ALIGN);
+            }
+            let x_bytes = (x.len() * 4) as u64;
+            if x_bytes > self.max_binding {
+                return Err(anyhow!("vulkan matmul: {m} input rows exceed the device binding limit"));
+            }
+            let kernel = self.kernel_for(m);
+            let mut sguard = self.scratch.lock();
+            let need_new = sguard.as_ref().is_none_or(|s| s.x_cap < x_bytes || s.y_cap < y_total);
+            if need_new {
+                let (old_x, old_y) = sguard.as_ref().map_or((0, 0), |s| (s.x_cap, s.y_cap));
+                let x_cap = x_bytes.max(old_x).next_power_of_two();
+                let y_cap = y_total.max(old_y).next_power_of_two();
+                let mk = |label, size, usage| {
+                    self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+                };
+                use wgpu::BufferUsages as U;
+                *sguard = Some(Scratch {
+                    uni: mk("qparams", ALIGN * MAX_BATCH as u64, U::UNIFORM | U::COPY_DST),
+                    x: mk("qx", x_cap, U::STORAGE | U::COPY_DST),
+                    y: mk("qy", y_cap, U::STORAGE | U::COPY_SRC),
+                    staging: mk("qstaging", y_cap, U::MAP_READ | U::COPY_DST),
+                    x_cap,
+                    y_cap,
+                });
+            }
+            let s = sguard.as_ref().ok_or_else(|| anyhow!("vulkan scratch missing"))?;
+            let mut uni = vec![0u8; ALIGN as usize * plan.len()];
+            for (i, (w, _, _)) in plan.iter().enumerate() {
+                let params = QParams { n: w.n as u32, k: w.k as u32, m: m as u32, row_bytes: w.fmt.row_bytes(w.k) as u32 };
+                let o = i * ALIGN as usize;
+                uni[o..o + 16].copy_from_slice(bytemuck::bytes_of(&params));
+            }
+            self.queue.write_buffer(&s.uni, 0, &uni);
+            self.queue.write_buffer(&s.x, 0, bytemuck::cast_slice(x));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                for (i, (w, y_off, y_bytes)) in plan.iter().enumerate() {
+                    let pipe = self.qpipeline(w.fmt, kernel);
+                    fn bind(buf: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset, size: std::num::NonZeroU64::new(size) })
+                    }
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("qmatmul_bg"),
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: bind(&s.uni, i as u64 * ALIGN, 16) },
+                            wgpu::BindGroupEntry { binding: 1, resource: w.buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: bind(&s.x, 0, x_bytes) },
+                            wgpu::BindGroupEntry { binding: 3, resource: bind(&s.y, *y_off, *y_bytes) },
+                        ],
+                    });
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    match kernel {
+                        QKernel::Gemv(_) => {
+                            let groups = (w.n as u32).div_ceil(8);
+                            let gx = groups.min(65535);
+                            let gz = (m as u32).div_ceil(GEMV_MAX_M as u32);
+                            pass.dispatch_workgroups(gx, groups.div_ceil(gx), gz);
+                        }
+                        QKernel::Gemm64 => {
+                            pass.dispatch_workgroups((w.n as u32).div_ceil(64), (m as u32).div_ceil(64), 1)
+                        }
+                        QKernel::Gemm128 => {
+                            pass.dispatch_workgroups((w.n as u32).div_ceil(128), (m as u32).div_ceil(128), 1)
+                        }
+                    }
+                }
+            }
+            enc.copy_buffer_to_buffer(&s.y, 0, &s.staging, 0, y_total);
+            self.queue.submit(Some(enc.finish()));
+            let slice = s.staging.slice(..y_total);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = self.device.poll(wgpu::PollType::Wait);
+            rx.recv()
+                .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
+                .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
+            let out = {
+                let view = slice.get_mapped_range();
+                plan.iter()
+                    .map(|(_, o, b)| bytemuck::cast_slice::<u8, f32>(&view[*o as usize..(*o + *b) as usize]).to_vec())
+                    .collect()
+            };
+            s.staging.unmap();
+            Ok(out)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn clear_weights(&self) {
+            self.weights.write().clear();
+            self.weight_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Storage formats of the resident weights.
+        pub fn resident_formats(&self) -> Vec<VkWeightFormat> {
+            let mut f: Vec<VkWeightFormat> = self.weights.read().values().map(|w| w.fmt).collect();
+            f.sort_by_key(|x| *x as u8);
+            f.dedup();
+            f
+        }
+
+        /// Compiles both GEMM tiles and every GEMV specialisation for `fmt`
+        /// up front, so first-token latency doesn't include shader builds.
+        pub fn warm_pipelines(&self, fmt: VkWeightFormat) {
+            for m in 1..=GEMV_MAX_M as u32 {
+                let _ = self.qpipeline(fmt, QKernel::Gemv(m));
+            }
+            let _ = self.qpipeline(fmt, QKernel::Gemm64);
+            let _ = self.qpipeline(fmt, QKernel::Gemm128);
         }
 
         fn readback_f32(&self, out_buf: &wgpu::Buffer, count: usize) -> Result<Vec<f32>> {
@@ -432,6 +735,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 mod imp {
     use super::*;
 
+    /// Most weights one `VulkanContext::matmul_weights` call accepts.
+    pub const MAX_BATCH: usize = 8;
+
     pub struct VulkanContext {
         pub info: VulkanDeviceInfo,
     }
@@ -462,7 +768,130 @@ mod imp {
         pub fn softmax(&self, _x: &[f32], _rows: usize, _cols: usize) -> Result<Vec<f32>> {
             Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
         }
+
+        pub fn upload_weight(
+            &self,
+            _name: &str,
+            _fmt: crate::vulkan_quant::VkWeightFormat,
+            _bytes: &[u8],
+            _n: usize,
+            _k: usize,
+        ) -> Result<()> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
+
+        pub fn has_weight(&self, _name: &str) -> bool {
+            false
+        }
+
+        pub fn weight_bytes(&self) -> u64 {
+            0
+        }
+
+        pub fn weight_shape(&self, _name: &str) -> Option<(usize, usize)> {
+            None
+        }
+
+        pub fn matmul_weights(&self, _names: &[&str], _x: &[f32], _m: usize) -> Result<Vec<Vec<f32>>> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
+
+        pub fn warm_pipelines(&self, _fmt: crate::vulkan_quant::VkWeightFormat) {}
+
+        pub fn resident_formats(&self) -> Vec<crate::vulkan_quant::VkWeightFormat> {
+            Vec::new()
+        }
+
+        pub fn matmul_weight(&self, _name: &str, _x: &[f32], _m: usize) -> Result<Vec<f32>> {
+            Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
+        }
     }
 }
 
-pub use imp::VulkanContext;
+pub use imp::{VulkanContext, MAX_BATCH as VK_MATMUL_MAX_BATCH};
+
+#[cfg(all(test, feature = "vulkan"))]
+mod tests {
+    use super::*;
+    use crate::vulkan_quant::VkWeightFormat;
+    use candle_core::quantized::{GgmlDType, QTensor};
+    use candle_core::{Device, Tensor};
+
+    /// Persistent quantized weights: GEMV (m <= 8) and tiled GEMM (m > 8,
+    /// ragged tiles) match candle's dequantize + matmul for every format.
+    /// Skips when the machine has no Vulkan adapter.
+    #[test]
+    fn resident_quantized_matmul_matches_dequantized_reference() {
+        let Ok(vk) = VulkanContext::try_new() else {
+            // CI sets LLM_REQUIRE_VULKAN (lavapipe) so a broken driver
+            // install fails instead of silently skipping.
+            assert!(std::env::var_os("LLM_REQUIRE_VULKAN").is_none(), "LLM_REQUIRE_VULKAN set but no Vulkan adapter");
+            eprintln!("no Vulkan adapter: skipping");
+            return;
+        };
+        eprintln!("Vulkan adapter: {} ({})", vk.info.name, vk.info.backend);
+        let cpu = Device::Cpu;
+        let (n, k) = (100usize, 512usize);
+        let w = Tensor::randn(0f32, 1.0, (n, k), &cpu).unwrap();
+        for dt in [
+            GgmlDType::F16,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            let q = QTensor::quantize(&w, dt).unwrap();
+            let fmt = VkWeightFormat::from_ggml(dt).unwrap();
+            let name = format!("w_{dt:?}");
+            vk.upload_weight(&name, fmt, &q.data().unwrap(), n, k).unwrap();
+            let wd = q.dequantize(&cpu).unwrap();
+            for m in [1usize, 3, 8, 13, 70, 200] {
+                let x = Tensor::randn(0f32, 1.0, (m, k), &cpu).unwrap();
+                let want: Vec<f32> = x.matmul(&wd.t().unwrap()).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+                let xs: Vec<f32> = x.flatten_all().unwrap().to_vec1().unwrap();
+                let got = vk.matmul_weight(&name, &xs, m).unwrap();
+                let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let diff = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+                assert!(diff <= 1e-3 * scale, "{dt:?} m={m}: max diff {diff} (scale {scale})");
+            }
+        }
+        // One batched submit returns exactly what the single calls do.
+        let names = ["w_Q8_0", "w_Q4K", "w_Q6K"];
+        for m in [1usize, 13, 70] {
+            let xs: Vec<f32> = Tensor::randn(0f32, 1.0, (m, k), &cpu).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let batched = vk.matmul_weights(&names, &xs, m).unwrap();
+            for (name, got) in names.iter().zip(&batched) {
+                assert_eq!(got, &vk.matmul_weight(name, &xs, m).unwrap(), "{name} m={m}");
+            }
+        }
+    }
+
+    /// Timing probe (run with --ignored --nocapture): per-call cost split.
+    #[test]
+    #[ignore]
+    fn probe_call_overhead() {
+        let Ok(vk) = VulkanContext::try_new() else { return };
+        let cpu = Device::Cpu;
+        for (dt, n, k) in [(GgmlDType::Q8_0, 9728usize, 2560usize), (GgmlDType::F16, 9728, 2560), (GgmlDType::Q4K, 4096, 2560), (GgmlDType::Q4K, 9728, 2560), (GgmlDType::Q6K, 9728, 2560)] {
+            let w = Tensor::randn(0f32, 1.0, (n, k), &cpu).unwrap();
+            let q = QTensor::quantize(&w, dt).unwrap();
+            let name = format!("p{n}x{k}");
+            vk.clear_weights();
+            vk.upload_weight(&name, VkWeightFormat::from_ggml(dt).unwrap(), &q.data().unwrap(), n, k).unwrap();
+            for m in [1usize, 8, 13, 16, 32, 64, 128, 512] {
+                let xs = vec![0.5f32; m * k];
+                let _ = vk.matmul_weight(&name, &xs, m).unwrap();
+                let it = 20;
+                let t = std::time::Instant::now();
+                for _ in 0..it { let _ = vk.matmul_weight(&name, &xs, m).unwrap(); }
+                let ms = t.elapsed().as_secs_f64() * 1e3 / it as f64;
+                let gbs = vk.weight_bytes() as f64 / 1e6 / ms; // resident bytes of this weight only
+                eprintln!("[{dt:?} {n}x{k}] m={m} {:?}: {ms:.3} ms/call  {:.0} GFLOP/s  {gbs:.0} GB/s", vk.kernel_for(m), 2.0 * (n * k * m) as f64 / 1e6 / ms);
+            }
+        }
+    }
+}
