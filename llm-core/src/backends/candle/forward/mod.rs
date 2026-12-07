@@ -376,7 +376,11 @@ impl CandleBackend {
             && !self.cuda_graph_segments.is_empty()
             && !self.segment_graphs.lock().is_disabled();
 
-        let logits = if is_whole_cuda_graph {
+        // Models with media encoders never compile to a device program.
+        let logits = if let Some(res) = self.vk_resident.as_ref() {
+            let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
+            self.resident_logits(&mut res.lock(), batch, &before)?
+        } else if is_whole_cuda_graph {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
             let seq_slots = if self.has_ssm_ops {
                 self.ssm_pool.lock().assign_slots(&batch.seq_ids)?

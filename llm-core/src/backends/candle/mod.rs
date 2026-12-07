@@ -28,6 +28,7 @@ mod load;
 mod model_files;
 mod residency;
 mod vulkan;
+mod vulkan_resident;
 
 use diagnostics::{log_weight_placement, profile_operator_category};
 use dtype::{is_float_dtype, native_half_dtype, probe_bf16_matmul};
@@ -193,6 +194,9 @@ pub struct CandleBackend {
     /// Optional Vulkan/WGSL compute context (`llm-kernel::VulkanContext`) for
     /// portable GPU execution on AMD, Intel, Qualcomm, and NVIDIA Vulkan ICDs.
     vulkan: Option<std::sync::Arc<llm_kernel::VulkanContext>>,
+    /// Whole-step Vulkan program, when the graph compiles to one (decided
+    /// once at load; `None` keeps per-op execution).
+    vk_resident: Option<Mutex<vulkan_resident::Resident>>,
     /// CUDA device ordinal for multi-GPU / tensor-parallel serving (default: 0).
     cuda_device_id: usize,
 }
@@ -276,6 +280,7 @@ impl CandleBackend {
             use_neox_rope: false,
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
             vulkan: None,
+            vk_resident: None,
             cuda_device_id: 0,
         }
     }

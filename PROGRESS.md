@@ -1,5 +1,69 @@
 # Progress
 
+## Vulkan: whole-step device-resident execution, 2026-12-07
+
+With `LLM_FORCE_VULKAN=1`, a decoder graph now runs as ONE device program
+per step: norms, matmuls, biases, RoPE, KV write, paged attention over a
+device KV cache, gated MLP, last-token gather and logits, in a single
+submit. Only the embedding lookup (host) and the logits readback cross the
+bus. Eligibility is decided once at load from op structure. A graph with an
+op the program can't express keeps per-op execution and logs the reason,
+e.g. `device program unavailable: graph op 1: op Aten has no device kernel`.
+Unsupported graphs include ATen IR, media encoders, KV-shared layers,
+fused q+gate, and PLE. `LLM_VULKAN_RESIDENT=0` forces per-op execution for
+A/B runs.
+
+| decode / prefill tok/s (same prompt, 64 tokens) | per-op | resident | llama.cpp Vulkan |
+|---|---|---|---|
+| Qwen2.5-0.5B Q4_K_M, RTX 2000 Ada | 54.5 / 363 | 98.5 / 712 | |
+| Qwen3-4B Q4_K_M, RTX 2000 Ada | 18.9 / 59 | 22.7 / 82 | 55.4 / 2021 (pp512) |
+| Qwen3-4B Q4_K_M, AMD 780M (RADV) | 6.6 / 23 | 12.9 / 35 | 19.7 / 432 |
+
+Greedy tokens are identical to the per-op path on every case. All 12 token
+regression cases match. 8 concurrent server requests match their
+sequential outputs.
+
+- `llm-kernel/src/vulkan/resident/`:
+  - `mod.rs`: the `DeviceOp`/`ProgramSpec`/`StepInput` API.
+  - `plan.rs`: liveness slot assignment (an op's outputs never alias its
+    inputs), with unit tests.
+  - `shaders.rs`: WGSL rmsnorm (incl. per-head q/k norm), add+rmsnorm,
+    bias, RoPE (neox/interleaved, partial rotary), KV write into an f16
+    paged pool, online-softmax paged attention (GQA, sliding window,
+    hd <= 256), gated act, gather.
+  - `exec.rs`: buffers grown by doubling (the KV pool copies old pages),
+    256 B per-dispatch uniforms rewritten each step, cached bind groups.
+  - Quantized matmuls reuse the resident GEMV/GEMM via an explicit shared
+    bind group layout.
+  - RoPE cos/sin stay host-computed (`f32(pos) * inv_freq`, same as
+    `build_cos_sin`): GPU sin/cos is inaccurate at large angles.
+- `llm-core/src/backends/candle/vulkan_resident.rs` compiles the graph to
+  a `ProgramSpec`:
+  - SSA renaming of graph tensor names.
+  - Logits get a last-token gather.
+  - Positions come from the host KV bookkeeping, and block tables from the
+    scheduler.
+  - `run_step` takes this branch first.
+- `LLM_DUMP_GRAPH=1` prints the final op list at load.
+- Tests (`llm-kernel/tests/resident_tests.rs`):
+  - A 2-layer decoder (biases, q/k norm, neox + partial interleaved RoPE,
+    GQA, window 3, non-contiguous pages, 2 sequences) runs prefill and two
+    decode steps, against a from-scratch CPU reference.
+  - Shape mismatches are rejected.
+  - Passes on NVIDIA, AMD RADV and llvmpipe.
+- **Where the remaining gap is (measured by skipping dispatch kinds):**
+  - Of a Qwen3-4B decode step (~42 ms on NVIDIA), the step structure costs
+    ~0.2 ms, the non-matmul kernels ~3.5 ms, and the Q4_K/Q6_K GEMVs
+    ~39 ms. That is ~60 GB/s effective, against ~128 GB/s for llama.cpp.
+  - Prefill is the GEMM: 220 ms for 19 tokens.
+  - Next Vulkan step: faster quantized GEMV (wider loads, fewer scale
+    re-decodes per lane, subgroup reductions), and a coopmat/f16 GEMM for
+    prefill.
+- Known limits:
+  - The device KV is f16 regardless of `KvDtype`.
+  - A wgpu out-of-memory or validation error still panics (wgpu's default
+    handler), as in the existing Vulkan module.
+
 ## Hardening pass from the external audit of 3d39d14..38fc858, 2026-12-07
 
 Each finding was checked against the code first. Fixed (all confirmed real):

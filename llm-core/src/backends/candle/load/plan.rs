@@ -7,7 +7,16 @@ use super::super::*;
 impl CandleBackend {
     /// Uploads Vulkan weights and decides CUDA-graph capture for the graph.
     pub(super) fn plan_execution(&mut self) -> Result<()> {
+        // Debug aid: LLM_DUMP_GRAPH=1 prints the final (fused) op list.
+        if std::env::var_os("LLM_DUMP_GRAPH").is_some() {
+            if let Some(g) = &self.graph {
+                for (i, op) in g.ops.iter().enumerate() {
+                    eprintln!("[graph] {i:5} {op:?}");
+                }
+            }
+        }
         self.upload_vulkan_weights()?;
+        self.plan_vulkan_resident()?;
 
         // Model-agnostic CUDA graph eligibility: decided AFTER weight loading/dequant
         // purely from op structure and weight device placement (zero model-name checks).

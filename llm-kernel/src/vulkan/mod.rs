@@ -6,6 +6,8 @@
 
 use anyhow::Result;
 
+pub mod resident;
+
 /// Summary of a detected Vulkan GPU adapter.
 #[derive(Debug, Clone)]
 pub struct VulkanDeviceInfo {
@@ -144,6 +146,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         k: usize,
     }
 
+    /// Workgroup grid for a quantized matmul of `n` output features over `m` rows.
+    pub(crate) fn qdispatch(kernel: QKernel, n: usize, m: usize) -> (u32, u32, u32) {
+        match kernel {
+            QKernel::Gemv(_) => {
+                let groups = (n as u32).div_ceil(8);
+                let gx = groups.min(65535);
+                (gx, groups.div_ceil(gx), (m as u32).div_ceil(GEMV_MAX_M as u32))
+            }
+            QKernel::Gemm64 => ((n as u32).div_ceil(64), (m as u32).div_ceil(64), 1),
+            QKernel::Gemm128 => ((n as u32).div_ceil(128), (m as u32).div_ceil(128), 1),
+        }
+    }
+
+    /// Uniform parameters of the quantized matmul shaders.
+    pub(crate) fn qparams(n: usize, k: usize, m: usize, fmt: VkWeightFormat) -> [u32; 4] {
+        [n as u32, k as u32, m as u32, fmt.row_bytes(k) as u32]
+    }
+
+    /// A resident weight as the device executor needs it.
+    pub(crate) struct ResidentWeight {
+        pub buf: wgpu::Buffer,
+        pub fmt: VkWeightFormat,
+        pub n: usize,
+        pub k: usize,
+    }
+
     /// Grow-only per-call buffers (activations in, results out, readback).
     fn env_usize(key: &str, default: usize) -> usize {
         std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -192,6 +220,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         /// (format, is_gemm) -> pipeline, compiled on first use.
         qpipelines: parking_lot::Mutex<HashMap<(VkWeightFormat, QKernel), wgpu::ComputePipeline>>,
         scratch: parking_lot::Mutex<Option<Scratch>>,
+        /// One explicit layout shared by every qmatmul variant (GEMV per M,
+        /// GEMM tiles), so a bind group built once works with all of them.
+        qbind_layout: wgpu::BindGroupLayout,
+        qpipeline_layout: wgpu::PipelineLayout,
         max_binding: u64,
         /// Largest single buffer the device allows (scratch buffers are capped by it).
         max_buffer: u64,
@@ -260,6 +292,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }))?
             .map_err(|e| anyhow!("Failed to create Vulkan device: {e}"))?;
 
+            let qbind_layout = {
+                use wgpu::{BindGroupLayoutEntry as E, BindingType as B, BufferBindingType as T, ShaderStages as S};
+                let entry = |binding, ty| E { binding, visibility: S::COMPUTE, ty: B::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("qmatmul_layout"),
+                    entries: &[
+                        entry(0, T::Uniform),
+                        entry(1, T::Storage { read_only: true }),
+                        entry(2, T::Storage { read_only: true }),
+                        entry(3, T::Storage { read_only: false }),
+                    ],
+                })
+            };
+            let qpipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("qmatmul_pipeline_layout"),
+                bind_group_layouts: &[&qbind_layout],
+                push_constant_ranges: &[],
+            });
+
             let make_pipeline = |label: &str, src: &str| {
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
@@ -296,6 +347,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 weight_bytes: std::sync::atomic::AtomicU64::new(0),
                 qpipelines: parking_lot::Mutex::new(HashMap::new()),
                 scratch: parking_lot::Mutex::new(None),
+                qbind_layout,
+                qpipeline_layout,
                 max_binding,
                 max_buffer: limits_max_buffer,
                 gemv_max_m: env_usize("LLM_VULKAN_GEMV_MAX_M", 16),
@@ -343,6 +396,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         /// Whether `name` is resident on the device.
+        pub(crate) fn device(&self) -> &wgpu::Device {
+            &self.device
+        }
+
+        pub(crate) fn queue(&self) -> &wgpu::Queue {
+            &self.queue
+        }
+
+        pub(crate) fn max_binding(&self) -> u64 {
+            self.max_binding
+        }
+
+        pub(crate) fn qbind_layout(&self) -> &wgpu::BindGroupLayout {
+            &self.qbind_layout
+        }
+
+        pub(crate) fn resident_weight(&self, name: &str) -> Option<ResidentWeight> {
+            self.weights.read().get(name).map(|w| ResidentWeight { buf: w.buf.clone(), fmt: w.fmt, n: w.n, k: w.k })
+        }
+
+        /// Pipeline and grid for a quantized matmul over `m` activation rows.
+        pub(crate) fn qmatmul_kernel(&self, fmt: VkWeightFormat, n: usize, m: usize) -> (wgpu::ComputePipeline, (u32, u32, u32)) {
+            let kernel = self.kernel_for(m);
+            (self.qpipeline(fmt, kernel), qdispatch(kernel, n, m))
+        }
+
         pub fn has_weight(&self, name: &str) -> bool {
             self.weights.read().contains_key(name)
         }
@@ -372,7 +451,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     };
                     self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("qmatmul"),
-                        layout: None,
+                        layout: Some(&self.qpipeline_layout),
                         module: &shader,
                         entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions {
@@ -484,20 +563,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     });
                     pass.set_pipeline(&pipe);
                     pass.set_bind_group(0, &bg, &[]);
-                    match kernel {
-                        QKernel::Gemv(_) => {
-                            let groups = (w.n as u32).div_ceil(8);
-                            let gx = groups.min(65535);
-                            let gz = (m as u32).div_ceil(GEMV_MAX_M as u32);
-                            pass.dispatch_workgroups(gx, groups.div_ceil(gx), gz);
-                        }
-                        QKernel::Gemm64 => {
-                            pass.dispatch_workgroups((w.n as u32).div_ceil(64), (m as u32).div_ceil(64), 1)
-                        }
-                        QKernel::Gemm128 => {
-                            pass.dispatch_workgroups((w.n as u32).div_ceil(128), (m as u32).div_ceil(128), 1)
-                        }
-                    }
+                    let (gx, gy, gz) = qdispatch(kernel, w.n, m);
+                    pass.dispatch_workgroups(gx, gy, gz);
                 }
             }
             enc.copy_buffer_to_buffer(&s.y, 0, &s.staging, 0, y_total);
