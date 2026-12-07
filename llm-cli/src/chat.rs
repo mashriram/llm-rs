@@ -25,6 +25,8 @@ use crate::prompt::{maybe_prepend_bos, render_prompt_with_tools};
 use crate::server::{bad_request_json, service_unavailable_json, AppState};
 use crate::tools::parse_tool_calls;
 
+const ENGINE_STOPPED: &str = "inference engine stopped before completing the request";
+
 pub async fn chat_completions(
     Extension(state): Extension<Arc<AppState>>,
     Extension(timeout_secs): Extension<u64>,
@@ -78,6 +80,9 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         }
     }
     if let Some(requested) = req.max_tokens {
+        if requested == 0 {
+            return Err(bad_request_json("max_tokens must be at least 1", "invalid_request_error"));
+        }
         if requested > state.max_tokens_limit {
             return Err(bad_request_json(
                 &format!("max_tokens ({}) exceeds this server's limit of {}", requested, state.max_tokens_limit),
@@ -266,7 +271,12 @@ fn stream_response(state: &AppState, adm: Admitted, timeout_secs: u64) -> Respon
                     }
                 }
                 Ok(None) => {
+                    // The engine removes a sender only after a terminal event,
+                    // so a close without one means the engine itself stopped.
                     guard.disarm();
+                    let _ = tx.send(Event::default().data(
+                        json!({ "error": { "message": ENGINE_STOPPED, "type": "server_error" } }).to_string()
+                    )).await;
                     break;
                 }
                 Err(_) => {
@@ -289,10 +299,9 @@ async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -
     let Admitted { seq_id, has_tools, max_new_tokens, stop_seqs, prompt_token_count, created, mut token_rx, mut guard, .. } = adm;
     let tokenizer = &state.tokenizer;
     let mut full_tokens = Vec::new();
-    let mut terminal_reason: Option<String> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
 
-    loop {
+    let terminal_reason: Option<String> = loop {
         match tokio::time::timeout_at(deadline, token_rx.recv()).await {
             Ok(Some(event)) => {
                 if let Some(err_msg) = event.error {
@@ -310,19 +319,22 @@ async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -
                 if !stop_seqs.is_empty() {
                     let cur = tokenizer.decode(&full_tokens, true).unwrap_or_default();
                     if stop_seqs.iter().any(|s| cur.contains(s)) {
-                        terminal_reason = Some("stop".to_string());
-                        break; // guard drops and frees remaining engine work
+                        break Some("stop".to_string()); // guard drops below, freeing engine work
                     }
                 }
                 if event.is_eos {
-                    terminal_reason = event.finish_reason;
                     guard.disarm();
-                    break;
+                    break event.finish_reason;
                 }
             }
             Ok(None) => {
+                // See `stream_response`: a close without a terminal event.
                 guard.disarm();
-                break;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": { "message": ENGINE_STOPPED, "type": "server_error" } })),
+                )
+                    .into_response();
             }
             Err(_) => {
                 return (
@@ -332,7 +344,7 @@ async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -
                     .into_response();
             }
         }
-    }
+    };
     drop(guard);
 
     let mut full_text = tokenizer.decode(&full_tokens, true).unwrap_or_default();

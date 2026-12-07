@@ -270,42 +270,25 @@ impl ServingEngine {
                 match scheduler.step_events() {
                     Ok(outcomes) => {
                         for outcome in outcomes {
-                            match outcome {
-                                StepOutcome::Token { seq_id, token_id, is_eos, finish_reason } => {
-                                    metrics.total_tokens_generated.fetch_add(1, Ordering::Relaxed);
-                                    emit(
-                                        TokenEvent {
-                                            seq_id,
-                                            token_id,
-                                            is_eos,
-                                            finish_reason,
-                                            error: None,
-                                        },
-                                        &mut direct_senders,
-                                        &event_tx,
-                                    );
-                                }
-                                StepOutcome::Error { seq_id, message } => {
-                                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                                    emit(
-                                        TokenEvent {
-                                            seq_id,
-                                            token_id: 0,
-                                            is_eos: true,
-                                            finish_reason: Some("error".to_string()),
-                                            error: Some(message),
-                                        },
-                                        &mut direct_senders,
-                                        &event_tx,
-                                    );
-                                }
+                            let ev = outcome_event(outcome);
+                            if ev.error.is_some() {
+                                metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                metrics.total_tokens_generated.fetch_add(1, Ordering::Relaxed);
                             }
+                            emit(ev, &mut direct_senders, &event_tx);
                         }
                     }
                     Err(e) => {
-                        let msg = format!("Backend forward pass failed: {e}");
+                        // `{e:#}` keeps the whole cause chain (e.g. the device's
+                        // OUT_OF_MEMORY), which clients and the HTTP layer act on.
+                        let msg = format!("Backend forward pass failed: {e:#}");
                         error!("Error during scheduler step: {:?}", e);
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        // Requests rejected at admission in the failed step.
+                        for outcome in scheduler.take_undelivered() {
+                            emit(outcome_event(outcome), &mut direct_senders, &event_tx);
+                        }
                         for seq_id in scheduler.running_sequence_ids() {
                             emit(
                                 TokenEvent {
@@ -332,5 +315,21 @@ impl ServingEngine {
 
         info!("ServingEngine dedicated OS thread shutting down.");
         Ok(())
+    }
+}
+
+/// The client-facing event for one scheduler outcome.
+fn outcome_event(outcome: StepOutcome) -> TokenEvent {
+    match outcome {
+        StepOutcome::Token { seq_id, token_id, is_eos, finish_reason } => {
+            TokenEvent { seq_id, token_id, is_eos, finish_reason, error: None }
+        }
+        StepOutcome::Error { seq_id, message } => TokenEvent {
+            seq_id,
+            token_id: 0,
+            is_eos: true,
+            finish_reason: Some("error".to_string()),
+            error: Some(message),
+        },
     }
 }

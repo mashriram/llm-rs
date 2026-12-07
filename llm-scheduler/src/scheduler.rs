@@ -59,6 +59,10 @@ pub struct Scheduler {
     /// `Vec<u32>` allocation/clone via `backend.eos_token_ids()` on every
     /// single decode step for every sequence.
     eos_token_ids: Vec<u32>,
+    /// Outcomes for requests already removed from the waiting queue (admission
+    /// rejections) whose step then failed. They are delivered by
+    /// [`Self::take_undelivered`] or at the start of the next step, never dropped.
+    undelivered: Vec<StepOutcome>,
 }
 
 impl Scheduler {
@@ -86,6 +90,7 @@ impl Scheduler {
             running_queue: Vec::new(),
             block_size,
             eos_token_ids,
+            undelivered: Vec::new(),
         })
     }
 
@@ -110,7 +115,7 @@ impl Scheduler {
     /// so admission rejections, sampling failures, and KV-cache exhaustion are
     /// distinguished cleanly from normal EOS tokens.
     pub fn step_events(&mut self) -> Result<Vec<StepOutcome>> {
-        let mut admission_results: Vec<StepOutcome> = Vec::new();
+        let mut admission_results: Vec<StepOutcome> = std::mem::take(&mut self.undelivered);
 
         // Backend-reported capacity (recurrent state memory): admit no more
         // running sequences than it can hold; the rest wait in the queue.
@@ -155,11 +160,10 @@ impl Scheduler {
                     .waiting_queue
                     .pop_front()
                     .expect("waiting_queue was just observed non-empty via front()");
-                admission_results.push(StepOutcome::Token {
+                // No token exists to report; a placeholder id would be decoded as text.
+                admission_results.push(StepOutcome::Error {
                     seq_id: req.seq_id,
-                    token_id: 0,
-                    is_eos: true,
-                    finish_reason: Some("length".to_string()),
+                    message: "max_new_tokens must be at least 1".to_string(),
                 });
                 continue;
             }
@@ -309,6 +313,7 @@ impl Scheduler {
                     tracing::warn!("forward pass ran out of device memory; releasing cached device memory");
                     self.backend.release_cached_memory();
                 }
+                self.undelivered = admission_results;
                 return Err(e).context("Backend forward pass failed in Scheduler");
             }
         };
@@ -462,6 +467,11 @@ impl Scheduler {
             // seemingly-permanent one.
             self.backend.clear_sequence(seq.seq_id);
         }
+    }
+
+    /// Admission outcomes held back by a failed step (see `undelivered`).
+    pub fn take_undelivered(&mut self) -> Vec<StepOutcome> {
+        std::mem::take(&mut self.undelivered)
     }
 
     pub fn running_sequence_ids(&self) -> Vec<SeqId> {

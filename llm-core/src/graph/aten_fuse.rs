@@ -1334,7 +1334,12 @@ fn permute_dims(op: &Operator) -> Option<(String, Vec<i64>, String)> {
     match (args.first(), args.get(1)) {
         (Some(AtenArg::Act(x)), Some(AtenArg::Ints(d))) => {
             let n = d.len() as i64;
-            Some((x.clone(), d.iter().map(|&v| if v < 0 { v + n } else { v }).collect(), outputs[0].clone()))
+            let dims: Vec<i64> = d.iter().map(|&v| if v < 0 { v + n } else { v }).collect();
+            // Malformed IR (dims outside the rank) is left for the executor to reject.
+            if dims.iter().any(|&v| v < 0 || v >= n) {
+                return None;
+            }
+            Some((x.clone(), dims, outputs[0].clone()))
         }
         _ => None,
     }

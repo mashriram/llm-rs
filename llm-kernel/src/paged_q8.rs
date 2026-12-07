@@ -187,6 +187,23 @@ mod cuda {
         Ok(cs.as_cuda_slice::<U>()?.slice(l.start_offset()..))
     }
 
+    /// An int8 page pool `[blocks, PAGE, n_kv, D]` (U8) with its scales
+    /// `[blocks, PAGE, n_kv]` (F32), both contiguous: the kernels address
+    /// them by flat offsets. Returns `(blocks, PAGE, n_kv, D)`.
+    fn check_pool(op: &str, pool: &Tensor, scales: &Tensor) -> Result<(usize, usize, usize, usize)> {
+        let (blocks, page, kvh, hd) = pool.dims4()?;
+        if pool.dtype() != DType::U8 || scales.dtype() != DType::F32 {
+            bail!("{op}: pool/scales dtypes {:?}/{:?}, expected U8/F32", pool.dtype(), scales.dtype());
+        }
+        if scales.dims() != [blocks, page, kvh] {
+            bail!("{op}: scales {:?} do not match pool [{blocks}, {page}, {kvh}, {hd}]", scales.dims());
+        }
+        if !pool.is_contiguous() || !scales.is_contiguous() {
+            bail!("{op}: pool and scales must be contiguous");
+        }
+        Ok((blocks, page, kvh, hd))
+    }
+
     fn cuda_dev(t: &Tensor) -> Result<candle_core::CudaDevice> {
         match t.device() {
             Device::Cuda(d) => Ok(d.clone()),
@@ -209,10 +226,13 @@ mod cuda {
 
     pub(super) fn write(pool: &Tensor, scales: &Tensor, slots: &Tensor, rows: &Tensor) -> Result<()> {
         let cd = cuda_dev(pool)?;
-        let (_, page, kvh, hd) = pool.dims4()?;
+        let (_, page, kvh, hd) = check_pool("kv_q8_write", pool, scales)?;
         let tokens = slots.dim(0)?;
         if tokens == 0 {
             return Ok(());
+        }
+        if rows.dims() != [tokens, kvh * hd] || slots.dtype() != DType::U32 || !slots.is_contiguous() {
+            bail!("kv_q8_write: rows {:?} / {tokens} u32 slots, expected rows [{tokens}, {}]", rows.dims(), kvh * hd);
         }
         let rows = rows.contiguous()?;
         let (name, p) = module(rows.dtype(), hd, page)?;
@@ -235,8 +255,11 @@ mod cuda {
 
     pub(super) fn dequant(pool: &Tensor, scales: &Tensor, src: &Tensor, dtype: DType) -> Result<Tensor> {
         let cd = cuda_dev(pool)?;
-        let (_, page, kvh, hd) = pool.dims4()?;
+        let (_, page, kvh, hd) = check_pool("kv_q8_dequant", pool, scales)?;
         let n = src.dim(0)?;
+        if src.rank() != 1 || src.dtype() != DType::U32 || !src.is_contiguous() {
+            bail!("kv_q8_dequant: src must be a contiguous [n] u32 block list");
+        }
         let out = Tensor::zeros((n, page, kvh, hd), dtype, pool.device())?;
         if n == 0 {
             return Ok(out);
@@ -272,9 +295,19 @@ mod cuda {
     ) -> Result<Tensor> {
         let cd = cuda_dev(q)?;
         let (b, h, hd) = q.dims3()?;
-        let (_, page, kvh, khd) = k.dims4()?;
-        if khd != hd || h % kvh != 0 {
+        let (_, page, kvh, khd) = check_pool("attn_q8_decode", k, ks)?;
+        check_pool("attn_q8_decode", v, vs)?;
+        if v.dims() != k.dims() {
+            bail!("attn_q8_decode: V pool {:?} != K pool {:?}", v.dims(), k.dims());
+        }
+        if khd != hd || kvh == 0 || h % kvh != 0 {
             bail!("attn_q8_decode: q [{b},{h},{hd}] incompatible with KV pool [*, {page}, {kvh}, {khd}]");
+        }
+        if table.rank() != 2 || table.dim(0)? != b || table.dtype() != DType::U32 {
+            bail!("attn_q8_decode: block table {:?} {:?}, expected [{b}, max_blocks] u32", table.dims(), table.dtype());
+        }
+        if cu_k.elem_count() != b + 1 || cu_k.dtype() != DType::U32 || !cu_k.is_contiguous() {
+            bail!("attn_q8_decode: cu_seqlens_k needs {} contiguous u32 entries, got {}", b + 1, cu_k.elem_count());
         }
         let maxb = table.dim(1)? as i32;
         let q = q.contiguous()?;

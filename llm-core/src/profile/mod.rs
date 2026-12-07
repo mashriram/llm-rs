@@ -235,7 +235,12 @@ impl HardwareProfile {
                 // overflow in host RAM (weight placement fills VRAM first, in
                 // execution order) - partial offload beats CPU-only. Only when
                 // host RAM can't hold the overflow either do we fall through.
-                if required.saturating_sub(free_bytes) < self.system_ram_free_bytes
+                // Apple Silicon's GPU memory IS host RAM: there is no separate
+                // pool to spill into, so a model that overflows it can't be
+                // partially offloaded.
+                let separate_host_pool = self.backend != BackendChoice::Metal;
+                if separate_host_pool
+                    && required.saturating_sub(free_bytes) < self.system_ram_free_bytes
                     && !matches!(std::env::var("LLM_NO_OFFLOAD").as_deref(), Ok("1") | Ok("true"))
                 {
                     warn!(
@@ -370,4 +375,38 @@ fn query_metal_vram() -> Option<(u64, u64)> {
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 fn query_metal_vram() -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    fn profile(backend: BackendChoice, vram_free: u64, ram_free: u64) -> HardwareProfile {
+        HardwareProfile {
+            gpu_vram_total_bytes: Some(vram_free),
+            gpu_vram_free_bytes: Some(vram_free),
+            system_ram_total_bytes: ram_free,
+            system_ram_free_bytes: ram_free,
+            cpu_cores: 8,
+            backend,
+            simd: CpuSimdCaps::detect(),
+        }
+    }
+
+    #[test]
+    fn discrete_gpu_offloads_overflow_to_host_ram() {
+        let p = profile(BackendChoice::Cuda, 8 * GB, 64 * GB);
+        assert_eq!(p.choose_device(10 * GB), Ok(BackendChoice::Cuda));
+    }
+
+    #[test]
+    fn unified_memory_is_not_counted_twice() {
+        // Metal's "VRAM" is the same RAM: 10 GB does not fit 8 GB free by
+        // spilling into the (same) 64 GB, so the accelerator is not chosen.
+        let p = profile(BackendChoice::Metal, 8 * GB, 64 * GB);
+        assert_ne!(p.choose_device(10 * GB), Ok(BackendChoice::Metal));
+        assert_eq!(p.choose_device(4 * GB), Ok(BackendChoice::Metal));
+    }
 }

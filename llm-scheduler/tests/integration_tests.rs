@@ -369,3 +369,54 @@ fn test_one_bad_sequence_does_not_abort_other_concurrent_sequences() {
     let step2_res = scheduler.step().expect("subsequent step for surviving sequence must succeed");
     assert!(step2_res.iter().any(|(id, _, _)| *id == 100));
 }
+
+/// A backend whose every forward pass fails (e.g. device out of memory).
+struct FailingForwardBackend;
+
+impl LlmBackend for FailingForwardBackend {
+    fn load_weights(&mut self, path: &std::path::Path) -> Result<ModelMeta> {
+        MockBackend.load_weights(path)
+    }
+
+    fn forward_pass(&self, _input: &BatchInput) -> Result<BatchOutput> {
+        Err(anyhow::anyhow!("CUDA_ERROR_OUT_OF_MEMORY"))
+    }
+
+    fn sample(&self, _logits: &[f32], _params: &SampleParams, _token_history: &[TokenId]) -> Result<TokenId> {
+        Ok(42)
+    }
+
+    fn kv_cache_config(&self) -> KvCacheConfig {
+        MockBackend.kv_cache_config()
+    }
+
+    fn name(&self) -> &str {
+        "failing-forward"
+    }
+}
+
+// A request rejected at admission is already out of the waiting queue; if the
+// same step's forward pass fails, its rejection must still be delivered.
+#[test]
+fn admission_rejections_survive_a_failed_step() {
+    use llm_scheduler::scheduler::StepOutcome;
+    let mut scheduler = Scheduler::new(Box::new(FailingForwardBackend), 16).expect("Scheduler::new failed");
+    let req = |seq_id, max_new_tokens| InferRequest {
+        seq_id,
+        prompt_tokens: vec![1, 2, 3],
+        sample_params: SampleParams::default(),
+        max_new_tokens,
+        media: Default::default(),
+    };
+    scheduler.add_request(req(1, 0)); // rejected at admission
+    scheduler.add_request(req(2, 8)); // admitted; its forward pass fails
+
+    let err = scheduler.step_events().expect_err("forward pass must fail");
+    // The whole cause chain is kept, so callers can see the device OOM.
+    assert!(format!("{err:#}").contains("OUT_OF_MEMORY"));
+
+    let held = scheduler.take_undelivered();
+    assert_eq!(held.len(), 1);
+    assert!(matches!(&held[0], StepOutcome::Error { seq_id: 1, .. }));
+    assert!(scheduler.take_undelivered().is_empty(), "delivered once");
+}

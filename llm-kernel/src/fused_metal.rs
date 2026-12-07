@@ -182,6 +182,17 @@ fn pipeline(dev: &MetalDevice, key: String, src: impl FnOnce() -> String, func: 
     Ok(p)
 }
 
+/// One thread per row element; the kernels need the whole row in one
+/// threadgroup, so a pipeline whose register use caps the group below the row
+/// width is an explicit error, never an aborted dispatch.
+fn threadgroup(pipe: &ComputePipeline, width: usize) -> Result<MTLSize> {
+    let max = pipe.max_total_threads_per_threadgroup();
+    if width == 0 || width > max {
+        bail!("fused_metal: row width {width} does not fit a threadgroup (pipeline max {max})");
+    }
+    Ok(MTLSize { width, height: 1, depth: 1 })
+}
+
 fn metal_dev(t: &Tensor) -> Result<MetalDevice> {
     match t.device() {
         candle_core::Device::Metal(m) => Ok(m.clone()),
@@ -214,6 +225,8 @@ fn f32c(t: &Tensor) -> Result<Tensor> {
 pub fn gated_delta_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor) -> Result<Tensor> {
     let dev = metal_dev(pool)?;
     let (b, h, d) = q.dims3()?;
+    crate::launch_checks::gated_delta("fused_metal gdn_decode", q, k, v, decay, beta)?;
+    crate::launch_checks::slot_list("fused_metal gdn_decode", slots, b)?;
     if b == 0 || h == 0 {
         return Ok(Tensor::zeros((b, h, d), DType::F32, pool.device())?);
     }
@@ -246,7 +259,7 @@ pub fn gated_delta_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor,
     enc.set_output_buffer(7, Some(yb), yo);
     enc.set_bytes(8, &(h as i32));
     enc.set_bytes(9, &((h * d * d) as i64));
-    enc.dispatch_thread_groups(MTLSize { width: h, height: b, depth: 1 }, MTLSize { width: d, height: 1, depth: 1 });
+    enc.dispatch_thread_groups(MTLSize { width: h, height: b, depth: 1 }, threadgroup(&pipe, d)?);
     drop(guard);
     drop((gp, gs, ins, gy));
     Ok(y)
@@ -256,6 +269,8 @@ pub fn gated_delta_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor,
 pub fn gated_delta_prefill(pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor) -> Result<Tensor> {
     let dev = metal_dev(pool)?;
     let (t, h, d) = q.dims3()?;
+    crate::launch_checks::gated_delta("fused_metal gdn_prefill", q, k, v, decay, beta)?;
+    crate::launch_checks::host_slot("fused_metal gdn_prefill", slot, pool)?;
     if t == 0 || h == 0 {
         return Ok(Tensor::zeros((t, h, d), DType::F32, pool.device())?);
     }
@@ -286,7 +301,7 @@ pub fn gated_delta_prefill(pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: 
     enc.set_bytes(8, &(t as i32));
     enc.set_bytes(9, &(h as i32));
     enc.set_bytes(10, &((h * d * d) as i64));
-    enc.dispatch_thread_groups(MTLSize { width: h, height: 1, depth: 1 }, MTLSize { width: d, height: 1, depth: 1 });
+    enc.dispatch_thread_groups(MTLSize { width: h, height: 1, depth: 1 }, threadgroup(&pipe, d)?);
     drop(guard);
     drop((gp, ins, gy));
     Ok(y)
@@ -298,6 +313,8 @@ pub fn mamba2_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b_exp: &Tensor, 
     let dev = metal_dev(pool)?;
     let (b, h, p) = x.dims3()?;
     let n = b_exp.dim(2)?;
+    crate::launch_checks::mamba2("fused_metal m2_decode", x, b_exp, c_exp, dt, da, d_skip)?;
+    crate::launch_checks::slot_list("fused_metal m2_decode", slots, b)?;
     if b == 0 || h == 0 {
         return Ok(Tensor::zeros((b, h, p), DType::F32, pool.device())?);
     }
@@ -331,7 +348,7 @@ pub fn mamba2_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b_exp: &Tensor, 
     enc.set_bytes(9, &(h as i32));
     enc.set_bytes(10, &(p as i32));
     enc.set_bytes(11, &((h * p * n) as i64));
-    enc.dispatch_thread_groups(MTLSize { width: h, height: b, depth: 1 }, MTLSize { width: p, height: 1, depth: 1 });
+    enc.dispatch_thread_groups(MTLSize { width: h, height: b, depth: 1 }, threadgroup(&pipe, p)?);
     drop(guard);
     drop((gp, gs, ins, gy));
     Ok(y)
@@ -343,6 +360,8 @@ pub fn mamba2_prefill(pool: &Tensor, slot: u32, x: &Tensor, b_exp: &Tensor, c_ex
     let dev = metal_dev(pool)?;
     let (t, h, p) = x.dims3()?;
     let n = b_exp.dim(2)?;
+    crate::launch_checks::mamba2("fused_metal m2_prefill", x, b_exp, c_exp, dt, da, d_skip)?;
+    crate::launch_checks::host_slot("fused_metal m2_prefill", slot, pool)?;
     if t == 0 || h == 0 {
         return Ok(Tensor::zeros((t, h, p), DType::F32, pool.device())?);
     }
@@ -374,7 +393,7 @@ pub fn mamba2_prefill(pool: &Tensor, slot: u32, x: &Tensor, b_exp: &Tensor, c_ex
     enc.set_bytes(10, &(h as i32));
     enc.set_bytes(11, &(p as i32));
     enc.set_bytes(12, &((h * p * n) as i64));
-    enc.dispatch_thread_groups(MTLSize { width: h, height: 1, depth: 1 }, MTLSize { width: p, height: 1, depth: 1 });
+    enc.dispatch_thread_groups(MTLSize { width: h, height: 1, depth: 1 }, threadgroup(&pipe, p)?);
     drop(guard);
     drop((gp, ins, gy));
     Ok(y)

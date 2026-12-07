@@ -123,13 +123,19 @@ pub fn qtensor_supports_fused_cuda_moe(qt: &QTensor) -> bool {
         && (matches!(
             qt.dtype(),
             GgmlDType::Q8_0 | GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K
-        ) || crate::moe_indexed::supports(qt.dtype()))
+        ) || runtime_indexed_kernel(qt.dtype()))
+}
+
+/// Our NVRTC-compiled indexed kernel handles `dt` and NVRTC works here
+/// (decided once per process, so the choice never flips mid-run).
+fn runtime_indexed_kernel(dt: GgmlDType) -> bool {
+    crate::moe_indexed::supports(dt) && crate::fused_delta::nvrtc_available()
 }
 
 /// Fused indexed GEMV over stacked experts: `[B, 1|K, in]` x `[B, K]` ids
 /// -> `[B, K, out]`, dispatched to whichever kernel supports the format.
 fn indexed_forward(qt: &QTensor, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
-    if crate::moe_indexed::supports(qt.dtype()) {
+    if runtime_indexed_kernel(qt.dtype()) {
         crate::moe_indexed::forward(qt, x, ids)
     } else {
         Ok(qt.indexed_moe_forward(x, ids)?)

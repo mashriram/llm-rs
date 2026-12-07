@@ -478,7 +478,7 @@ mod metal {
             bind!(enc, 2, slots, false);
             bind!(enc, 3, cu, false);
             enc.set_bytes(4, &mp);
-            let nc = (p.n * p.c) as usize;
+            let nc = p.n as usize * p.c as usize;
             enc.dispatch_thread_groups(MTLSize { width: nc.div_ceil(256), height: 1, depth: 1 }, MTLSize { width: 256, height: 1, depth: 1 });
         }
         Ok(())

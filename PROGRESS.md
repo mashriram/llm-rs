@@ -1,5 +1,77 @@
 # Progress
 
+## Hardening pass from the external audit of 3d39d14..38fc858, 2026-12-07
+
+Each finding was checked against the code first. Fixed (all confirmed real):
+- Serving errors:
+  - The engine formatted step errors with `{e}`, which shows only the
+    outermost context, so OUT_OF_MEMORY never reached the HTTP layer and
+    OOMs returned 500 instead of 503. It now uses `{e:#}`.
+  - Requests rejected at admission were dropped if the same step's forward
+    pass failed, and their callers hung until timeout. The scheduler now
+    holds them (`take_undelivered`) and the engine delivers them on the
+    error path.
+  - The token channel closing without a terminal event means the engine
+    stopped. That now returns 500, or an SSE error event, instead of
+    `200` with empty content.
+  - `max_new_tokens == 0` emitted a placeholder token 0, which would be
+    decoded as text. The scheduler now returns an explicit error and the
+    API returns 400.
+- NVRTC:
+  - The `moe_indexed` kernel was chosen without checking NVRTC. Now Q8_0
+    deterministically uses candle's own kernel when NVRTC is missing, and
+    Q4_0/Q4_1/Q5_x MoE uses the unfused path.
+  - The probe catches cudarc's panic when `libnvrtc` can't be loaded.
+- Memory:
+  - When VRAM can't be measured, the 1.5 GB fallback was reduced by 2 GB of
+    headroom to zero, sending every weight to the host. The fallback is now
+    used as the budget.
+  - The budget is now measured on the selected `--gpu-id` (its own context)
+    instead of the most-free GPU.
+  - Metal no longer "offloads overflow to host RAM", which is the same
+    memory on Apple Silicon.
+- Launch safety:
+  - Shared `launch_checks` validate every secondary tensor shape, host slot
+    indices and slot counts in the CUDA and Metal DeltaNet/Mamba-2
+    launchers. Previously only `q` was checked, despite SAFETY comments
+    saying "shapes checked".
+  - `paged_q8` now validates the pools, scales, V vs K, the block table and
+    `cu_seqlens`, plus contiguity and dtypes.
+  - Fused elementwise ops skip empty tensors (division by zero / zero grid).
+  - Metal threadgroup width is checked against the pipeline maximum.
+  - Fixed an `i32` overflow in the `ssm_conv` Metal grid.
+- Vulkan:
+  - Zero-sized weights are rejected; previously a division by zero in the
+    dispatch.
+  - Scratch buffers are capped at `max_buffer_size` and outputs are checked
+    against it.
+  - `run_sync` returns an error instead of calling `expect`.
+  - `VulkanBackend` now forwards `max_running_sequences` (recurrent-state
+    cap) and `release_cached_memory` (OOM recovery).
+- Graph:
+  - The ATen permute fold no longer panics on out-of-range dims from
+    malformed IR.
+  - Elementwise fusion counts names the runtime reads outside op inputs
+    (`logits`, `layer_N_q_gate`) as consumers, so they are never fused away.
+
+Checked and deliberately not changed:
+- NVRTC "compute_52": NVRTC emits PTX, which the driver JIT-compiles for
+  the actual GPU, and these kernels use no newer intrinsics.
+- An eager fallback for an OOM during segmented CUDA graph capture: earlier
+  eager segments have already advanced in-place SSM state, so re-running
+  the step would apply those updates twice. The step fails, and
+  `release_cached_memory` disables capture for later steps.
+- Device-resident slot values are not range-checked per launch (that would
+  need a device sync); the pool allocator owns that invariant.
+
+Verified:
+- Token regression: 12 cases, unchanged.
+- Workspace tests: 348 passing, with new tests for admission-after-failure,
+  unified memory, and out-of-graph reads.
+- llm-kernel tests with cuda+vulkan: 34 passing.
+- Zero warnings for none / cuda,vulkan / metal builds.
+- Live server: `max_tokens: 0` returns 400.
+
 ## Maintainability refactor + deterministic HF placement, 2026-12-07
 
 Separation of concerns; no behaviour change except the placement fix. Each

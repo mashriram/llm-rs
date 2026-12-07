@@ -146,6 +146,15 @@ impl CandleBackend {
         // Determine cache budget dynamically (leave 2.0 GB headroom for activations/KV cache)
         let vram_headroom_bytes: u64 = 2_000 * 1024 * 1024;
         let mut free_vram = profile.gpu_vram_free_bytes.unwrap_or(0);
+        // The process-wide profile sees the most-free GPU; measure the one
+        // actually selected (`--gpu-id`), through its own context.
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(cd) = &dev {
+            if let Ok((free, _total)) = cd.cuda_stream().context().mem_get_info() {
+                free_vram = free as u64;
+            }
+        }
+        let mut measured = true;
         if free_vram == 0 && !dev.is_cpu() {
             // HardwareProfile could not measure free VRAM/unified memory. Rather than
             // guessing a generous 6-8 GB is available (which contradicts this project's
@@ -160,8 +169,11 @@ impl CandleBackend {
                 dev, CONSERVATIVE_UNMEASURED_VRAM_BYTES as f64 / 1e9
             );
             free_vram = CONSERVATIVE_UNMEASURED_VRAM_BYTES;
+            measured = false;
         }
-        self.gpu_cache_budget = free_vram.saturating_sub(vram_headroom_bytes);
+        // The fallback already is the weight budget; subtracting the headroom
+        // from it would leave zero and push every weight to the host.
+        self.gpu_cache_budget = if measured { free_vram.saturating_sub(vram_headroom_bytes) } else { free_vram };
         // Lower-only override, to exercise partial-offload placements
         // deterministically (tests, reproducing memory-pressure bugs).
         if let Some(gb) = std::env::var("LLM_WEIGHT_BUDGET_GB").ok().and_then(|v| v.parse::<f64>().ok()) {

@@ -193,21 +193,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         qpipelines: parking_lot::Mutex<HashMap<(VkWeightFormat, QKernel), wgpu::ComputePipeline>>,
         scratch: parking_lot::Mutex<Option<Scratch>>,
         max_binding: u64,
+        /// Largest single buffer the device allows (scratch buffers are capped by it).
+        max_buffer: u64,
         /// Largest m run as blocked GEMV (`LLM_VULKAN_GEMV_MAX_M`); above it, tiled GEMM.
         gemv_max_m: usize,
         /// Smallest m using the 128x128 GEMM tile (`LLM_VULKAN_GEMM128_MIN_M`).
         gemm128_min_m: usize,
     }
 
-    fn run_sync<F: std::future::Future>(fut: F) -> F::Output {
+    fn run_sync<F: std::future::Future>(fut: F) -> Result<F::Output> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| handle.block_on(fut))
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
         } else {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("failed to create tokio runtime for Vulkan init");
-            rt.block_on(fut)
+                .map_err(|e| anyhow!("failed to create a tokio runtime for Vulkan init: {e}"))?;
+            Ok(rt.block_on(fut))
         }
     }
 
@@ -223,6 +225,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 compatible_surface: None,
                 force_fallback_adapter: false,
             }))
+            .ok()?
             .ok()?;
             let info = adapter.get_info();
             Some(VulkanDeviceInfo {
@@ -242,18 +245,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
-            }))
+            }))?
             .map_err(|e| anyhow!("No Vulkan GPU adapter found: {e:?}"))?;
             let adapter_info = adapter.get_info();
             // The adapter's real limits (WebGPU defaults cap a storage
             // binding at 128 MiB, smaller than many embedding/lm_head tensors).
             let limits = adapter.limits();
             let max_binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+            let limits_max_buffer = limits.max_buffer_size;
             let (device, queue) = run_sync(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("llm-rs-vulkan"),
                 required_limits: limits,
                 ..Default::default()
-            }))
+            }))?
             .map_err(|e| anyhow!("Failed to create Vulkan device: {e}"))?;
 
             let make_pipeline = |label: &str, src: &str| {
@@ -293,6 +297,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 qpipelines: parking_lot::Mutex::new(HashMap::new()),
                 scratch: parking_lot::Mutex::new(None),
                 max_binding,
+                max_buffer: limits_max_buffer,
                 gemv_max_m: env_usize("LLM_VULKAN_GEMV_MAX_M", 16),
                 gemm128_min_m: env_usize("LLM_VULKAN_GEMM128_MIN_M", 128),
             })
@@ -303,6 +308,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         /// move only activations.
         pub fn upload_weight(&self, name: &str, fmt: VkWeightFormat, bytes: &[u8], n: usize, k: usize) -> Result<()> {
             let (be, _) = fmt.block();
+            if n == 0 || k == 0 {
+                return Err(anyhow!("vulkan weight {name}: empty shape [{n}, {k}]"));
+            }
             if k % be != 0 {
                 return Err(anyhow!("vulkan weight {name}: k={k} not a multiple of the {fmt:?} block ({be})"));
             }
@@ -423,13 +431,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if x_bytes > self.max_binding {
                 return Err(anyhow!("vulkan matmul: {m} input rows exceed the device binding limit"));
             }
+            if y_total > self.max_buffer {
+                return Err(anyhow!("vulkan matmul: {y_total} output bytes exceed the device buffer limit"));
+            }
             let kernel = self.kernel_for(m);
             let mut sguard = self.scratch.lock();
             let need_new = sguard.as_ref().is_none_or(|s| s.x_cap < x_bytes || s.y_cap < y_total);
             if need_new {
                 let (old_x, old_y) = sguard.as_ref().map_or((0, 0), |s| (s.x_cap, s.y_cap));
-                let x_cap = x_bytes.max(old_x).next_power_of_two();
-                let y_cap = y_total.max(old_y).next_power_of_two();
+                // Grow by doubling, but never past what the device can allocate.
+                let x_cap = x_bytes.max(old_x).next_power_of_two().min(self.max_buffer);
+                let y_cap = y_total.max(old_y).next_power_of_two().min(self.max_buffer);
                 let mk = |label, size, usage| {
                     self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
                 };

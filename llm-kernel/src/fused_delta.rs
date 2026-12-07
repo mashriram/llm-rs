@@ -35,10 +35,19 @@ pub fn nvrtc_available() -> bool {
     *V.get_or_init(|| {
         #[cfg(feature = "cuda")]
         {
-            match candle_core::cuda_backend::cudarc::nvrtc::compile_ptx(kernel_source(64, false)) {
-                Ok(_) => true,
-                Err(e) => {
-                    eprintln!("[llm-kernel] NVRTC unavailable ({e:?}); fused DeltaNet kernels disabled, using tensor ops");
+            // cudarc loads libnvrtc lazily and panics if it is missing, so
+            // the probe catches that as "unavailable" too.
+            let probe = std::panic::catch_unwind(|| {
+                candle_core::cuda_backend::cudarc::nvrtc::compile_ptx(kernel_source(64, false))
+            });
+            match probe {
+                Ok(Ok(_)) => true,
+                Ok(Err(e)) => {
+                    eprintln!("[llm-kernel] NVRTC unavailable ({e:?}); runtime-compiled CUDA kernels disabled");
+                    false
+                }
+                Err(_) => {
+                    eprintln!("[llm-kernel] libnvrtc could not be loaded; runtime-compiled CUDA kernels disabled");
                     false
                 }
             }
@@ -159,6 +168,8 @@ pub fn gated_delta_decode(
 
     let Device::Cuda(cd) = pool.device() else { bail!("gated_delta_decode: CUDA only") };
     let (b, h, d) = q.dims3()?;
+    crate::launch_checks::gated_delta("gated_delta_decode", q, k, v, decay, beta)?;
+    crate::launch_checks::slot_list("gated_delta_decode", slots, b)?;
     if b == 0 || h == 0 {
         // A zero-sized grid is an invalid CUDA launch: nothing to do.
         return Ok(Tensor::zeros((b, h, d), DType::F32, pool.device())?);
@@ -264,6 +275,8 @@ pub fn gated_delta_prefill(
     use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
     let candle_core::Device::Cuda(cd) = pool.device() else { bail!("gated_delta_prefill: CUDA only") };
     let (t, h, d) = q.dims3()?;
+    crate::launch_checks::gated_delta("gated_delta_prefill", q, k, v, decay, beta)?;
+    crate::launch_checks::host_slot("gated_delta_prefill", slot, pool)?;
     if t == 0 || h == 0 {
         return Ok(Tensor::zeros((t, h, d), DType::F32, pool.device())?);
     }

@@ -68,7 +68,7 @@ fn device_kernels(dev: &Device) -> bool {
 pub fn gated_act(gate: &Tensor, up: &Tensor, act: GateAct) -> Result<Tensor> {
     let gate = act.compose_input(gate)?;
     let (gate, up) = align(gate, up.clone())?;
-    if gate.dims() == up.dims() && kernel_dtype_ok(gate.dtype()) && device_kernels(gate.device()) {
+    if gate.dims() == up.dims() && gate.elem_count() > 0 && kernel_dtype_ok(gate.dtype()) && device_kernels(gate.device()) {
         return run_gated(&gate.contiguous()?, &up.contiguous()?, act);
     }
     let a = act.compose(&gate)?;
@@ -89,7 +89,7 @@ pub fn add_rms_norm(x: &Tensor, y: &Tensor, w: &Tensor, eps: f32) -> Result<(Ten
     let (x, y) = align(x.clone(), y.clone())?;
     let d = *x.dims().last().ok_or_else(|| anyhow!("add_rms_norm: scalar input"))?;
     let w = if w.dtype() == x.dtype() { w.clone() } else { w.to_dtype(x.dtype())? };
-    if x.dims() == y.dims() && w.elem_count() == d && kernel_dtype_ok(x.dtype()) && device_kernels(x.device()) {
+    if x.dims() == y.dims() && d > 0 && x.elem_count() > 0 && w.elem_count() == d && kernel_dtype_ok(x.dtype()) && device_kernels(x.device()) {
         return run_add_rms(&x.contiguous()?, &y.contiguous()?, &w.contiguous()?, eps);
     }
     let sum = x.broadcast_add(&y)?;

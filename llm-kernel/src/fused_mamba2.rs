@@ -147,6 +147,8 @@ pub fn decode(
     let candle_core::Device::Cuda(cd) = pool.device() else { bail!("fused mamba2: CUDA only") };
     let (b, h, p) = x.dims3()?;
     let n = b_exp.dim(2)?;
+    crate::launch_checks::mamba2("mamba2 decode", x, b_exp, c_exp, dt, da, d_skip)?;
+    crate::launch_checks::slot_list("mamba2 decode", slots, b)?;
     if b == 0 || h == 0 {
         return Ok(Tensor::zeros((b, h, p), DType::F32, pool.device())?);
     }
@@ -196,6 +198,8 @@ pub fn prefill(
     let candle_core::Device::Cuda(cd) = pool.device() else { bail!("fused mamba2: CUDA only") };
     let (t, h, p) = x.dims3()?;
     let n = b_exp.dim(2)?;
+    crate::launch_checks::mamba2("mamba2 prefill", x, b_exp, c_exp, dt, da, d_skip)?;
+    crate::launch_checks::host_slot("mamba2 prefill", slot, pool)?;
     if t == 0 || h == 0 {
         return Ok(Tensor::zeros((t, h, p), DType::F32, pool.device())?);
     }

@@ -10,6 +10,12 @@ use std::collections::HashMap;
 
 use super::ops::{ComputeGraph, Operator};
 
+/// Values the runtime reads by name rather than through an op input: the
+/// final logits, and the per-layer output gate PagedAttention applies.
+fn read_outside_graph(name: &str) -> bool {
+    name == "logits" || name == "raw_logits" || (name.starts_with("layer_") && name.ends_with("_q_gate"))
+}
+
 /// Rewrite in place; returns the number of fusions applied.
 pub fn fuse_elementwise(graph: &mut ComputeGraph) -> usize {
     if std::env::var("LLM_FUSE_ELEMENTWISE").as_deref() == Ok("0") {
@@ -19,6 +25,13 @@ pub fn fuse_elementwise(graph: &mut ComputeGraph) -> usize {
     for op in &graph.ops {
         for n in op.input_names() {
             *consumers.entry(n).or_insert(0) += 1;
+        }
+        // Values read outside op inputs count as an extra consumer, so they
+        // are never fused away.
+        for n in op.output_names() {
+            if read_outside_graph(&n) {
+                *consumers.entry(n).or_insert(0) += 1;
+            }
         }
     }
     let ops = std::mem::take(&mut graph.ops);
@@ -117,6 +130,15 @@ mod tests {
         g.add_op(Operator::Activation { input: "g".into(), output: "ga".into(), act: HiddenAct::SiLU });
         g.add_op(Operator::Mul { lhs: "ga".into(), rhs: "u".into(), output: "m".into() });
         g.add_op(Operator::Add { lhs: "ga".into(), rhs: "m".into(), output: "o".into() });
+        assert_eq!(fuse_elementwise(&mut g), 0);
+    }
+
+    #[test]
+    fn keeps_activation_read_outside_the_graph() {
+        // PagedAttention reads `layer_N_q_gate` by name, not as an op input.
+        let mut g = ComputeGraph::new();
+        g.add_op(Operator::Activation { input: "g".into(), output: "layer_3_q_gate".into(), act: HiddenAct::SiLU });
+        g.add_op(Operator::Mul { lhs: "layer_3_q_gate".into(), rhs: "u".into(), output: "m".into() });
         assert_eq!(fuse_elementwise(&mut g), 0);
     }
 }

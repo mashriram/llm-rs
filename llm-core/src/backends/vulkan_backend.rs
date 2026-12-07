@@ -73,6 +73,14 @@ impl LlmBackend for VulkanBackend {
         self.inner.clear_sequence(seq_id);
     }
 
+    fn max_running_sequences(&self) -> Option<usize> {
+        self.inner.max_running_sequences()
+    }
+
+    fn release_cached_memory(&self) {
+        self.inner.release_cached_memory();
+    }
+
     fn eos_token_id(&self) -> Option<u32> {
         self.inner.eos_token_id()
     }
