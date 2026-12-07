@@ -147,10 +147,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     /// Workgroup grid for a quantized matmul of `n` output features over `m` rows.
-    pub(crate) fn qdispatch(kernel: QKernel, n: usize, m: usize) -> (u32, u32, u32) {
+    pub(crate) fn qdispatch(kernel: QKernel, fmt: VkWeightFormat, n: usize, m: usize, k: usize) -> (u32, u32, u32) {
         match kernel {
             QKernel::Gemv(_) => {
-                let groups = (n as u32).div_ceil(8);
+                let groups = (n as u32).div_ceil(crate::vulkan_quant::gemv_rows(fmt, m, k) as u32);
                 let gx = groups.min(65535);
                 (gx, groups.div_ceil(gx), (m as u32).div_ceil(GEMV_MAX_M as u32))
             }
@@ -161,7 +161,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     /// Uniform parameters of the quantized matmul shaders.
     pub(crate) fn qparams(n: usize, k: usize, m: usize, fmt: VkWeightFormat) -> [u32; 4] {
-        [n as u32, k as u32, m as u32, fmt.row_bytes(k) as u32]
+        [n as u32, k as u32, m as u32, fmt.device_row_bytes(k) as u32]
     }
 
     /// A resident weight as the device executor needs it.
@@ -218,7 +218,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         weights: parking_lot::RwLock<HashMap<String, VkWeight>>,
         weight_bytes: std::sync::atomic::AtomicU64,
         /// (format, is_gemm) -> pipeline, compiled on first use.
-        qpipelines: parking_lot::Mutex<HashMap<(VkWeightFormat, QKernel), wgpu::ComputePipeline>>,
+        /// Keyed by format, kernel and the GEMV launch shape (lanes, rows).
+        qpipelines: parking_lot::Mutex<HashMap<(VkWeightFormat, QKernel, (usize, usize)), wgpu::ComputePipeline>>,
         scratch: parking_lot::Mutex<Option<Scratch>>,
         /// One explicit layout shared by every qmatmul variant (GEMV per M,
         /// GEMM tiles), so a bind group built once works with all of them.
@@ -371,8 +372,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if bytes.len() < need {
                 return Err(anyhow!("vulkan weight {name}: {} bytes < {need} for [{n}, {k}] {fmt:?}", bytes.len()));
             }
+            let dev_need = fmt.device_row_bytes(k) * n;
             // One spare word: unaligned shader reads load the following word.
-            let padded = (need + 4).next_multiple_of(4) as u64;
+            let padded = (dev_need + 4).next_multiple_of(4) as u64;
             if padded > self.max_binding {
                 return Err(anyhow!(
                     "vulkan weight {name}: {padded} bytes exceeds the device's {} byte storage binding limit",
@@ -387,7 +389,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             });
             {
                 let mut view = buf.slice(..).get_mapped_range_mut();
-                view[..need].copy_from_slice(&bytes[..need]);
+                fmt.to_device_layout(&bytes[..need], &mut view[..dev_need]);
             }
             buf.unmap();
             self.weight_bytes.fetch_add(padded, std::sync::atomic::Ordering::Relaxed);
@@ -417,9 +419,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         /// Pipeline and grid for a quantized matmul over `m` activation rows.
-        pub(crate) fn qmatmul_kernel(&self, fmt: VkWeightFormat, n: usize, m: usize) -> (wgpu::ComputePipeline, (u32, u32, u32)) {
+        pub(crate) fn qmatmul_kernel(&self, fmt: VkWeightFormat, n: usize, k: usize, m: usize) -> (wgpu::ComputePipeline, (u32, u32, u32)) {
             let kernel = self.kernel_for(m);
-            (self.qpipeline(fmt, kernel), qdispatch(kernel, n, m))
+            (self.qpipeline(fmt, kernel, k), qdispatch(kernel, fmt, n, m, k))
         }
 
         pub fn has_weight(&self, name: &str) -> bool {
@@ -436,9 +438,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             self.weights.read().get(name).map(|w| (w.n, w.k))
         }
 
-        fn qpipeline(&self, fmt: VkWeightFormat, kernel: QKernel) -> wgpu::ComputePipeline {
+        fn qpipeline(&self, fmt: VkWeightFormat, kernel: QKernel, k: usize) -> wgpu::ComputePipeline {
+            let shape = match kernel {
+                QKernel::Gemv(m) => crate::vulkan_quant::gemv_shape(fmt, m as usize, k),
+                _ => (0, 0),
+            };
             let mut c = self.qpipelines.lock();
-            c.entry((fmt, kernel))
+            c.entry((fmt, kernel, shape))
                 .or_insert_with(|| {
                     let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("qmatmul"),
@@ -449,13 +455,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         QKernel::Gemm64 => ("gemm", 1),
                         QKernel::Gemm128 => ("gemm128", 1),
                     };
+                    // `R` exists only in the dedicated GEMV modules (an
+                    // override a module doesn't declare is an error).
+                    let mut constants = vec![("M", f64::from(m))];
+                    if matches!(kernel, QKernel::Gemv(_)) && crate::vulkan_quant::special_gemv(fmt).is_some() {
+                        constants.push(("L", shape.0 as f64));
+                        constants.push(("R", shape.1 as f64));
+                    }
                     self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some("qmatmul"),
                         layout: Some(&self.qpipeline_layout),
                         module: &shader,
                         entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &[("M", f64::from(m))],
+                            constants: &constants,
                             ..Default::default()
                         },
                         cache: None,
@@ -537,7 +550,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let s = sguard.as_ref().ok_or_else(|| anyhow!("vulkan scratch missing"))?;
             let mut uni = vec![0u8; ALIGN as usize * plan.len()];
             for (i, (w, _, _)) in plan.iter().enumerate() {
-                let params = QParams { n: w.n as u32, k: w.k as u32, m: m as u32, row_bytes: w.fmt.row_bytes(w.k) as u32 };
+                let params = QParams { n: w.n as u32, k: w.k as u32, m: m as u32, row_bytes: w.fmt.device_row_bytes(w.k) as u32 };
                 let o = i * ALIGN as usize;
                 uni[o..o + 16].copy_from_slice(bytemuck::bytes_of(&params));
             }
@@ -547,7 +560,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 for (i, (w, y_off, y_bytes)) in plan.iter().enumerate() {
-                    let pipe = self.qpipeline(w.fmt, kernel);
+                    let pipe = self.qpipeline(w.fmt, kernel, w.k);
                     fn bind(buf: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
                         wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset, size: std::num::NonZeroU64::new(size) })
                     }
@@ -563,7 +576,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     });
                     pass.set_pipeline(&pipe);
                     pass.set_bind_group(0, &bg, &[]);
-                    let (gx, gy, gz) = qdispatch(kernel, w.n, m);
+                    let (gx, gy, gz) = qdispatch(kernel, w.fmt, w.n, m, w.k);
                     pass.dispatch_workgroups(gx, gy, gz);
                 }
             }
@@ -605,11 +618,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         /// Compiles both GEMM tiles and every GEMV specialisation for `fmt`
         /// up front, so first-token latency doesn't include shader builds.
         pub fn warm_pipelines(&self, fmt: VkWeightFormat) {
-            for m in 1..=GEMV_MAX_M as u32 {
-                let _ = self.qpipeline(fmt, QKernel::Gemv(m));
+            // GEMV pipelines depend on k (launch shape): one per distinct k
+            // among this format's resident weights.
+            let mut ks: Vec<usize> = self.weights.read().values().filter(|w| w.fmt == fmt).map(|w| w.k).collect();
+            ks.sort_unstable();
+            ks.dedup();
+            for &k in &ks {
+                for m in 1..=GEMV_MAX_M as u32 {
+                    let _ = self.qpipeline(fmt, QKernel::Gemv(m), k);
+                }
             }
-            let _ = self.qpipeline(fmt, QKernel::Gemm64);
-            let _ = self.qpipeline(fmt, QKernel::Gemm128);
+            let _ = self.qpipeline(fmt, QKernel::Gemm64, 0);
+            let _ = self.qpipeline(fmt, QKernel::Gemm128, 0);
         }
 
         fn readback_f32(&self, out_buf: &wgpu::Buffer, count: usize) -> Result<Vec<f32>> {
@@ -938,6 +958,24 @@ mod tests {
                 assert!(diff <= 1e-3 * scale, "{dt:?} m={m}: max diff {diff} (scale {scale})");
             }
         }
+        // Long rows take the 32-lane launch shape of the dedicated GEMVs
+        // (k > 4096; 18 superblocks, not a multiple of the lane groups).
+        let (n2, k2) = (40usize, 4608usize);
+        let w2 = Tensor::randn(0f32, 1.0, (n2, k2), &cpu).unwrap();
+        for dt in [GgmlDType::Q4K, GgmlDType::Q6K] {
+            let q = QTensor::quantize(&w2, dt).unwrap();
+            let name = format!("long_{dt:?}");
+            vk.upload_weight(&name, VkWeightFormat::from_ggml(dt).unwrap(), &q.data().unwrap(), n2, k2).unwrap();
+            let wd = q.dequantize(&cpu).unwrap();
+            for m in [1usize, 3, 8] {
+                let x = Tensor::randn(0f32, 1.0, (m, k2), &cpu).unwrap();
+                let want: Vec<f32> = x.matmul(&wd.t().unwrap()).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+                let got = vk.matmul_weight(&name, &x.flatten_all().unwrap().to_vec1::<f32>().unwrap(), m).unwrap();
+                let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let diff = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+                assert!(diff <= 1e-3 * scale, "{dt:?} k={k2} m={m}: max diff {diff} (scale {scale})");
+            }
+        }
         // One batched submit returns exactly what the single calls do.
         let names = ["w_Q8_0", "w_Q4K", "w_Q6K"];
         for m in [1usize, 13, 70] {
@@ -970,6 +1008,88 @@ mod tests {
                 let ms = t.elapsed().as_secs_f64() * 1e3 / it as f64;
                 let gbs = vk.weight_bytes() as f64 / 1e6 / ms; // resident bytes of this weight only
                 eprintln!("[{dt:?} {n}x{k}] m={m} {:?}: {ms:.3} ms/call  {:.0} GFLOP/s  {gbs:.0} GB/s", vk.kernel_for(m), 2.0 * (n * k * m) as f64 / 1e6 / ms);
+            }
+        }
+    }
+
+    /// Kernel-only timing (run with --ignored --nocapture): 200 dispatches
+    /// of one matmul in one submit, so submit/readback cost is excluded.
+    /// Shapes are Qwen3-4B's projections and lm_head.
+    #[test]
+    #[ignore]
+    fn probe_kernel_bandwidth() {
+        use wgpu::util::DeviceExt;
+        let Ok(vk) = VulkanContext::try_new() else { return };
+        eprintln!("adapter: {}", vk.info.name);
+        let cpu = Device::Cpu;
+        let shapes = [
+            (GgmlDType::Q4K, 9728usize, 2560usize),
+            (GgmlDType::Q4K, 4096, 2560),
+            (GgmlDType::Q4K, 2560, 9728),
+            (GgmlDType::Q6K, 2560, 9728),
+            (GgmlDType::Q6K, 1024, 2560),
+            (GgmlDType::Q6K, 151936, 2560),
+        ];
+        let ms: Vec<usize> = std::env::var("PROBE_M")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| vec![1, 2, 4, 8]);
+        for (dt, n, k) in shapes {
+            let w = Tensor::randn(0f32, 1.0, (n, k), &cpu).unwrap();
+            let q = QTensor::quantize(&w, dt).unwrap();
+            let fmt = VkWeightFormat::from_ggml(dt).unwrap();
+            vk.clear_weights();
+            vk.upload_weight("p", fmt, &q.data().unwrap(), n, k).unwrap();
+            let rw = vk.resident_weight("p").unwrap();
+            let dev = vk.device();
+            for &m in &ms {
+                let x = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&vec![0.5f32; m * k]),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let y = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: None,
+                    size: (m * n * 4) as u64,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                });
+                let params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&imp::qparams(n, k, m, fmt)),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: vk.qbind_layout(),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: rw.buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: x.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: y.as_entire_binding() },
+                    ],
+                });
+                let (pipe, (gx, gy, gz)) = vk.qmatmul_kernel(fmt, n, k, m);
+                let run = |iters: usize| {
+                    let mut enc = dev.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&pipe);
+                        pass.set_bind_group(0, &bg, &[]);
+                        for _ in 0..iters {
+                            pass.dispatch_workgroups(gx, gy, gz);
+                        }
+                    }
+                    vk.queue().submit(Some(enc.finish()));
+                    let _ = dev.poll(wgpu::PollType::Wait);
+                };
+                run(5);
+                let iters = 200;
+                let t = std::time::Instant::now();
+                run(iters);
+                let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let bytes = fmt.row_bytes(k) * n;
+                eprintln!("[{dt:?} {n}x{k}] m={m}: {us:8.1} us  {:6.1} GB/s", bytes as f64 / 1e3 / us);
             }
         }
     }

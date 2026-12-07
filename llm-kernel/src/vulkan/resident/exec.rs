@@ -443,7 +443,7 @@ impl Program {
         match disp {
             Dispatch::RmsNorm { x, group, .. } => (p.rmsnorm.clone(), rows_grid(self.rows(*x, d) * self.width(*x) / group)),
             Dispatch::AddRmsNorm { a, group, .. } => (p.add_rmsnorm.clone(), rows_grid(self.rows(*a, d) * self.width(*a) / group)),
-            Dispatch::MatMul { x, w, .. } => self.vk.qmatmul_kernel(w.fmt, w.n, self.rows(*x, d)),
+            Dispatch::MatMul { x, w, .. } => self.vk.qmatmul_kernel(w.fmt, w.n, w.k, self.rows(*x, d)),
             Dispatch::Bias { y, .. } => (p.bias.clone(), elems_grid(self.rows(*y, d) * self.width(*y))),
             Dispatch::Rope { x, head_dim, .. } => {
                 (p.rope.clone(), elems_grid(self.rows(*x, d) * self.width(*x) / head_dim * (head_dim / 2)))

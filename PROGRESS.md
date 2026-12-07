@@ -1,5 +1,58 @@
 # Progress
 
+## Vulkan: dedicated Q4_K / Q6_K GEMV kernels, 2026-12-07
+
+Decode on Vulkan is the quantized GEMV, so Q4_K and Q6_K (the formats of
+Q4_K_M checkpoints) now have dedicated kernels instead of the generic
+`prep`/`quad` decoder:
+- Each lane decodes whole bytes (both nibbles of every word loaded) and
+  reads block scales once per sub-block. It dots as
+  `d*sc*(q.x) - dmin*m*sum(x)`, so the decode is shared by all `m`
+  activation rows.
+- Q6_K blocks (210 B) are repacked to 212 B at upload, so every read is
+  word-aligned. The generic GEMM decoders use the same layout.
+- Launch shape (`vulkan_quant::gemv_shape`):
+  - 16 lanes per row for k <= 4096 (short rows otherwise spend most of a
+    32-lane group idle or in the reduction), 32 above.
+  - Two output rows per lane when m > 1 (each activation load feeds
+    both), one at m = 1 (fewer live registers).
+  - Pipeline constants `L` and `R`; `LLM_VULKAN_GEMV_LANES` overrides for
+    tuning.
+- New `probe_kernel_bandwidth` (ignored test) times 200 dispatches in one
+  submit, so submit/readback cost is excluded.
+
+| kernel, RTX 2000 Ada, m=1 (us) | before | after |
+|---|---|---|
+| Q4_K 9728x2560 (gate/up) | 210 | 96 (146 GB/s) |
+| Q4_K 4096x2560 (q) | 67 | 44 |
+| Q4_K 2560x9728 (down) | 139 | 93 (150 GB/s) |
+| Q6_K 2560x9728 (down) | 215 | 109 (187 GB/s) |
+| Q6_K 151936x2560 (lm_head) | 4956 | 2733 |
+| Q4_K 9728x2560, m=8 | 770 | 391 |
+
+| Qwen3-4B Q4_K_M decode tok/s | before | after | llama.cpp Vulkan |
+|---|---|---|---|
+| RTX 2000 Ada | 22.7 | 34.3 | 55.4 |
+| Radeon 780M (RADV) | 12.9 | 17.1 | 19.7 |
+
+Qwen2.5-0.5B Q4_K_M: 98.5 -> 101 tok/s decode (that model's main
+matmuls are Q5_0/Q8_0, so they still use the generic kernel). Greedy
+tokens are unchanged and all 12 regression cases match.
+
+Tests:
+- All 9 formats x m in {1,3,8,13,70,200}.
+- New: Q4_K/Q6_K at k = 4608 (the 32-lane shape, 18 superblocks).
+- Pass on NVIDIA, RADV and lavapipe.
+
+Remaining gap on NVIDIA (29 ms per token vs llama.cpp's 18):
+- The summed kernel times are ~21 ms, so ~8 ms is lost between ~250
+  separately-drained dispatches. Next: fuse matmuls that share an input
+  (q/k/v, gate/up) into one dispatch.
+- Still at ~117 GB/s: lm_head (2.7 ms) and m = 8 batched decode
+  (~4x the m = 1 cost).
+- Prefill (82 tok/s vs 2021) is the GEMM; that needs a cooperative-matrix
+  / f16 kernel.
+
 ## Vulkan: whole-step device-resident execution, 2026-12-07
 
 With `LLM_FORCE_VULKAN=1`, a decoder graph now runs as ONE device program
