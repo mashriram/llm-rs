@@ -450,12 +450,12 @@ fn st4(mm: u32, nn: u32, v: vec4<f32>) {{
     ) + &special_gemv(fmt).map(|f| format!("{f}{GEMV_TWO_ROWS}")).unwrap_or_default()
 }
 
-/// Dedicated `gemv` entry points (same bindings and grid as the generic
-/// one: 8 rows x 32 lanes per 256-thread workgroup, z = 8-row activation
-/// block). Each lane decodes whole bytes - both nibbles of every word it
-/// loads - with block scales read once per sub-block, and dots as
-/// `d * sc * (q . x) - dmin * m * sum(x)`, so decode work is shared by all
-/// `M` activation rows. Half-warps take alternate 256-element superblocks.
+/// Dedicated `gemv` entry points (same bindings as the generic one; launch
+/// shape from [`gemv_shape`], z = 8-row activation block). Each lane decodes
+/// whole bytes - both nibbles of every word it loads - with block scales
+/// read once per sub-block, scales them into f32 weights
+/// (`d * sc * q - dmin * m`) once, and dots those with every one of the `M`
+/// activation rows.
 pub(crate) fn special_gemv(fmt: VkWeightFormat) -> Option<&'static str> {
     match fmt {
         VkWeightFormat::Q4K => Some(GEMV_Q4K),
@@ -477,7 +477,9 @@ pub fn gemv_shape(fmt: VkWeightFormat, m: usize, k: usize) -> (usize, usize) {
     // `LLM_VULKAN_GEMV_LANES` (8, 16 or 32) overrides for tuning.
     static LANES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let forced = *LANES.get_or_init(|| std::env::var("LLM_VULKAN_GEMV_LANES").ok().and_then(|v| v.parse().ok()));
-    let lanes = forced.unwrap_or(if k <= 4096 { 16 } else { 32 }).clamp(min_lanes, 32);
+    // The kernel needs a power of two (it divides 256 and is a multiple of
+    // the lanes per superblock); an override is rounded up to one.
+    let lanes = forced.unwrap_or(if k <= 4096 { 16 } else { 32 }).clamp(min_lanes, 32).next_power_of_two();
     (lanes, if m > 1 { 2 } else { 1 })
 }
 
