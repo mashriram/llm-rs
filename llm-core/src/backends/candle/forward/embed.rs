@@ -1,0 +1,138 @@
+//! Token embedding and multimodal (vision/audio) embedding splicing.
+
+use super::super::*;
+use super::step::{RangeState, Step};
+
+impl CandleBackend {
+    pub(super) fn exec_embed(
+        &self,
+        st: &Step<'_>,
+        rs: &mut RangeState<'_>,
+        ctx: &mut ExecContext,
+        _idx: usize,
+        op: &Operator,
+    ) -> Result<()> {
+        let Step { batch, meta, dev, image_seqs, audio_seqs, media_pre_divide, .. } = *st;
+        let RangeState { local_cache, visual_segs, audio_segs, media_spans, .. } = rs;
+        match op {
+            Operator::Embed { input_ids, weight, output } => {
+                let ids = ctx.get(input_ids)?;
+                let table = self.get_weight(weight, local_cache)?;
+                let (b_sz, seq_len) = ids.dims2()?;
+                let out = if table.device().is_cpu() {
+                    let ids_cpu = ids.to_device(&Device::Cpu)?;
+                    let ids_flat = ids_cpu.flatten_all()?;
+                    let out_flat = table.index_select(&ids_flat, 0)?;
+                    let out_cpu = out_flat.reshape((b_sz, seq_len, table.dim(1)?))?;
+                    out_cpu.to_device(&self.device)?
+                } else {
+                    let ids_flat = ids.flatten_all()?;
+                    let out_flat = table.index_select(&ids_flat, 0)?;
+                    out_flat.reshape((b_sz, seq_len, table.dim(1)?))?
+                };
+                // Normalize to compute_dtype at the embedding stage so all downstream
+                // activations flow in a consistent dtype (avoids F32/F16 mix from GGUF dequant)
+                let out = if out.dtype() != self.compute_dtype {
+                    out.to_dtype(self.compute_dtype)?
+                } else {
+                    out
+                };
+                ctx.insert(output.clone(), out);
+            }
+            Operator::VisualEmbed { pixel_values: _, output } => {
+                let hidden = meta.hidden_dim;
+                if visual_segs.is_empty() && !image_seqs.is_empty() {
+                    let enc = self.vision_encoder_on_device()?;
+                    for (si, sources) in image_seqs {
+                        let mut encoded = Vec::with_capacity(sources.len());
+                        for src in sources.iter() {
+                            let px = crate::backends::vision::load_image_with_norm(
+                                src, enc.image_size, enc.image_mean, enc.image_std, &dev,
+                            )
+                            .with_context(|| format!("sequence {}: failed to load image {}", batch.seq_ids[*si], src.describe()))?
+                            .to_dtype(self.compute_dtype)?;
+                            encoded.push(enc.encode(&px)?);
+                        }
+                        visual_segs.push((*si, encoded));
+                    }
+                }
+                let out = match visual_segs.first().and_then(|(_, v)| v.first()) {
+                    Some(t) => t.clone(),
+                    None => Tensor::zeros((1, 1, hidden), self.compute_dtype, &self.device)?,
+                };
+                ctx.insert(output.clone(), out);
+            }
+            Operator::SpliceTensors { text_embeds, visual_embeds: _, output } => {
+                let t_emb = ctx.get(text_embeds)?;
+                // See `media_pre_divide` above for when embed_scale is cancelled.
+                let (out, spans) = crate::backends::multimodal::splice_media(
+                    &t_emb, &batch.token_ids, &batch.cu_seqlens, &visual_segs, "image", media_pre_divide,
+                )?;
+                media_spans.extend(spans);
+                ctx.insert(output.clone(), out);
+            }
+            Operator::AudioEmbed { audio_values: _, output } => {
+                let hidden = meta.hidden_dim;
+                if audio_segs.is_empty() && !audio_seqs.is_empty() {
+                    let enc = self.audio_encoder_on_device()?;
+                    for (si, sources) in audio_seqs {
+                        let mut encoded = Vec::with_capacity(sources.len());
+                        for src in sources.iter() {
+                            let (mel, valid_frames) = crate::backends::audio::load_audio(src, &dev, enc.architecture)
+                                .with_context(|| format!("sequence {}: failed to load audio {}", batch.seq_ids[*si], src.describe()))?;
+                            encoded.push(enc.encode(&mel.to_dtype(self.compute_dtype)?, valid_frames)?);
+                        }
+                        audio_segs.push((*si, encoded));
+                    }
+                }
+                let out = match audio_segs.first().and_then(|(_, v)| v.first()) {
+                    Some(t) => t.clone(),
+                    None => Tensor::zeros((1, 1, hidden), self.compute_dtype, &self.device)?,
+                };
+                ctx.insert(output.clone(), out);
+            }
+            Operator::SpliceAudioTensors { text_embeds, audio_embeds: _, output } => {
+                let t_emb = ctx.get(text_embeds)?;
+                let (out, spans) = crate::backends::multimodal::splice_media(
+                    &t_emb, &batch.token_ids, &batch.cu_seqlens, &audio_segs, "audio", media_pre_divide,
+                )?;
+                media_spans.extend(spans);
+                ctx.insert(output.clone(), out);
+            }
+            Operator::DeepStackFuse { input, layer_idx, output } => {
+                let in_t = ctx.get(input)?;
+                let hidden_dim = meta.hidden_dim;
+                // Position of this layer among the DeepStack layers.
+                let ds_idx = meta.is_deepstack_layers.as_ref().and_then(|flags| {
+                    if !flags.get(*layer_idx).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    Some(flags[..*layer_idx].iter().filter(|&&f| f).count())
+                });
+                let out = match ds_idx {
+                    Some(idx) if !visual_segs.is_empty() => {
+                        // DeepStack features are concatenated after the main
+                        // embedding on the channel axis: slice feature `idx`.
+                        let feats: Vec<crate::backends::multimodal::SeqMedia> = visual_segs
+                            .iter()
+                            .map(|(si, es)| {
+                                let v = es
+                                    .iter()
+                                    .map(|e| e.narrow(2, (1 + idx) * hidden_dim, hidden_dim))
+                                    .collect::<candle_core::Result<Vec<_>>>()?;
+                                Ok((*si, v))
+                            })
+                            .collect::<Result<_>>()?;
+                        crate::backends::multimodal::splice_media(
+                            &in_t, &batch.token_ids, &batch.cu_seqlens, &feats, "image", None,
+                        )?.0
+                    }
+                    _ => in_t.clone(),
+                };
+                ctx.insert(output.clone(), out);
+            }
+            other => return Err(anyhow!("exec_embed: operator routed to the wrong family: {other:?}")),
+        }
+        Ok(())
+    }
+}

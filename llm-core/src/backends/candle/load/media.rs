@@ -1,0 +1,134 @@
+//! Vision / audio encoders: locate the projector, probe each encoder once,
+//! and record what media the loaded model accepts.
+
+use super::super::*;
+
+impl CandleBackend {
+    /// Attaches (lazily loaded) media encoders and updates `meta`'s media fields.
+    pub(super) fn attach_media_encoders(&mut self, path: &Path, meta: &mut ModelMeta) -> Result<()> {
+        let dev = self.device.clone();
+        let is_gguf = self.weights_from_gguf;
+        let custom_mmproj = self.custom_mmproj_path.clone();
+
+        // Media encoders: probe each once on the HOST to measure how many
+        // embeddings one image / audio clip becomes (callers size prompt
+        // placeholder runs from these numbers, so they never drift from what
+        // the encoder emits), then drop it. The device copy loads lazily on
+        // the first request carrying that media type, so text-only serving
+        // spends no device memory on media towers. LLM_EAGER_MEDIA=1 loads
+        // them onto the device now instead.
+        //
+        // An encoder that cannot run its probe is DISABLED, not fatal: the
+        // text model still serves and a request attaching that media type
+        // gets an explicit "this model does not accept image/audio input".
+        let eager_media = matches!(std::env::var("LLM_EAGER_MEDIA").as_deref(), Ok("1") | Ok("true"));
+        let media_path = || {
+            custom_mmproj.clone().unwrap_or_else(|| {
+                if is_gguf {
+                    find_mmproj_path(path).unwrap_or_else(|| path.to_path_buf())
+                } else {
+                    path.to_path_buf()
+                }
+            })
+        };
+        self.vision_src = None;
+        self.audio_src = None;
+        *self.vision_encoder.lock() = None;
+        *self.audio_encoder.lock() = None;
+        // Media can only reach the model through the graph's splice ops. A
+        // graph without them (e.g. a text-only ATen export, which does not
+        // contain the HF media merge) cannot consume images/audio: skip the
+        // encoders and let requests carrying media fail explicitly instead
+        // of silently ignoring the attachment.
+        let (graph_takes_images, graph_takes_audio) = self.graph.as_ref().map_or((false, false), |g| {
+            (
+                g.ops.iter().any(|o| matches!(o, Operator::SpliceTensors { .. })),
+                g.ops.iter().any(|o| matches!(o, Operator::SpliceAudioTensors { .. })),
+            )
+        });
+        for (has, takes, kind) in [
+            (&mut meta.has_vision_encoder, graph_takes_images, "image"),
+            (&mut meta.has_audio_encoder, graph_takes_audio, "audio"),
+        ] {
+            if *has && !takes {
+                println!("  [mmproj] {kind} input not available: this graph has no media splice (text-only export); requests with {kind}s are rejected");
+                *has = false;
+            }
+        }
+        if meta.has_vision_encoder {
+            let vision_path = media_path();
+            let probe_on = |d: &Device| -> Result<usize> {
+                let enc = VisionEncoder::load(&vision_path, d)?;
+                let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
+                let px = Tensor::zeros((1, 3, enc.image_size, enc.image_size), dt, d)?;
+                let n = enc.encode(&px)?.dim(1)?;
+                d.synchronize()?;
+                Ok(n)
+            };
+            // On the device while it is still empty (fast); the encoder is
+            // dropped right after. The host probe only measures, it never
+            // serves requests - those always run on the compute device.
+            // Retry on the host only when the device lacked memory; any other
+            // failure (unsupported weights, ...) would fail there too.
+            let probe = probe_on(&dev).or_else(|e| {
+                if format!("{e:?}").contains("OUT_OF_MEMORY") {
+                    tracing::info!("vision probe ran out of device memory; measuring on the host");
+                    probe_on(&Device::Cpu)
+                } else {
+                    Err(e)
+                }
+            });
+            match probe {
+                Ok(n) => {
+                    println!("  [mmproj] vision encoder: one image = {n} embeddings (loads onto the device on first image)");
+                    meta.image_token_count = Some(n);
+                    self.vision_src = Some(vision_path.clone());
+                    if eager_media {
+                        *self.vision_encoder.lock() = Some(std::sync::Arc::new(VisionEncoder::load(&vision_path, &dev)?));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("vision encoder failed its load-time probe; image input DISABLED: {e:#}");
+                    println!("  [mmproj] vision encoder DISABLED (probe failed: {e:#})");
+                }
+            }
+        }
+        if meta.has_audio_encoder {
+            let audio_path = media_path();
+            let probe_on = |d: &Device| -> Result<usize> {
+                let enc = AudioEncoder::load(&audio_path, d)?;
+                let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
+                let wav = crate::types::MediaSource::Bytes(silent_wav_16k(16_000).into());
+                let (mel, valid) = crate::backends::audio::load_audio(&wav, d, enc.architecture)?;
+                let n = enc.encode(&mel.to_dtype(dt)?, valid)?.dim(1)?;
+                d.synchronize()?;
+                Ok(n)
+            };
+            // Retry on the host only when the device lacked memory; any other
+            // failure (unsupported weights, ...) would fail there too.
+            let probe = probe_on(&dev).or_else(|e| {
+                if format!("{e:?}").contains("OUT_OF_MEMORY") {
+                    tracing::info!("audio probe ran out of device memory; measuring on the host");
+                    probe_on(&Device::Cpu)
+                } else {
+                    Err(e)
+                }
+            });
+            match probe {
+                Ok(n) => {
+                    println!("  [mmproj] audio encoder: one clip = {n} embeddings (loads onto the device on first clip)");
+                    meta.audio_token_count = Some(n);
+                    self.audio_src = Some(audio_path.clone());
+                    if eager_media {
+                        *self.audio_encoder.lock() = Some(std::sync::Arc::new(AudioEncoder::load(&audio_path, &dev)?));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("audio encoder failed its load-time probe; audio input DISABLED: {e:#}");
+                    println!("  [mmproj] audio encoder DISABLED (probe failed: {e:#})");
+                }
+            }
+        }
+        Ok(())
+    }
+}

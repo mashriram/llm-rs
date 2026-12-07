@@ -1,0 +1,190 @@
+//! Quantized weight preparation after the graph is installed: eager
+//! dequantization or QMatMul caching, densifying unquantized matmuls, MoE
+//! expert layout.
+
+use super::super::*;
+
+impl CandleBackend {
+    /// Caches every quantized weight in the form the forward pass uses.
+    pub(super) fn prepare_quantized_weights(&mut self) -> Result<()> {
+        // Eagerly pre-dequantize all weights in parallel/sequence into deq_cache to eliminate TTFT latency
+        if !self.quantized_weights.is_empty() {
+            if self.explicit_dequantize {
+                println!("Eagerly dequantizing and caching {} GGUF weights...", self.quantized_weights.len());
+                let mut local_cache = HashMap::new();
+                let mut simulated_used = 0u64;
+                
+                // Sort weight names layer-wise to prioritize caching the earlier layers
+                let mut names: Vec<String> = self.quantized_weights.keys().cloned().collect();
+                names.sort_by(|a, b| {
+                    let get_layer = |name: &str| -> usize {
+                        if name.starts_with("model.layers.") {
+                            let remain = &name["model.layers.".len()..];
+                            if let Some(pos) = remain.find('.') {
+                                if let Ok(idx) = remain[..pos].parse::<usize>() {
+                                    return idx;
+                                }
+                            }
+                        }
+                        if name == "model.embed_tokens.weight" {
+                            0
+                        } else {
+                            999 // put other weights (like lm_head or output norm) last
+                        }
+                    };
+                    get_layer(a).cmp(&get_layer(b))
+                });
+
+                for name in &names {
+                    if let Some(qt) = self.quantized_weights.get(name) {
+                        let tensor_bytes = qt.shape().elem_count() as u64 * 2;
+                        if simulated_used + tensor_bytes <= self.gpu_cache_budget {
+                            simulated_used += tensor_bytes;
+                            if let Err(e) = self.get_weight(name, &mut local_cache) {
+                                println!("Warning: Eager dequantize failed for {}: {:?}", name, e);
+                                // Fallback to CPU dequantize if GPU fails
+                                if let Ok(t) = qt.dequantize(&Device::Cpu) {
+                                    if let Ok(t) = t.to_dtype(self.compute_dtype) {
+                                        local_cache.insert(name.clone(), t);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Dequantize to CPU directly for offloaded weights (never touch GPU)
+                            if let Ok(t) = qt.dequantize(&Device::Cpu) {
+                                if let Ok(t) = t.to_dtype(self.compute_dtype) {
+                                    local_cache.insert(name.clone(), t);
+                                }
+                            } else {
+                                println!("Warning: Eager CPU dequantize failed for {}", name);
+                            }
+                        }
+                    }
+                }
+                println!("Eager dequantization loop done. local_cache len: {}. model.embed_tokens.weight cached: {}", local_cache.len(), local_cache.contains_key("model.embed_tokens.weight"));
+                // Now transfer all local_cache entries to the Mutex deq_cache
+                { let mut cache = self.deq_cache.lock();
+                    *cache = local_cache.clone();
+                }
+                
+                let mut gpu_count = 0;
+                let mut gpu_bytes = 0u64;
+                let mut cpu_count = 0;
+                let mut cpu_bytes = 0u64;
+
+                for tensor in local_cache.values() {
+                    let bytes = tensor.shape().elem_count() as u64 * 2; // F16 = 2 bytes
+                    if !tensor.device().is_cpu() {
+                        gpu_count += 1;
+                        gpu_bytes += bytes;
+                    } else {
+                        cpu_count += 1;
+                        cpu_bytes += bytes;
+                    }
+                }
+
+                println!("Eager dequantization finished.");
+                println!("  - GPU (CUDA): {} weights ({:.2} GB / {:.2} MB)", gpu_count, gpu_bytes as f64 / 1e9, gpu_bytes as f64 / (1024.0 * 1024.0));
+                println!("  - CPU (Offloaded): {} weights ({:.2} GB / {:.2} MB)", cpu_count, cpu_bytes as f64 / 1e9, cpu_bytes as f64 / (1024.0 * 1024.0));
+                if cpu_count > 0 {
+                    println!("Note: Model is not fully loadable on CUDA. Offloaded {:.1}% of weights to CPU.", (cpu_count as f64 / (gpu_count + cpu_count) as f64) * 100.0);
+                } else {
+                    println!("Success: Model is fully loaded on CUDA.");
+                }
+            } else {
+                println!("Eagerly caching quantized weights and dequantizing embedding/norm weights...");
+                let mut local_deq = HashMap::new();
+                let mut local_qmatmul = HashMap::new();
+                
+                let keys: Vec<String> = self.quantized_weights.keys().cloned().collect();
+                for name in keys {
+                    if let Some(qt) = self.quantized_weights.remove(&name) {
+                        let name_lower = name.to_lowercase();
+                        let is_embedding = name_lower.contains("embed") || name_lower.contains("embd");
+                        let is_non_matmul = is_embedding
+                            || name_lower.contains("norm") 
+                            || name_lower.contains("bias") 
+                            || name_lower.contains("scale")
+                            || name_lower.contains("freq")
+                            || name_lower.contains("rotors")
+                            || name_lower.contains("rot")
+                            || name_lower.contains("ssm_conv1d")
+                            || name_lower.ends_with("ssm_a")
+                            || name_lower.ends_with("ssm_d");
+
+                        if is_non_matmul {
+                            let target_dev = qt.device().clone();
+                            let deq_res = qt.dequantize(&target_dev).or_else(|_| {
+                                if !target_dev.is_cpu() {
+                                    qt.dequantize(&Device::Cpu)
+                                } else {
+                                    Err(candle_core::Error::Msg("CPU dequantize failed".to_string()))
+                                }
+                            });
+                            match deq_res {
+                                Ok(t) => {
+                                    local_deq.insert(name.clone(), t);
+                                }
+                                Err(e) => {
+                                    println!("Error: Failed to dequantize tensor {}: {:?}", name, e);
+                                    self.quantized_weights.insert(name, qt);
+                                }
+                            }
+                        } else {
+                            // QMatMul requires a 2D matrix weight. On CUDA, candle-core's
+                            // quantized matmul (MMQ) kernels can produce NaN when `out_dim`
+                            // (rows) is not a multiple of 32 (e.g. Granite vocab_size=49156,
+                            // GPT-2 50257, or models with added special tokens). Dequantize
+                            // such unaligned matrices to dense tensors automatically so they
+                            // run accurately on CUDA without NaN.
+                            let dims = qt.shape().dims();
+                            let unaligned_cuda_qmatmul = !qt.device().is_cpu()
+                                && dims.len() == 2
+                                && (dims[0] % 32 != 0 || dims[1] % 32 != 0);
+                            if unaligned_cuda_qmatmul {
+                                tracing::info!(
+                                    "Dequantizing unaligned CUDA tensor {} ({:?}, {:?}) to dense tensor to avoid MMQ alignment NaN.",
+                                    name, dims, qt.dtype()
+                                );
+                                match qt.dequantize(&qt.device()) {
+                                    Ok(t) => { local_deq.insert(name.clone(), t); }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to dequantize unaligned tensor {}: {:?}", name, e);
+                                        self.quantized_weights.insert(name, qt);
+                                    }
+                                }
+                            } else if dims.len() == 2 {
+                                match QMatMul::from_arc(std::sync::Arc::new(qt)) {
+                                    Ok(qmatmul) => {
+                                        local_qmatmul.insert(name.clone(), qmatmul);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("QMatMul::from_arc failed for {}: {:?}", name, e);
+                                    }
+                                }
+                            } else {
+                                self.quantized_weights.insert(name, qt);
+                            }
+                        }
+                    }
+                }
+                { let mut cache = self.deq_cache.lock();
+                    *cache = local_deq;
+                }
+                { let mut cache = self.qmatmul_cache.lock();
+                    *cache = local_qmatmul;
+                }
+                let gpu_deq_bytes = self.deq_cache.lock().values().map(|t| t.shape().elem_count() as u64 * 2).sum::<u64>();
+                println!("Quantized weight loading finished.");
+                println!("  - Cached standard GPU/device tensors (embed/norm): {} weights ({:.2} MB)", 
+                         self.deq_cache.lock().len(), 
+                         gpu_deq_bytes as f64 / (1024.0 * 1024.0));
+                println!("  - Cached QMatMul layers: {} weights", self.qmatmul_cache.lock().len());
+                self.densify_unquantized_matmuls()?;
+                self.prepare_moe_experts()?;
+            }
+        }
+
+        Ok(())
+    }
+}
