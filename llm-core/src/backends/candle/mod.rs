@@ -201,6 +201,10 @@ pub struct CandleBackend {
     prefix_reuse: bool,
     /// CUDA device ordinal for multi-GPU / tensor-parallel serving (default: 0).
     cuda_device_id: usize,
+    /// Tensor-parallel process group this backend is one rank of.
+    tp: Option<std::sync::Arc<dyn crate::tp::Collective>>,
+    /// This rank's weight split (built during load when `tp` is set).
+    tp_plan: Option<crate::tp::ShardPlan>,
 }
 
 impl Drop for CandleBackend {
@@ -284,12 +288,31 @@ impl CandleBackend {
             vk_resident: None,
             prefix_reuse: false,
             cuda_device_id: 0,
+            tp: None,
+            tp_plan: None,
         }
     }
 
     /// Select the CUDA GPU ordinal this backend will bind to (used by multi-GPU TP ranks).
     pub fn set_cuda_device_id(&mut self, device_id: usize) {
         self.cuda_device_id = device_id;
+    }
+
+    /// Make this backend one rank of a tensor-parallel group. Must be called
+    /// before `load_weights`: the rank then loads only its weight shards.
+    pub fn set_tensor_parallel(&mut self, comm: std::sync::Arc<dyn crate::tp::Collective>) {
+        self.tp = (comm.world_size() > 1).then_some(comm);
+    }
+
+    /// The shard plan for the given checkpoint names, when tensor parallel.
+    pub(super) fn make_tp_plan(&self, names: Vec<String>, n_heads: usize, n_kv_heads: usize) -> Result<Option<crate::tp::ShardPlan>> {
+        let Some(tp) = &self.tp else { return Ok(None) };
+        let plan = crate::tp::ShardPlan::new(&names, n_heads, n_kv_heads, tp.rank(), tp.world_size())?;
+        println!(
+            "  [tp] rank {}/{}: {} of {} query heads, {} of {} KV heads per rank",
+            tp.rank(), tp.world_size(), plan.local_heads, plan.n_heads, plan.local_kv_heads, plan.n_kv_heads
+        );
+        Ok(Some(plan))
     }
 
     /// Construct a backend bound to a `llm_kernel::VulkanContext` for portable

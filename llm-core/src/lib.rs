@@ -17,3 +17,4 @@ pub mod conv_template;
 pub mod quantization;
 pub mod profile;
 pub mod media;
+pub mod tp;

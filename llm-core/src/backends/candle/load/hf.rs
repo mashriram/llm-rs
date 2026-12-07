@@ -282,6 +282,10 @@ impl CandleBackend {
                     }
                 }
 
+                // Tensor parallel: decide this rank's weight split from the
+                // checkpoint's tensor roles before anything is placed.
+                self.tp_plan = self.make_tp_plan(raw_tensors.keys().cloned().collect(), meta.n_heads, meta.n_kv_heads)?;
+
                 let mut cpu_tensors = HashMap::new();
                 let mut packed_qmatmul_bytes = 0u64;
                 // Reserve 35% of gpu_cache_budget for non-quantized weights (e.g.
@@ -302,6 +306,13 @@ impl CandleBackend {
                                      compute_dtype: DType|
                  -> Result<()> {
                     if !self.explicit_dequantize {
+                        // Packed here, so shard here; the dense fallback below
+                        // is sharded with the other host tensors.
+                        let deq_full = deq.clone();
+                        let deq = match self.tp_plan.as_ref() {
+                            Some(p) => p.shard_dense(&key, &deq)?.unwrap_or(deq),
+                            None => deq,
+                        };
                         let est = match ggml_dtype {
                             candle_core::quantized::GgmlDType::Q4_0 => (deq.elem_count() as u64 * 18) / 32,
                             candle_core::quantized::GgmlDType::Q8_0 => (deq.elem_count() as u64 * 34) / 32,
@@ -316,6 +327,8 @@ impl CandleBackend {
                                 return Ok(());
                             }
                         }
+                        cpu_tensors.insert(key, deq_full.to_dtype(compute_dtype)?);
+                        return Ok(());
                     }
                     cpu_tensors.insert(key, deq.to_dtype(compute_dtype)?);
                     Ok(())
@@ -673,6 +686,14 @@ impl CandleBackend {
                             && tensor.rank() == 1
                         {
                             *tensor = tensor.affine(1.0, 1.0)?;
+                        }
+                    }
+                }
+
+                if let Some(plan) = self.tp_plan.as_ref() {
+                    for (name, tensor) in cpu_tensors.iter_mut() {
+                        if let Some(shard) = plan.shard_dense(name, tensor)? {
+                            *tensor = shard;
                         }
                     }
                 }

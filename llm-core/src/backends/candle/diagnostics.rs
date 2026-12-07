@@ -17,6 +17,7 @@ pub(super) fn profile_operator_category(op: &Operator) -> &'static str {
         Operator::GatedActivation { .. } => "elementwise",
         Operator::Rope { .. } | Operator::RopeQ { .. } | Operator::RopeSkip { .. } => "rope",
         Operator::Aten { .. } => "aten",
+        Operator::AllReduce { .. } => "collective",
         Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. }
         | Operator::Sub { .. } | Operator::Div { .. }
         | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. }

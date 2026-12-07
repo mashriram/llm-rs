@@ -202,6 +202,13 @@ impl CandleBackend {
                         || l.ends_with("ssm_a") || l.ends_with("ssm_d");
                     (is_non_matmul, host_only, is_per_layer_embd)
                 };
+                self.tp_plan = self.make_tp_plan(model.tensor_infos.keys().cloned().collect(), n_heads, n_kv_heads)?;
+                let tp_share = |name: &str| -> u64 {
+                    match &self.tp_plan {
+                        Some(p) if p.spec(&map_gguf_name(name)).is_some() => p.world as u64,
+                        _ => 1,
+                    }
+                };
                 const TIED_HEAD_KEY: &str = "\0tied_lm_head";
                 let mut on_device: std::collections::HashSet<String> = std::collections::HashSet::new();
                 if !self.device.is_cpu() && !self.explicit_dequantize {
@@ -224,9 +231,9 @@ impl CandleBackend {
                                 (placement::Rank::Small, f32_bytes)
                             }
                         } else if info.shape.rank() == 3 {
-                            (placement::Rank::Experts, quant_bytes(info))
+                            (placement::Rank::Experts, quant_bytes(info) / tp_share(name))
                         } else {
-                            (placement::Rank::Matmul, quant_bytes(info))
+                            (placement::Rank::Matmul, quant_bytes(info) / tp_share(name))
                         };
                         candidates.push(placement::Candidate { rank, name: name.clone(), bytes });
                         if name == "token_embd.weight" && tie_word_embeddings {
@@ -254,6 +261,22 @@ impl CandleBackend {
                 }
                 for name in model.tensor_infos.keys() {
                     let is_token_embd = name == "token_embd.weight";
+                    // Tensor parallel: read the full tensor on the host, keep
+                    // this rank's rows/columns (still block-quantized), upload.
+                    if let Some(plan) = self.tp_plan.as_ref().filter(|p| p.spec(&map_gguf_name(name)).is_some()) {
+                        let hf_name = map_gguf_name(name);
+                        let load_device = if self.explicit_dequantize || !(on_device.contains(name)) {
+                            Device::Cpu
+                        } else {
+                            self.device.clone()
+                        };
+                        let full = model.tensor(&mut file, name, &Device::Cpu)
+                            .with_context(|| format!("Failed to read tensor {}", name))?;
+                        let shard = plan.shard_quantized(&hf_name, &full, &load_device)?
+                            .ok_or_else(|| anyhow!("tensor parallel: no shard for {hf_name}"))?;
+                        quantized_weights.insert(hf_name, shard);
+                        continue;
+                    }
                     let (is_non_matmul, _, _) = tensor_class(name);
                     let load_device = if self.explicit_dequantize {
                         Device::Cpu

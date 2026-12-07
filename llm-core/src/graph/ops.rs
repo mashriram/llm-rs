@@ -252,6 +252,11 @@ pub enum Operator {
         dim: usize,
         output: String,
     },
+    /// Tensor parallelism: sum `input` across all ranks of the group.
+    AllReduce {
+        input: String,
+        output: String,
+    },
     Slice {
         input: String,
         dim: usize,
@@ -352,6 +357,7 @@ impl Operator {
             | Operator::Reshape { input, .. }
             | Operator::Permute { input, .. }
             | Operator::Slice { input, .. }
+            | Operator::AllReduce { input, .. }
             | Operator::Softmax { input, .. }
             | Operator::Tanh { input, .. }
             | Operator::Sigmoid { input, .. }
@@ -429,6 +435,7 @@ impl Operator {
             | Operator::Permute { output, .. }
             | Operator::Concat { output, .. }
             | Operator::Slice { output, .. }
+            | Operator::AllReduce { output, .. }
             | Operator::Softmax { output, .. }
             | Operator::Sub { output, .. }
             | Operator::Div { output, .. }

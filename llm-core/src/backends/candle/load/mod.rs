@@ -42,6 +42,7 @@ impl CandleBackend {
         let is_gguf = path.is_file()
             && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
         self.weights_from_gguf = is_gguf;
+        self.tp_plan = None;
 
         self.select_device(path)?;
 
@@ -51,6 +52,9 @@ impl CandleBackend {
         } else {
             self.read_hf(path, &mut loaded)?
         };
+        if let Some(plan) = &self.tp_plan {
+            plan.localize_meta(&mut meta)?;
+        }
         let LoadedTensors { mut weights, quantized_weights, packed_qmatmuls, config_rope_freqs } = loaded;
 
         let graph = self.build_model_graph(path, is_gguf, &mut meta, &mut weights, &quantized_weights, packed_qmatmuls)?;

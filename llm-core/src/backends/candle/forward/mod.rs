@@ -267,6 +267,15 @@ impl CandleBackend {
                 Operator::PleInput { .. } | Operator::PleLayer { .. } => self.exec_ple(&st, &mut rs, ctx, idx, op)?,
                 Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::Mamba2 { .. } => self.exec_ssm(&st, &mut rs, ctx, idx, op)?,
                 Operator::MoE { .. } => self.exec_moe(&st, &mut rs, ctx, idx, op)?,
+                Operator::AllReduce { input, output } => {
+                    let tp = self.tp.as_ref().ok_or_else(|| anyhow!("AllReduce op without a tensor-parallel group"))?;
+                    let x = ctx.get(input)?;
+                    let (dt, dims) = (x.dtype(), x.dims().to_vec());
+                    let mut buf: Vec<f32> = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+                    tp.all_reduce_sum(&mut buf)?;
+                    let y = Tensor::from_vec(buf, dims, x.device())?.to_dtype(dt)?;
+                    ctx.insert(output.clone(), y);
+                }
                 Operator::Aten { target, args, kwargs, outputs } => {
                     crate::backends::aten::execute(
                         target,

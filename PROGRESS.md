@@ -1,5 +1,90 @@
 # Progress
 
+## Tensor parallelism in the graph, across processes and GPUs, 2026-12-07
+
+`llm-cluster` had sharding helpers and a ring all-reduce that nothing
+used: `serve --tp-size` built a communicator and dropped it. Tensor
+parallelism now runs for real.
+
+- **Split (`llm-core/src/tp.rs`, `ShardPlan`):** derived from tensor roles
+  (`scan_tensors`), not model names, so HF safetensors and GGUF share it.
+  - q/k/v and gate/up are split by output rows: whole heads, and whole
+    quantization blocks of the MLP width (256, else 32), so every shard
+    keeps its storage format. Ranks can get unequal MLP widths (Qwen2.5:
+    10 + 9 blocks). o and down are split by input columns.
+  - Fused qkv and gate_up are split per section.
+  - Fewer KV heads than ranks: each KV head is replicated onto the ranks
+    whose query heads read it (Gemma-4: 1 KV head, 2 ranks).
+  - MoE: every expert and the shared expert are split the same way; the
+    router stays replicated.
+  - Biases: column biases are split; row (o/down) biases are added by
+    rank 0 only.
+  - Embeddings, norms, lm_head and media encoders are replicated.
+  - GGUF shards are cut in block format on the host and only the shard is
+    uploaded (placement budgets the shard size). A cut that still falls
+    inside a block is stored as exact F32 and logged.
+  - `localize_meta` gives the graph builder, KV-cache sizing and per-op
+    checks the local head/MLP counts.
+- **Graph:** `Operator::AllReduce` is inserted after each row-parallel
+  matmul and each sharded MoE block. A dataflow check then requires every
+  sharded activation to flow only through per-head or elementwise ops into
+  a row-parallel matmul. Rejected with an error instead of running wrong:
+  - recurrent mixers (DeltaNet, Mamba);
+  - q/k norms over the full projection width;
+  - traced ATen graphs (`graph.ir.json`);
+  - head counts that don't divide;
+  - unsupported KV head counts.
+- **Execution:** the all-reduce copies the activation to the host and sums
+  it in F32. It is not CUDA-graph capturable, so capture segments split
+  around it. The Vulkan whole-step program declines graphs with it and
+  runs per-op (logged).
+- **Transport (`llm-cluster/src/collective.rs`, `TcpGroup`):**
+  - Persistent TCP ring, ring reduce-scatter + all-gather. Each element
+    is summed in one fixed order and copied, so ranks stay bit-identical.
+  - Handshake checks world size. A transport error breaks the group for
+    good; later calls fail rather than run out of step.
+  - About 25 µs per decode-sized all-reduce over loopback; 3.5 ms for
+    512 tokens × 2560.
+- **Serving (`llm-cluster/src/tp_backend.rs`, `serve.rs`):**
+  - Rank 0 runs the scheduler and HTTP through `TpLeader`, an `LlmBackend`
+    that mirrors forward passes, begin/clear sequence and block releases
+    to every worker over a control connection, then runs locally.
+  - Workers serve no HTTP. They report their load result (rank 0 waits
+    for all), execute commands, and exit when rank 0 does.
+  - Usage: `llm serve MODEL --tp-size N --tp-rank R --tp-peers a:p,b:p
+    [--gpu-id G]`, one process per rank.
+- **Verified (greedy, 3 requests × 32 tokens, prefix cache on):**
+
+  | Model | Path | Result vs 1 process |
+  |---|---|---|
+  | Qwen2.5-0.5B HF | CPU | identical |
+  | Qwen1.5-MoE-A2.7B Q4_K_S | CPU | identical |
+  | Qwen3-4B Q4_K_M | CUDA | identical |
+  | Gemma-4 E2B Q4_K_M | CUDA | identical |
+  | Qwen2.5-0.5B Q4_K_M, rank 0 on the NVIDIA GPU, rank 1 on the AMD 780M | Vulkan | identical |
+  | Qwen2.5-0.5B (BF16 / Q4) | CUDA | same opening, diverges later |
+
+  The CUDA divergence is reduced-precision rounding of the per-rank
+  partial sums. Synthetic logits differ by ~0.03 at logit scale 5, and a
+  single process on that model already disagrees with itself between
+  cached and uncached runs.
+  - Tests: `llm-core/tests/tp_tests.rs` (2 and 4 ranks in threads vs 1
+    rank: GQA, biases, q/k norm, fused qkv/gate_up, KV replication,
+    uneven-head rejection); ring all-reduce exactness and identical bits
+    on 2/3/4 ranks; control wire format round-trip; block-aligned splits;
+    quantized slicing vs dense slicing.
+- **Not done / limits:**
+  - This machine has one NVIDIA GPU and no NCCL. There is no
+    NCCL/device-to-device transport, so every all-reduce goes through
+    host memory. Multi-GPU speedup is unmeasured. Ranks sharing one GPU
+    are slower, as expected (Qwen3-4B: 37 ms/step at 2 ranks).
+  - Two ranks on one 8 GB GPU each budget the whole GPU: the 8.7 GB MoE
+    model ran out of memory that way.
+  - lm_head and embeddings are not vocab-split.
+  - The Vulkan device program does not yet run with all-reduces in it.
+  - Removed the unused `tp_shard_kind_for_weight` (it misclassified fused
+    qkv/gate_up and biases) and the per-call async ring.
+
 ## Prefix caching: KV blocks shared across requests, 2026-12-07
 
 `PrefixCache` was a radix tree whose matches were discarded: no KV was

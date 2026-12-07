@@ -140,6 +140,13 @@ impl CandleBackend {
             Ok(ir.graph)
         };
 
+        if self.tp_plan.is_some() && (ir_path.exists() || force_aten_ir) {
+            return Err(anyhow!(
+                "tensor parallel needs the native graph; {} (or LLM_USE_ATEN_IR) selects a traced ATen graph, \
+                 whose literal reshape sizes cannot run on a weight shard",
+                ir_path.display()
+            ));
+        }
         let graph = if ir_path.exists() {
             load_and_fuse_ir(&ir_path, weights, &self.device, &meta)?
         } else {
@@ -149,7 +156,7 @@ impl CandleBackend {
                     tracing::info!("Compute graph built: {} operators", g.ops.len());
                     g
                 }
-                Err(scan_err) if !is_gguf && path.is_dir() => {
+                Err(scan_err) if !is_gguf && path.is_dir() && self.tp_plan.is_none() => {
                     tracing::warn!(
                         "Native graph scanner did not recognize {} ({scan_err}); falling back to universal HF ATen IR export",
                         path.display()
@@ -161,6 +168,15 @@ impl CandleBackend {
             }
         };
         let mut graph = graph;
+        if let Some(plan) = &self.tp_plan {
+            let weight_len = |name: &str| -> Option<usize> {
+                weights
+                    .get(name)
+                    .map(|t| t.elem_count())
+                    .or_else(|| quantized_weights.get(name).map(|q| q.shape().elem_count()))
+            };
+            plan.apply_to_graph(&mut graph, meta.hidden_dim, &weight_len)?;
+        }
         let n_fused = crate::graph::fuse::fuse_elementwise(&mut graph);
         if n_fused > 0 {
             tracing::info!("Fused {n_fused} elementwise blocks (gated activation / residual+RMSNorm)");

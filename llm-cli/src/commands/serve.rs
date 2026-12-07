@@ -4,10 +4,11 @@ use clap::Args;
 use tracing::info;
 
 use llm_scheduler::engine::ServingEngine;
-use llm_cluster::collective::CollectiveComm;
+use llm_cluster::collective::{Control, TcpGroup};
+use llm_cluster::tp_backend::{run_worker, TpLeader};
 use llm_cluster::tensor_parallel::TensorParallelConfig;
 use llm_cli::{
-    create_router_with_config, log_compiled_backend_support, load_candle_backend_on_device,
+    create_router_with_config, log_compiled_backend_support, load_candle_backend_on_device_tp,
     resolve_tokenizer_path, AppState, ServerConfig, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_TOKENS_LIMIT,
 };
@@ -116,22 +117,43 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         gpu_id,
         args.tp_peers.clone(),
     )?;
-    if tp_cfg.is_distributed() {
-        let _comm = CollectiveComm::new(tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.peers.clone())?;
+    let (tp_group, control) = if tp_cfg.is_distributed() {
         info!(
-            "Tensor-parallel serving enabled: rank {}/{} on GPU {} (peers={:?})",
+            "Tensor parallel: rank {}/{} on GPU {}; waiting for peers {:?}...",
             tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.device_id, tp_cfg.peers
         );
-    }
+        let (rank, peers) = (tp_cfg.tp_rank, tp_cfg.peers.clone());
+        let (g, c) = tokio::task::spawn_blocking(move || TcpGroup::connect(rank, &peers)).await??;
+        info!("Tensor parallel: all {} ranks connected", tp_cfg.tp_size);
+        (Some(g as Arc<dyn llm_core::tp::Collective>), c)
+    } else {
+        (None, Control::Single)
+    };
 
     info!("Loading weights from {} (gpu_id={})...", args.model_path, gpu_id);
-    let (backend, meta) = load_candle_backend_on_device(
+    let loaded = load_candle_backend_on_device_tp(
         path,
         args.explicit_dequantize,
         args.use_vram_embeddings,
         args.mmproj_path.map(std::path::PathBuf::from),
         gpu_id,
-    )?;
+        tp_group,
+    );
+    let (backend, meta) = match control {
+        // Worker ranks serve no HTTP: they run rank 0's commands until it exits.
+        Control::Worker(ctl) => {
+            let backend = loaded.map(|(b, _)| b);
+            tokio::task::spawn_blocking(move || run_worker(backend, ctl)).await??;
+            info!("Tensor parallel: rank 0 shut the group down");
+            return Ok(());
+        }
+        Control::Leader(workers) => {
+            let (b, m) = loaded?;
+            let leader = tokio::task::spawn_blocking(move || TpLeader::new(b, workers)).await??;
+            (Box::new(leader) as Box<dyn llm_core::backend::LlmBackend>, m)
+        }
+        Control::Single => loaded?,
+    };
     info!(
         "Weights loaded successfully. arch: {} | hidden: {} | layers: {}",
         meta.arch, meta.hidden_dim, meta.n_layers
