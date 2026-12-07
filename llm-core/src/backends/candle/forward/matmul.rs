@@ -12,7 +12,7 @@ impl CandleBackend {
         idx: usize,
         op: &Operator,
     ) -> Result<()> {
-        let Step { batch, graph, num_seqs, compiled_qmatmul, one_f32, vk_followers, .. } = *st;
+        let Step { batch, graph, num_seqs, compiled_qmatmul, one_f32, vk_followers, adapters, .. } = *st;
         let RangeState { local_cache, vk_pending, .. } = rs;
         match op {
             Operator::MatMul { input, weight, bias, output } => {
@@ -30,6 +30,9 @@ impl CandleBackend {
                         .collect();
                     let idx_t = Tensor::from_vec(last_indices, num_seqs, in_t.device())?;
                     in_t = in_t.index_select(&idx_t, 1)?.contiguous()?;
+                }
+                if !adapters.is_empty() {
+                    in_t = self.adapter_prescale(adapters, weight, in_t, batch.token_ids.len(), num_seqs)?;
                 }
                 let qmatmul_opt = compiled_qmatmul.get(idx).and_then(|o| o.as_ref());
                 // Vulkan: weight resident in device memory (uploaded once
@@ -195,6 +198,7 @@ impl CandleBackend {
                 };
 
                 let mut out = out;
+                let mut bias_t = None;
                 if let Some(bias_name) = bias {
                     let b_t = self.get_weight(bias_name, local_cache)?.to_device(out.device())?;
                     let b_t_aligned = if b_t.dtype() != out.dtype() {
@@ -203,6 +207,10 @@ impl CandleBackend {
                         b_t
                     };
                     out = out.broadcast_add(&b_t_aligned)?;
+                    bias_t = Some(b_t_aligned);
+                }
+                if !adapters.is_empty() {
+                    out = self.adapter_linear(adapters, weight, &in_t, out, bias_t.as_ref(), batch.token_ids.len(), num_seqs)?;
                 }
 
                 ctx.insert(output.clone(), out);

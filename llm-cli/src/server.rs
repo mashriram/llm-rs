@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router, Extension,
 };
+use serde::Deserialize;
 use serde_json::json;
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -32,6 +33,9 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Per-request generation timeout in seconds (default: 300).
     pub request_timeout_secs: u64,
+    /// Directory adapters may be loaded from at run time
+    /// (`/v1/load_lora_adapter`); `None` disables run-time loading.
+    pub lora_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -40,6 +44,7 @@ impl Default for ServerConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             api_key: None,
             request_timeout_secs: 300,
+            lora_dir: None,
         }
     }
 }
@@ -72,10 +77,13 @@ pub fn create_router_with_body_limit(state: Arc<AppState>, max_body_bytes: usize
 pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> Router {
     let api_key = Arc::new(config.api_key);
     let timeout_secs = config.request_timeout_secs;
+    let lora_dir = LoraDir(config.lora_dir.clone().map(Arc::new));
 
     let v1_routes = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(crate::chat::chat_completions))
+        .route("/v1/load_lora_adapter", post(load_lora_adapter))
+        .route("/v1/unload_lora_adapter", post(unload_lora_adapter))
         .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
             let expected = Arc::clone(&api_key);
             async move {
@@ -104,6 +112,7 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
         .route("/metrics", get(metrics))
         .merge(v1_routes)
         .layer(Extension(timeout_secs))
+        .layer(Extension(lora_dir))
         .layer(Extension(state))
         // Caps request body size so a client can't exhaust server memory
         // with an oversized request. Must sit "outside" body extraction.
@@ -184,15 +193,21 @@ pub async fn metrics(Extension(state): Extension<Arc<AppState>>) -> axum::respon
 pub async fn models(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Json<ModelsResponse> {
-    Json(ModelsResponse {
-        object: "list".to_string(),
-        data: vec![ModelObject {
-            id: state.model_name.clone(),
-            object: "model".to_string(),
-            created: 1686935002,
-            owned_by: "llm-rs".to_string(),
-        }],
-    })
+    let mut data = vec![ModelObject {
+        id: state.model_name.clone(),
+        object: "model".to_string(),
+        created: 1686935002,
+        owned_by: "llm-rs".to_string(),
+        parent: None,
+    }];
+    data.extend(state.engine.adapter_names().into_iter().map(|id| ModelObject {
+        id,
+        object: "model".to_string(),
+        created: 1686935002,
+        owned_by: "llm-rs".to_string(),
+        parent: Some(state.model_name.clone()),
+    }));
+    Json(ModelsResponse { object: "list".to_string(), data })
 }
 
 pub(crate) fn bad_request_json(message: &str, error_type: &str) -> axum::response::Response {
@@ -207,4 +222,104 @@ pub(crate) fn service_unavailable_json(message: &str) -> axum::response::Respons
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({ "error": { "message": message, "type": "service_unavailable" } })),
     ))
+}
+
+/// Run-time adapter directory (`--lora-dir`), shared with the handlers.
+#[derive(Clone)]
+pub struct LoraDir(pub Option<Arc<std::path::PathBuf>>);
+
+#[derive(Debug, Deserialize)]
+pub struct LoadLoraRequest {
+    pub lora_name: String,
+    pub lora_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnloadLoraRequest {
+    pub lora_name: String,
+}
+
+/// Resolves a client-supplied adapter path inside `dir`; anything that
+/// leaves it (absolute paths elsewhere, `..`, symlinks out) is refused.
+pub fn resolve_lora_path(dir: &std::path::Path, requested: &str) -> Result<std::path::PathBuf, String> {
+    let root = dir.canonicalize().map_err(|e| format!("--lora-dir {} is not accessible: {e}", dir.display()))?;
+    let candidate = root.join(requested);
+    let real = candidate
+        .canonicalize()
+        .map_err(|_| format!("adapter path {requested:?} does not exist under the adapter directory"))?;
+    if !real.starts_with(&root) {
+        return Err(format!("adapter path {requested:?} is outside the adapter directory"));
+    }
+    Ok(real)
+}
+
+/// vLLM-compatible `POST /v1/load_lora_adapter`.
+pub async fn load_lora_adapter(
+    Extension(state): Extension<Arc<AppState>>,
+    Extension(dir): Extension<LoraDir>,
+    Json(req): Json<LoadLoraRequest>,
+) -> axum::response::Response {
+    let Some(dir) = dir.0 else {
+        return bad_request_json(
+            "run-time adapter loading is disabled; start the server with --lora-dir DIR",
+            "invalid_request_error",
+        );
+    };
+    let path = match resolve_lora_path(&dir, &req.lora_path) {
+        Ok(p) => p,
+        Err(e) => return bad_request_json(&e, "invalid_request_error"),
+    };
+    let engine = Arc::clone(&state.engine);
+    let name = req.lora_name.clone();
+    match tokio::task::spawn_blocking(move || engine.load_named_adapter(&name, path)).await {
+        Ok(Ok(id)) => axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::OK,
+            Json(json!({ "status": "ok", "lora_name": req.lora_name, "id": id })),
+        )),
+        Ok(Err(e)) => bad_request_json(&format!("{e:#}"), "invalid_request_error"),
+        Err(e) => bad_request_json(&format!("adapter load task failed: {e}"), "server_error"),
+    }
+}
+
+/// vLLM-compatible `POST /v1/unload_lora_adapter`.
+pub async fn unload_lora_adapter(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(req): Json<UnloadLoraRequest>,
+) -> axum::response::Response {
+    let engine = Arc::clone(&state.engine);
+    let name = req.lora_name.clone();
+    match tokio::task::spawn_blocking(move || engine.unload_named_adapter(&name)).await {
+        Ok(Ok(())) => axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::OK,
+            Json(json!({ "status": "ok", "lora_name": req.lora_name })),
+        )),
+        Ok(Err(e)) => bad_request_json(&format!("{e:#}"), "invalid_request_error"),
+        Err(e) => bad_request_json(&format!("adapter unload task failed: {e}"), "server_error"),
+    }
+}
+
+#[cfg(test)]
+mod lora_path_tests {
+    use super::resolve_lora_path;
+
+    #[test]
+    fn adapter_paths_stay_inside_the_adapter_directory() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!("llm_lora_dir_{}", std::process::id()));
+        let inside = base.join("adapters").join("a1");
+        std::fs::create_dir_all(&inside).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(base.join("secret")).map_err(|e| e.to_string())?;
+        let dir = base.join("adapters");
+        assert!(resolve_lora_path(&dir, "a1")?.ends_with("a1"));
+        assert!(resolve_lora_path(&dir, "../secret").is_err());
+        assert!(resolve_lora_path(&dir, "/etc").is_err());
+        assert!(resolve_lora_path(&dir, "missing").is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.join("escape");
+            let _ = std::os::unix::fs::symlink(base.join("secret"), &link);
+            assert!(resolve_lora_path(&dir, "escape").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
 }

@@ -52,6 +52,8 @@ struct Admitted {
     stop_seqs: Vec<String>,
     prompt_token_count: usize,
     created: u64,
+    /// Model name to report: the base model or the selected adapter.
+    model: String,
     token_rx: UnboundedReceiver<TokenEvent>,
     /// Cancels the sequence if the response ends early (disconnect, timeout, stop string).
     guard: CancelGuard,
@@ -131,6 +133,24 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         ));
     }
 
+    // `model` naming a loaded adapter selects it. Without adapters any name
+    // means the one served model (clients commonly send arbitrary names);
+    // once adapters are served, an unknown name (e.g. an unloaded adapter)
+    // is refused instead of silently answered by the base model.
+    let adapter = state.engine.adapter_id(&req.model);
+    if adapter.is_none() && state.engine.adapter_serving() && !req.model.is_empty() && req.model != state.model_name {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": {
+                "message": format!("model {:?} is neither the served model {:?} nor a loaded adapter", req.model, state.model_name),
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+            }})),
+        )
+            .into_response());
+    }
+    let model = if adapter.is_some() { req.model.clone() } else { state.model_name.clone() };
+
     let infer_req = InferRequest {
         seq_id,
         prompt_tokens,
@@ -143,6 +163,7 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         },
         max_new_tokens,
         media,
+        adapter,
     };
 
     // Dedicated O(1) per-sequence channel (immune to broadcast lag) + RAII cancel guard.
@@ -162,6 +183,7 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         stop_seqs,
         prompt_token_count,
         created,
+        model,
         token_rx,
         guard,
     })
@@ -169,8 +191,8 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
 
 /// Server-sent events: one chunk per token, then `[DONE]`.
 fn stream_response(state: &AppState, adm: Admitted, timeout_secs: u64) -> Response {
-    let Admitted { seq_id, has_tools, max_new_tokens, stop_seqs, created, mut token_rx, guard, .. } = adm;
-    let model_name = state.model_name.clone();
+    let Admitted { seq_id, has_tools, max_new_tokens, stop_seqs, created, mut token_rx, guard, model, .. } = adm;
+    let model_name = model;
     let tokenizer = state.tokenizer.clone();
     let timeout_dur = Duration::from_secs(timeout_secs.max(1));
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(32);
@@ -296,7 +318,7 @@ fn stream_response(state: &AppState, adm: Admitted, timeout_secs: u64) -> Respon
 
 /// Waits for the whole generation and answers with one `chat.completion`.
 async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -> Response {
-    let Admitted { seq_id, has_tools, max_new_tokens, stop_seqs, prompt_token_count, created, mut token_rx, mut guard, .. } = adm;
+    let Admitted { seq_id, has_tools, max_new_tokens, stop_seqs, prompt_token_count, created, mut token_rx, mut guard, model: adm_model, .. } = adm;
     let tokenizer = &state.tokenizer;
     let mut full_tokens = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
@@ -376,7 +398,7 @@ async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -
         id: format!("chatcmpl-{}", seq_id),
         object: "chat.completion".to_string(),
         created,
-        model: state.model_name.clone(),
+        model: adm_model,
         choices: vec![ChatChoice { index: 0, message, finish_reason }],
         usage: Usage {
             prompt_tokens: prompt_token_count,

@@ -16,7 +16,14 @@ use std::collections::HashMap;
 
 use llm_core::types::{BlockId, TokenId};
 
-type Key = (Option<BlockId>, Vec<TokenId>);
+/// `(parent block, namespace, tokens)`. The namespace (the adapter id, 0 =
+/// base model) is only set on root blocks: children are already unique
+/// through their parent block.
+type Key = (Option<BlockId>, u32, Vec<TokenId>);
+
+fn key(parent: Option<BlockId>, ns: u32, tokens: &[TokenId]) -> Key {
+    (parent, if parent.is_none() { ns } else { 0 }, tokens.to_vec())
+}
 
 struct Entry {
     key: Key,
@@ -51,12 +58,13 @@ impl PrefixCache {
     /// Cached blocks covering the longest prefix of `tokens` made of whole
     /// blocks, leaving at least one token uncached (its logits are needed).
     /// Takes no references; the caller does.
-    pub fn lookup(&mut self, tokens: &[TokenId], block_size: usize) -> Vec<BlockId> {
+    /// `ns` separates prefixes computed by different weights (adapters).
+    pub fn lookup(&mut self, tokens: &[TokenId], block_size: usize, ns: u32) -> Vec<BlockId> {
         let full = tokens.len().saturating_sub(1) / block_size;
         let mut hits = Vec::new();
         let mut parent = None;
         for chunk in tokens.chunks_exact(block_size).take(full) {
-            let Some(&b) = self.by_key.get(&(parent, chunk.to_vec())) else { break };
+            let Some(&b) = self.by_key.get(&key(parent, ns, chunk)) else { break };
             hits.push(b);
             parent = Some(b);
         }
@@ -70,8 +78,8 @@ impl PrefixCache {
     }
 
     /// Offers `block` (holding exactly `tokens`, after `parent`) to the cache.
-    pub fn register(&mut self, parent: Option<BlockId>, tokens: &[TokenId], block: BlockId) -> Registered {
-        let key = (parent, tokens.to_vec());
+    pub fn register(&mut self, parent: Option<BlockId>, ns: u32, tokens: &[TokenId], block: BlockId) -> Registered {
+        let key = key(parent, ns, tokens);
         if let Some(&existing) = self.by_key.get(&key) {
             return if existing == block { Registered::AlreadyCached } else { Registered::Duplicate };
         }
@@ -130,37 +138,41 @@ mod tests {
     fn hits_whole_blocks_and_leaves_a_token_to_compute() {
         let mut c = PrefixCache::new();
         let t: Vec<TokenId> = (0..10).collect();
-        assert_eq!(c.register(None, &t[0..4], 7), Registered::Inserted);
-        assert_eq!(c.register(Some(7), &t[4..8], 3), Registered::Inserted);
-        assert_eq!(c.lookup(&t, 4), vec![7, 3]);
+        assert_eq!(c.register(None, 0, &t[0..4], 7), Registered::Inserted);
+        assert_eq!(c.register(Some(7), 0, &t[4..8], 3), Registered::Inserted);
+        assert_eq!(c.lookup(&t, 4, 0), vec![7, 3]);
         // 8 tokens = exactly two blocks: the last must be recomputed.
-        assert_eq!(c.lookup(&t[..8], 4), vec![7]);
+        assert_eq!(c.lookup(&t[..8], 4, 0), vec![7]);
         // Diverging second block: only the first is shared.
         let mut u = t.clone();
         u[5] = 99;
-        assert_eq!(c.lookup(&u, 4), vec![7]);
+        assert_eq!(c.lookup(&u, 4, 0), vec![7]);
         // Same tokens under a different parent never match.
-        assert_eq!(c.lookup(&t[4..], 4), Vec::<BlockId>::new());
+        assert_eq!(c.lookup(&t[4..], 4, 0), Vec::<BlockId>::new());
     }
 
     #[test]
     fn duplicates_are_reported_not_cached() {
         let mut c = PrefixCache::new();
-        assert_eq!(c.register(None, &[1, 2], 5), Registered::Inserted);
-        assert_eq!(c.register(None, &[1, 2], 5), Registered::AlreadyCached);
-        assert_eq!(c.register(None, &[1, 2], 6), Registered::Duplicate);
-        assert_eq!(c.register(None, &[3, 4], 5), Registered::Duplicate);
-        assert_eq!(c.register(Some(42), &[3, 4], 8), Registered::Duplicate);
-        assert_eq!(c.len(), 1);
+        assert_eq!(c.register(None, 0, &[1, 2], 5), Registered::Inserted);
+        assert_eq!(c.register(None, 0, &[1, 2], 5), Registered::AlreadyCached);
+        assert_eq!(c.register(None, 0, &[1, 2], 6), Registered::Duplicate);
+        assert_eq!(c.register(None, 0, &[3, 4], 5), Registered::Duplicate);
+        assert_eq!(c.register(Some(42), 0, &[3, 4], 8), Registered::Duplicate);
+        // Another adapter's identical prompt is a different prefix.
+        assert_eq!(c.register(None, 7, &[1, 2], 6), Registered::Inserted);
+        assert_eq!(c.lookup(&[1, 2, 0], 2, 7), vec![6]);
+        assert_eq!(c.lookup(&[1, 2, 0], 2, 0), vec![5]);
+        assert_eq!(c.len(), 2);
     }
 
     #[test]
     fn evicts_unused_leaves_least_recently_used_first() {
         let mut c = PrefixCache::new();
-        c.register(None, &[1], 1);
-        c.register(Some(1), &[2], 2);
-        c.register(None, &[9], 9);
-        c.lookup(&[9, 0], 1); // touch 9
+        c.register(None, 0, &[1], 1);
+        c.register(Some(1), 0, &[2], 2);
+        c.register(None, 0, &[9], 9);
+        c.lookup(&[9, 0], 1, 0); // touch 9
         // 1 has a child; 2 is the LRU leaf.
         assert_eq!(c.evict(|_| true), Some(2));
         // In-use blocks are skipped.
@@ -168,6 +180,6 @@ mod tests {
         assert_eq!(c.evict(|b| b != 1), None);
         assert_eq!(c.evict(|_| true), Some(1));
         assert!(c.is_empty());
-        assert_eq!(c.lookup(&[1, 2, 3], 1), Vec::<BlockId>::new());
+        assert_eq!(c.lookup(&[1, 2, 3], 1, 0), Vec::<BlockId>::new());
     }
 }

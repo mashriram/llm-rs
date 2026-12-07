@@ -17,6 +17,7 @@ use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_agno
 use crate::backends::audio::AudioEncoder;
 use crate::backends::flash_paged;
 
+mod adapters;
 mod derived;
 mod diagnostics;
 mod dtype;
@@ -205,6 +206,8 @@ pub struct CandleBackend {
     tp: Option<std::sync::Arc<dyn crate::tp::Collective>>,
     /// This rank's weight split (built during load when `tp` is set).
     tp_plan: Option<crate::tp::ShardPlan>,
+    /// Loaded fine-tuning adapters, selected per sequence.
+    adapters: parking_lot::RwLock<HashMap<crate::adapter::AdapterId, std::sync::Arc<crate::adapter::Adapter>>>,
 }
 
 impl Drop for CandleBackend {
@@ -290,6 +293,7 @@ impl CandleBackend {
             cuda_device_id: 0,
             tp: None,
             tp_plan: None,
+            adapters: parking_lot::RwLock::new(HashMap::new()),
         }
     }
 
@@ -431,6 +435,18 @@ impl LlmBackend for CandleBackend {
         Ok(())
     }
 
+    fn supports_adapters(&self) -> bool {
+        true
+    }
+
+    fn load_adapter(&self, id: crate::adapter::AdapterId, path: &Path) -> Result<()> {
+        self.load_adapter_impl(id, path)
+    }
+
+    fn unload_adapter(&self, id: crate::adapter::AdapterId) {
+        self.unload_adapter_impl(id)
+    }
+
     fn release_blocks(&self, blocks: &[BlockId]) {
         let mut cache = self.gpu_kv_cache.lock();
         for layer_idx in 0..self.kv_config.n_layers {
@@ -505,6 +521,7 @@ mod tests {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            adapters: Vec::new(),
         };
 
         let err = backend.forward_pass(&batch).expect_err(
@@ -529,6 +546,7 @@ mod tests {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            adapters: Vec::new(),
         };
         let err = backend.forward_pass(&batch).expect_err(
             "cu_seqlens with the wrong number of entries must be a hard error"

@@ -184,6 +184,7 @@ pub async fn execute(args: BenchArgs) -> anyhow::Result<()> {
                         max_new_tokens: max_new,
                     },
                     media: Default::default(),
+                    adapter: None,
                 };
                 engine.add_request(req).expect("add_request failed");
 

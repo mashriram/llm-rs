@@ -1350,6 +1350,7 @@ fn test_engine_generate() {
         need_logits: Vec::new(),
         sampling: Vec::new(),
         penalty_tokens: Vec::new(),
+        adapters: Vec::new(),
     };
     let res = backend.forward_pass(&input).unwrap();
     outputs.extend(res.next_tokens);
@@ -1391,6 +1392,7 @@ fn test_completion() {
         max_new_tokens: 16,
         sample_params: SampleParams::default(),
         media: Default::default(),
+        adapter: None,
     };
     assert!(!request.prompt_tokens.is_empty());
 }
@@ -1563,6 +1565,7 @@ fn test_engine_basic() {
         max_new_tokens: 3,
         sample_params: SampleParams::default(),
         media: Default::default(),
+        adapter: None,
     });
     scheduler.add_request(InferRequest {
         seq_id: 2,
@@ -1570,6 +1573,7 @@ fn test_engine_basic() {
         max_new_tokens: 2,
         sample_params: SampleParams::default(),
         media: Default::default(),
+        adapter: None,
     });
 
     assert_eq!(scheduler.waiting_tasks(), 2);
@@ -1597,6 +1601,7 @@ async fn test_async_engine() {
         max_new_tokens: 4,
         sample_params: SampleParams::default(),
         media: Default::default(),
+        adapter: None,
     };
     engine.add_request(req).unwrap();
 

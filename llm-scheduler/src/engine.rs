@@ -65,6 +65,12 @@ enum EngineCommand {
         direct_tx: Option<tokio_mpsc::UnboundedSender<TokenEvent>>,
     },
     Cancel(SeqId),
+    /// Load (`Some(path)`) or unload (`None`) a fine-tuning adapter.
+    Adapter {
+        id: llm_core::adapter::AdapterId,
+        path: Option<std::path::PathBuf>,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
     Shutdown,
 }
 
@@ -78,6 +84,10 @@ pub struct ServingEngine {
     event_tx: broadcast::Sender<TokenEvent>,
     metrics: Arc<EngineMetrics>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Loaded fine-tuning adapters by name. Ids are never reused, so prefix
+    /// cache entries of an unloaded adapter can never match another one.
+    adapters: std::sync::Mutex<(HashMap<String, llm_core::adapter::AdapterId>, llm_core::adapter::AdapterId)>,
+    adapter_serving: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for ServingEngine {
@@ -132,6 +142,8 @@ impl ServingEngine {
             event_tx,
             metrics,
             worker: std::sync::Mutex::new(worker),
+            adapters: std::sync::Mutex::new((HashMap::new(), 0)),
+            adapter_serving: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -172,6 +184,79 @@ impl ServingEngine {
                 Err(anyhow!("ServingEngine background thread disconnected"))
             }
         }
+    }
+
+    /// Loads the adapter at `path` under `name` (letters, digits, `._-`,
+    /// at most 64). Blocks until loaded; call from a blocking context.
+    pub fn load_named_adapter(&self, name: &str, path: std::path::PathBuf) -> Result<llm_core::adapter::AdapterId> {
+        if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+            return Err(anyhow!("adapter name {name:?} must be 1-64 characters of letters, digits, '.', '_' or '-'"));
+        }
+        let id = {
+            let mut g = self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))?;
+            if g.0.contains_key(name) {
+                return Err(anyhow!("adapter {name:?} is already loaded"));
+            }
+            g.1 += 1;
+            g.1
+        };
+        self.load_adapter(id, path)?;
+        let mut g = self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))?;
+        g.0.insert(name.to_string(), id);
+        self.enable_adapter_serving();
+        Ok(id)
+    }
+
+    /// Unloads adapter `name`; fails while a request uses it.
+    pub fn unload_named_adapter(&self, name: &str) -> Result<()> {
+        let id = self.adapter_id(name).ok_or_else(|| anyhow!("adapter {name:?} is not loaded"))?;
+        self.unload_adapter(id)?;
+        let mut g = self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))?;
+        g.0.remove(name);
+        Ok(())
+    }
+
+    /// Marks this engine as serving adapters: from now on a request's
+    /// `model` must name the base model or a loaded adapter (see
+    /// [`Self::adapter_serving`]). Set by the first adapter load, or up front
+    /// when adapters may be loaded at run time.
+    pub fn enable_adapter_serving(&self) {
+        self.adapter_serving.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether adapters are (or may be) served, so an unknown model name must
+    /// be refused rather than silently answered by the base model.
+    pub fn adapter_serving(&self) -> bool {
+        self.adapter_serving.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn adapter_id(&self, name: &str) -> Option<llm_core::adapter::AdapterId> {
+        self.adapters.lock().ok().and_then(|g| g.0.get(name).copied())
+    }
+
+    pub fn adapter_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.adapters.lock().map(|g| g.0.keys().cloned().collect()).unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Loads a fine-tuning adapter under `id` (blocks until the engine
+    /// thread has loaded it; call from a blocking context).
+    pub fn load_adapter(&self, id: llm_core::adapter::AdapterId, path: std::path::PathBuf) -> Result<()> {
+        self.adapter_command(id, Some(path))
+    }
+
+    /// Unloads adapter `id`; fails while a queued or running request uses it.
+    pub fn unload_adapter(&self, id: llm_core::adapter::AdapterId) -> Result<()> {
+        self.adapter_command(id, None)
+    }
+
+    fn adapter_command(&self, id: llm_core::adapter::AdapterId, path: Option<std::path::PathBuf>) -> Result<()> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.request_tx
+            .send(EngineCommand::Adapter { id, path, reply })
+            .map_err(|_| anyhow::anyhow!("engine thread is not running"))?;
+        rx.recv().map_err(|_| anyhow::anyhow!("engine thread exited"))?
     }
 
     /// Cancel an in-flight request (e.g. on HTTP/SSE client disconnect or timeout)
@@ -251,6 +336,9 @@ impl ServingEngine {
                         direct_senders.remove(&seq_id);
                         scheduler.cancel_sequence(seq_id);
                     }
+                    Ok(EngineCommand::Adapter { id, path, reply }) => {
+                        let _ = reply.send(scheduler.adapter_command(id, path.as_deref()));
+                    }
                     Ok(EngineCommand::Shutdown) | Err(_) => break,
                 }
             } else {
@@ -266,6 +354,9 @@ impl ServingEngine {
                         EngineCommand::Cancel(seq_id) => {
                             direct_senders.remove(&seq_id);
                             scheduler.cancel_sequence(seq_id);
+                        }
+                        EngineCommand::Adapter { id, path, reply } => {
+                            let _ = reply.send(scheduler.adapter_command(id, path.as_deref()));
                         }
                         EngineCommand::Shutdown => {
                             shutdown_requested = true;

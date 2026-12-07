@@ -85,6 +85,18 @@ impl LlmBackend for VulkanBackend {
         self.inner.release_blocks(blocks);
     }
 
+    fn supports_adapters(&self) -> bool {
+        self.inner.supports_adapters()
+    }
+
+    fn load_adapter(&self, id: crate::adapter::AdapterId, path: &std::path::Path) -> Result<()> {
+        self.inner.load_adapter(id, path)
+    }
+
+    fn unload_adapter(&self, id: crate::adapter::AdapterId) {
+        self.inner.unload_adapter(id)
+    }
+
     fn max_running_sequences(&self) -> Option<usize> {
         self.inner.max_running_sequences()
     }

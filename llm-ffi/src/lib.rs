@@ -275,6 +275,7 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
         },
         max_new_tokens: request.max_tokens,
         media: Default::default(),
+        adapter: None,
     };
 
     let rx = match context.engine.add_request_stream(infer_req) {

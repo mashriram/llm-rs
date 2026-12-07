@@ -1,5 +1,117 @@
 # Progress
 
+## Fine-tuning adapters (LoRA and the PEFT family), served per request, 2026-12-07
+
+Adapters are applied at run time, per sequence, on top of any base model
+the engine loads (HF safetensors or GGUF, any architecture whose layers are
+plain linear/embedding ops). They are not merged into the base weights.
+
+- **One canonical form (`llm-core/src/adapter.rs`).** Each method is
+  reduced at load time to a `LinearAdapter`: input scale, low-rank `B·A`
+  with its scale, dense delta, per-row output scale (applied before the
+  bias), post-bias scale, or full replacement. Embeddings get an
+  `EmbedAdapter`. The engine only knows this form.
+
+  | Method | Becomes |
+  |---|---|
+  | LoRA, rsLoRA (`α/√r`), `lora_bias` | low rank (+ B bias) |
+  | DoRA | low rank + `out_scale = m / ‖W + s·BA‖` per row, from the dequantized base |
+  | AdaLoRA | low rank `B·(A⊙E)`, scale `α/(ranknum+1e-5)` |
+  | VeRA | low rank from the shared `vera_A/B` × `λ_d`, `λ_b` |
+  | LoHa, LoKr | dense delta (Hadamard / Kronecker), `α/r` with `rank_pattern` |
+  | IA3 | input scale (feed-forward modules) or post-bias output scale |
+  | embedding LoRA, `modules_to_save` | embedding low rank / replacement |
+  | llama.cpp GGUF LoRA (`general.type = adapter`) | low rank |
+
+- **Refused with an error:**
+  - prompt/prefix tuning, P-tuning, adaption prompt and OFT/BOFT;
+  - regex `target_modules`;
+  - VeRA without saved projections;
+  - targets that are not a linear/embedding layer of the loaded graph;
+  - shape mismatches;
+  - a saved base-layer copy whose shape differs from the model's
+    (resized vocabulary);
+  - GGUF LoRA on `token_embd`.
+- **Execution:**
+  - `BatchInput.adapters` gives each sequence an adapter (or none). Rows
+    are grouped by adapter, and every matmul and embedding applies its
+    adapter to only those rows, so one batch mixes adapters and the base.
+  - CUDA graphs and the Vulkan resident program carry only base weights,
+    so steps with adapters run eagerly.
+  - Prefix-cache keys include the adapter id. Ids are never reused, so an
+    unloaded adapter's blocks can't be matched by a new one.
+- **Tensor parallelism:**
+  - Adapters are cut like their layer. On row-parallel layers, the DoRA
+    row norm is all-reduced at load time, and VeRA's shared A is narrowed
+    to the full input width before slicing.
+  - Per-row scales are linear, so on o/down each rank scales its own
+    partial sum. The bias stays rank 0's alone.
+  - Load/unload is mirrored to workers.
+- **Serving:**
+  - `llm serve --lora NAME=PATH` (repeatable).
+  - `--lora-dir DIR` enables vLLM-compatible `POST /v1/load_lora_adapter`
+    and `/v1/unload_lora_adapter`. Paths are canonicalized and must stay
+    inside DIR.
+  - Requests select an adapter by its name in `model`. `/v1/models` lists
+    adapters with `parent`. Unloading is refused while a request uses the
+    adapter.
+  - Once adapters are served, an unknown `model` (e.g. an unloaded
+    adapter) is a 404 `model_not_found`, not a silent base-model answer.
+    Without adapters, any name is still accepted.
+- **Verified against real PEFT 0.22.0** (Qwen2.5-0.5B F32 base, CPU,
+  adapters made by `peft` with non-trivial weights; ignored test
+  `real_peft_adapters_match_peft`):
+
+  | Method | max \|Δlogit\| (scale) | 16 greedy tokens |
+  |---|---|---|
+  | LoRA | 1.2e-4 (14.9) | identical |
+  | rsLoRA | 1.4e-3 (16.8) | identical |
+  | DoRA | 1.5e-3 (16.8) | identical |
+  | AdaLoRA | 2.5e-5 (17.0) | identical |
+  | VeRA | 8.7e-5 (14.3) | identical |
+  | LoHa | 3.0e-5 (17.3) | identical |
+  | LoKr | 2.4e-5 (17.1) | identical |
+  | IA3 | 1.4e-4 (15.0) | identical |
+  | embed LoRA + `modules_to_save` lm_head (tied model) | 7.9e-5 (17.6) | identical |
+
+  - The first AdaLoRA reference was ill-conditioned, not a bug: PEFT
+    leaves AdaLoRA's A/B at std 1 when `init_lora_weights=False`. PEFT's
+    own merged and unmerged forwards disagreed by 8.95 on it, so it was
+    regenerated at std 0.02.
+  - The PEFT 0.22 save format is now handled: `modules_to_save` saved
+    under the plain module name, and `base_layer` copies saved for tied
+    embeddings.
+- **GGUF LoRA:**
+  - Converted the same LoRA to llama.cpp's GGUF adapter layout. llama.cpp
+    (b7952) loads it, and the output clearly changes.
+  - On the Q4_K_M base, our engine gives the same text with the GGUF file
+    as with the PEFT directory. That held for both fresh and prefix-cached
+    requests, and for load, unload and path-traversal refusal through the
+    HTTP endpoints.
+  - Exact text against llama.cpp is not comparable: the two engines'
+    base outputs already differ at token 3 on Q4.
+- **Tensor parallel serving:** 2 ranks (CPU, F32 base) with all nine
+  adapters loaded at once give byte-identical chat completions to one
+  process.
+- **Tests:**
+  - `llm-core/tests/adapter_tests.rs`: every method vs a checkpoint merged
+    by the method's formula in the test; mixed batches; the same under 2
+    TP ranks; refusals.
+  - Prefix-cache namespaces.
+  - Server path traversal and `model_not_found`.
+  - Test decode steps now feed fixed tokens instead of the sampled one. On
+    bf16 GPUs two correct runs can break a near-tie differently, which
+    made `tp_tests` and the adapter tests flaky.
+- **Limits found:**
+  - Two CUDA backends in one process: a decode-graph capture in one makes
+    the other's concurrent CUDA calls fail on the shared context. This
+    predates adapters and affects in-process multi-model use (FFI/Python);
+    production TP runs one process per rank. The adapter tests take turns
+    on the GPU.
+  - Adapter math runs in F32 per adapted row group. It costs an extra
+    matmul pair per adapted layer, and batches with adapters lose CUDA
+    graphs. There is no batched multi-adapter (Punica/S-LoRA) kernel yet.
+
 ## Tensor parallelism in the graph, across processes and GPUs, 2026-12-07
 
 `llm-cluster` had sharding helpers and a ring all-reduce that nothing

@@ -175,6 +175,7 @@ fn request(seq_id: u64, prompt: Vec<TokenId>, max_new_tokens: usize) -> InferReq
         sample_params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 0, repetition_penalty: 1.0, max_new_tokens },
         max_new_tokens,
         media: Default::default(),
+        adapter: None,
     }
 }
 
@@ -270,6 +271,7 @@ fn test_scheduler_orchestration() {
         },
         max_new_tokens: 3,
         media: Default::default(),
+        adapter: None,
     };
 
     scheduler.add_request(req1);
@@ -311,6 +313,7 @@ fn test_oom_preemption_sends_terminal_event() {
         sample_params: SampleParams::default(),
         max_new_tokens: 50, // far more than the pool can ever support
         media: Default::default(),
+        adapter: None,
     };
     scheduler.add_request(req);
 
@@ -346,6 +349,7 @@ fn test_oversized_request_rejected_without_blocking_queue() {
         sample_params: SampleParams::default(),
         max_new_tokens: 5,
         media: Default::default(),
+        adapter: None,
     };
     let normal_req = InferRequest {
         seq_id: 2,
@@ -353,6 +357,7 @@ fn test_oversized_request_rejected_without_blocking_queue() {
         sample_params: SampleParams::default(),
         max_new_tokens: 3,
         media: Default::default(),
+        adapter: None,
     };
 
     scheduler.add_request(oversized_req);
@@ -387,6 +392,7 @@ fn test_zero_max_new_tokens_rejected_upfront() {
         sample_params: SampleParams::default(),
         max_new_tokens: 0,
         media: Default::default(),
+        adapter: None,
     };
     scheduler.add_request(req);
 
@@ -448,6 +454,7 @@ fn test_one_bad_sequence_does_not_abort_other_concurrent_sequences() {
         sample_params: SampleParams::default(), // top_k = 0, samples fine
         max_new_tokens: 5,
         media: Default::default(),
+        adapter: None,
     };
     let bad_req = InferRequest {
         seq_id: 200,
@@ -455,6 +462,7 @@ fn test_one_bad_sequence_does_not_abort_other_concurrent_sequences() {
         sample_params: SampleParams { top_k: 999, ..SampleParams::default() }, // triggers simulated failure
         max_new_tokens: 5,
         media: Default::default(),
+        adapter: None,
     };
 
     scheduler.add_request(good_req);
@@ -516,6 +524,7 @@ fn admission_rejections_survive_a_failed_step() {
         sample_params: SampleParams::default(),
         max_new_tokens,
         media: Default::default(),
+        adapter: None,
     };
     scheduler.add_request(req(1, 0)); // rejected at admission
     scheduler.add_request(req(2, 8)); // admitted; its forward pass fails

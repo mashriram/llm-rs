@@ -19,6 +19,8 @@ pub(super) struct Step<'a> {
     pub one_f32: Option<&'a Tensor>,
     /// Vulkan matmul groups: leader op -> follower ops sharing its input.
     pub vk_followers: &'a HashMap<usize, Vec<usize>>,
+    /// Fine-tuning adapters used by this batch, with their rows.
+    pub adapters: &'a [super::super::adapters::StepAdapter],
     pub image_seqs: &'a [(usize, &'a [MediaSource])],
     pub audio_seqs: &'a [(usize, &'a [MediaSource])],
     /// Embedding scale to undo on spliced media embeddings (Gemma).

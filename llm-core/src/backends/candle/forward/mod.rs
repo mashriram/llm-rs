@@ -90,6 +90,16 @@ impl CandleBackend {
 
         let dev = self.device.clone();
 
+        if !batch.adapters.is_empty() && batch.adapters.len() != num_seqs {
+            return Err(anyhow!(
+                "BatchInput.adapters has {} entries but the batch has {} sequences",
+                batch.adapters.len(), num_seqs
+            ));
+        }
+        let step_adapters = self.step_adapters(batch, &dev)?;
+        let has_adapters = !step_adapters.is_empty();
+        let no_vk_groups: HashMap<usize, Vec<usize>> = HashMap::new();
+
         // Per-sequence media (prefill only). Validated up front so a request
         // carrying an image for a model without a vision encoder fails with a
         // clear message instead of silently generating text-only output.
@@ -234,7 +244,9 @@ impl CandleBackend {
                 dev: &dev,
                 compiled_qmatmul: &compiled_qmatmul,
                 one_f32: one_f32.as_ref(),
-                vk_followers: &vk_followers,
+                // Adapters act per layer: no fused multi-weight Vulkan groups.
+                vk_followers: if has_adapters { &no_vk_groups } else { &vk_followers },
+                adapters: &step_adapters,
                 image_seqs: &image_seqs,
                 audio_seqs: &audio_seqs,
                 media_pre_divide,
@@ -374,7 +386,9 @@ impl CandleBackend {
             && total_tokens == num_seqs
             && num_seqs > 0
             && batch.is_prefill.iter().all(|&p| !p)
-            && batch.media.iter().all(|m| m.images.is_empty() && m.audio.is_empty());
+            && batch.media.iter().all(|m| m.images.is_empty() && m.audio.is_empty())
+            // Captured graphs bake in the base weights only.
+            && !has_adapters;
 
         let is_whole_cuda_graph = is_pure_decode
             && self.cuda_graph_eligible
@@ -386,7 +400,7 @@ impl CandleBackend {
             && !self.segment_graphs.lock().is_disabled();
 
         // Models with media encoders never compile to a device program.
-        let logits = if let Some(res) = self.vk_resident.as_ref() {
+        let logits = if let Some(res) = self.vk_resident.as_ref().filter(|_| !has_adapters) {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
             self.resident_logits(&mut res.lock(), batch, &before)?
         } else if is_whole_cuda_graph {

@@ -126,6 +126,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
             max_new_tokens: args.max_new_tokens,
         },
         media: Default::default(),
+        adapter: None,
     };
 
     println!("Sending inference request...");

@@ -358,6 +358,7 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
                 max_new_tokens: args.max_new_tokens,
             },
             media: turn_media,
+            adapter: None,
         };
 
         // Subscribe to events BEFORE adding the request

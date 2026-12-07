@@ -79,6 +79,17 @@ pub struct ServeArgs {
     /// Explicit CUDA GPU ordinal to bind this rank to (defaults to `--tp-rank`).
     #[arg(long)]
     pub gpu_id: Option<usize>,
+
+    /// Fine-tuning adapter to serve, as NAME=PATH (PEFT directory or
+    /// llama.cpp LoRA .gguf); repeatable. Requests select it with
+    /// `"model": "NAME"`.
+    #[arg(long = "lora", value_name = "NAME=PATH")]
+    pub lora: Vec<String>,
+
+    /// Directory clients may load adapters from at run time through
+    /// `POST /v1/load_lora_adapter` (disabled when unset).
+    #[arg(long)]
+    pub lora_dir: Option<std::path::PathBuf>,
 }
 
 pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
@@ -161,6 +172,21 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
 
     // Initialize the serving engine
     let engine = Arc::new(ServingEngine::new(backend, args.block_pool_size));
+    if args.lora_dir.is_some() {
+        engine.enable_adapter_serving();
+    }
+    for spec in &args.lora {
+        let (name, p) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--lora expects NAME=PATH, got {spec:?}"))?;
+        let (name, p, eng) = (name.to_string(), std::path::PathBuf::from(p), Arc::clone(&engine));
+        let shown = p.display().to_string();
+        let n2 = name.clone();
+        tokio::task::spawn_blocking(move || eng.load_named_adapter(&n2, p))
+            .await?
+            .map_err(|e| anyhow::anyhow!("--lora {name}={shown}: {e:#}"))?;
+        info!("Adapter {name} loaded from {shown}");
+    }
     let model_name = path.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("llama-model")
@@ -203,6 +229,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
             max_body_bytes: args.max_body_bytes,
             api_key,
             request_timeout_secs: args.request_timeout_secs,
+            lora_dir: args.lora_dir.clone(),
         },
     );
 

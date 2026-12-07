@@ -885,6 +885,7 @@ fn test_backend_forward_pass_returns_one_token_per_sequence() {
         need_logits: Vec::new(),
         sampling: Vec::new(),
         penalty_tokens: Vec::new(),
+        adapters: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.next_tokens.len(), 3, "one output token per sequence");
@@ -905,6 +906,7 @@ fn test_backend_forward_pass_seq_ids_match_output() {
         need_logits: Vec::new(),
         sampling: Vec::new(),
         penalty_tokens: Vec::new(),
+        adapters: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.seq_ids, seq_ids, "output seq_ids must match input seq_ids");
@@ -924,6 +926,7 @@ fn test_backend_forward_pass_called_correct_number_of_times() {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            adapters: Vec::new(),
         };
         backend.forward_pass(&batch).unwrap();
     }

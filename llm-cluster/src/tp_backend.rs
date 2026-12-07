@@ -22,6 +22,8 @@ const CMD_CLEAR: u8 = 3;
 const CMD_RELEASE: u8 = 4;
 const CMD_RELEASE_CACHED: u8 = 5;
 const CMD_SHUTDOWN: u8 = 6;
+const CMD_LOAD_ADAPTER: u8 = 7;
+const CMD_UNLOAD_ADAPTER: u8 = 8;
 const READY: u8 = 0xAA;
 
 // ---- wire format: little-endian, length-prefixed ----
@@ -164,6 +166,16 @@ fn encode_batch(e: &mut Enc, b: &BatchInput) {
     }
     e.len(b.penalty_tokens.len());
     b.penalty_tokens.iter().for_each(|t| e.u32s(t));
+    e.len(b.adapters.len());
+    for a in &b.adapters {
+        match a {
+            None => e.u8(0),
+            Some(id) => {
+                e.u8(1);
+                e.u32(*id);
+            }
+        }
+    }
 }
 
 fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
@@ -196,6 +208,10 @@ fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
         .collect::<Result<Vec<_>>>()?;
     let n = d.len()?;
     let penalty_tokens = (0..n).map(|_| d.u32s()).collect::<Result<Vec<Vec<TokenId>>>>()?;
+    let n = d.len()?;
+    let adapters = (0..n)
+        .map(|_| Ok(if d.u8()? == 0 { None } else { Some(d.u32()?) }))
+        .collect::<Result<Vec<_>>>()?;
     Ok(BatchInput {
         seq_ids,
         token_ids,
@@ -206,6 +222,7 @@ fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
         need_logits,
         sampling,
         penalty_tokens,
+        adapters,
     })
 }
 
@@ -383,6 +400,23 @@ impl LlmBackend for TpLeader {
     fn eos_token_ids(&self) -> Vec<u32> {
         self.inner.eos_token_ids()
     }
+
+    fn supports_adapters(&self) -> bool {
+        self.inner.supports_adapters()
+    }
+
+    /// Every rank loads the adapter from the same path (shared or copied
+    /// file system) and keeps its own shard of it.
+    fn load_adapter(&self, id: llm_core::adapter::AdapterId, path: &Path) -> Result<()> {
+        let mut e = Enc::default();
+        e.u32(id);
+        e.bytes(path.to_string_lossy().as_bytes());
+        self.mirrored(CMD_LOAD_ADAPTER, &e.0, || self.inner.load_adapter(id, path))
+    }
+
+    fn unload_adapter(&self, id: llm_core::adapter::AdapterId) {
+        self.mirrored_quiet(CMD_UNLOAD_ADAPTER, &id.to_le_bytes(), || self.inner.unload_adapter(id));
+    }
 }
 
 /// Worker rank: report the load result, then execute rank 0's commands
@@ -419,6 +453,12 @@ pub fn run_worker(backend: Result<Box<dyn LlmBackend>>, mut control: TcpStream) 
                 backend.release_cached_memory();
                 Ok(())
             }
+            CMD_LOAD_ADAPTER => (|| {
+                let id = d.u32()?;
+                let path = String::from_utf8(d.bytes()?)?;
+                backend.load_adapter(id, Path::new(&path))
+            })(),
+            CMD_UNLOAD_ADAPTER => d.u32().map(|id| backend.unload_adapter(id)),
             CMD_SHUTDOWN => return Ok(()),
             c => Err(anyhow!("tensor parallel: unknown command {c}")),
         };
@@ -448,6 +488,7 @@ mod tests {
             need_logits: vec![false, true],
             sampling: vec![None, Some(SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, repetition_penalty: 1.1, max_new_tokens: 5 })],
             penalty_tokens: vec![vec![], vec![4, 4]],
+            adapters: vec![Some(3), None],
         };
         let mut e = Enc::default();
         encode_batch(&mut e, &b);

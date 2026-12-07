@@ -18,3 +18,4 @@ pub mod quantization;
 pub mod profile;
 pub mod media;
 pub mod tp;
+pub mod adapter;

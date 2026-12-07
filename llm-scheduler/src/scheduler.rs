@@ -42,6 +42,8 @@ pub struct ActiveSequence {
     /// blocks are not cached (media prompt, cache off, or its prefix was
     /// cached concurrently by another sequence).
     pub cache_chain: Option<CacheChain>,
+    /// Fine-tuning adapter this sequence generates with.
+    pub adapter: Option<llm_core::adapter::AdapterId>,
 }
 
 /// How far a sequence's full blocks have been offered to the prefix cache.
@@ -122,7 +124,7 @@ fn register_blocks(cache: &mut PrefixCache, alloc: &mut BlockAllocator, seq: &mu
     while (chain.registered + 1) * bs <= seq.kv_len {
         let i = chain.registered;
         let Some(&block) = seq.block_table.get(i) else { break };
-        match cache.register(chain.parent, &seq.token_history[i * bs..(i + 1) * bs], block) {
+        match cache.register(chain.parent, seq.adapter.unwrap_or(0), &seq.token_history[i * bs..(i + 1) * bs], block) {
             Registered::Inserted => alloc.increment_ref(block)?,
             Registered::AlreadyCached => {}
             Registered::Duplicate => return Ok(()),
@@ -251,7 +253,7 @@ impl Scheduler {
             // Leading full blocks already cached for this prompt (a media
             // prompt's placeholder tokens don't identify its content).
             let hits = match self.prefix_cache.as_mut() {
-                Some(c) if req.media.is_empty() => c.lookup(&req.prompt_tokens, self.block_size),
+                Some(c) if req.media.is_empty() => c.lookup(&req.prompt_tokens, self.block_size, req.adapter.unwrap_or(0)),
                 _ => Vec::new(),
             };
             for &b in &hits {
@@ -301,6 +303,7 @@ impl Scheduler {
                     prefill_pos: cached_tokens,
                     kv_len: cached_tokens,
                     cache_chain,
+                    adapter: req.adapter,
                 };
                 self.running_queue.push(active_seq);
             } else {
@@ -383,6 +386,11 @@ impl Scheduler {
                     if p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
                 })
                 .collect(),
+            adapters: if in_batch.iter().any(|s| s.adapter.is_some()) {
+                in_batch.iter().map(|s| s.adapter).collect()
+            } else {
+                Vec::new()
+            },
         };
 
         // Nothing to run this step (e.g. every prefill chunk deferred).
@@ -533,6 +541,23 @@ impl Scheduler {
 
     /// Cancel a single waiting or running sequence, immediately freeing its KV
     /// blocks and backend-side sequence state (e.g. when an HTTP client disconnects).
+    /// Loads (`Some(path)`) or unloads (`None`) adapter `id` on the backend.
+    /// Unloading is refused while a queued or running request uses it.
+    pub fn adapter_command(&mut self, id: llm_core::adapter::AdapterId, path: Option<&std::path::Path>) -> Result<()> {
+        match path {
+            Some(p) => self.backend.load_adapter(id, p),
+            None => {
+                let busy = self.running_queue.iter().filter(|s| s.adapter == Some(id)).count()
+                    + self.waiting_queue.iter().filter(|r| r.adapter == Some(id)).count();
+                if busy > 0 {
+                    return Err(anyhow!("adapter is in use by {busy} request(s)"));
+                }
+                self.backend.unload_adapter(id);
+                Ok(())
+            }
+        }
+    }
+
     pub fn cancel_sequence(&mut self, seq_id: SeqId) {
         self.waiting_queue.retain(|r| r.seq_id != seq_id);
         if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {

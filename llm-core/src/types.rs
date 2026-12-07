@@ -261,6 +261,8 @@ pub struct InferRequest {
     pub sample_params: SampleParams,
     /// Images/audio for this request's prompt (empty for text-only).
     pub media: MediaInputs,
+    /// Fine-tuning adapter to generate with (`None` = base model).
+    pub adapter: Option<crate::adapter::AdapterId>,
 }
 
 // `SampleParams` is re-exported from `llm_kernel` above.
@@ -289,6 +291,9 @@ pub struct BatchInput {
     /// Token history per sequence, filled only for rows whose repetition
     /// penalty is active (empty otherwise).
     pub penalty_tokens: Vec<Vec<TokenId>>,
+    /// Per-sequence fine-tuning adapter (`None` = base model), aligned with
+    /// `seq_ids`. Empty = no adapters in this batch.
+    pub adapters: Vec<Option<crate::adapter::AdapterId>>,
 }
 
 /// Output from a single forward pass.

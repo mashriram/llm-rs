@@ -56,6 +56,21 @@ pub trait LlmBackend: Send + Sync {
     /// will not be read again and may be dropped.
     fn release_blocks(&self, _blocks: &[BlockId]) {}
 
+    /// Whether this backend can apply fine-tuning adapters per request.
+    fn supports_adapters(&self) -> bool {
+        false
+    }
+
+    /// Loads a fine-tuning adapter (PEFT directory or llama.cpp LoRA GGUF)
+    /// under `id`; sequences select it through `BatchInput::adapters`.
+    fn load_adapter(&self, id: crate::adapter::AdapterId, path: &std::path::Path) -> Result<()> {
+        let _ = (id, path);
+        Err(anyhow::anyhow!("backend {} does not support fine-tuning adapters", self.name()))
+    }
+
+    /// Drops adapter `id` (no-op if unknown).
+    fn unload_adapter(&self, _id: crate::adapter::AdapterId) {}
+
     /// Upper bound on concurrently running sequences this backend can hold
     /// right now (e.g. per-sequence recurrent state vs. free device memory).
     /// The scheduler queues requests beyond it instead of failing the batch.

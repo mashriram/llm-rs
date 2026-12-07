@@ -30,6 +30,7 @@ impl CandleBackend {
                     let out_flat = table.index_select(&ids_flat, 0)?;
                     out_flat.reshape((b_sz, seq_len, table.dim(1)?))?
                 };
+                let out = if st.adapters.is_empty() { out } else { self.adapter_embed(st.adapters, weight, &ids, out)? };
                 // Normalize to compute_dtype at the embedding stage so all downstream
                 // activations flow in a consistent dtype (avoids F32/F16 mix from GGUF dequant)
                 let out = if out.dtype() != self.compute_dtype {

@@ -329,6 +329,7 @@ impl LLM {
                     max_new_tokens: params.max_tokens,
                 },
                 media: Default::default(),
+                adapter: None,
             });
         }
 

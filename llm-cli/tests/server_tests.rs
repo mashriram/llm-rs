@@ -405,3 +405,32 @@ fn test_openai_multimodal_array_content_deserialization() {
     assert!(req.messages[0].content.contains("<image>"));
     assert!(req.messages[0].content.contains("Describe this image."));
 }
+
+/// Once adapters are served, a `model` that is neither the base model nor a
+/// loaded adapter (e.g. one just unloaded) is refused, never silently
+/// answered by the base model. Without adapters any name is accepted.
+#[tokio::test]
+async fn unknown_model_is_refused_only_when_serving_adapters() {
+    let post = |model: &str| {
+        Request::builder()
+            .method(http::Method::POST)
+            .uri("/v1/chat/completions")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"model": model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    let state = build_state("mock", llm_cli::DEFAULT_MAX_TOKENS_LIMIT);
+    let app = create_router(Arc::clone(&state));
+    assert_eq!(app.clone().oneshot(post("anything")).await.unwrap().status(), StatusCode::OK);
+
+    state.engine.enable_adapter_serving();
+    let resp = app.clone().oneshot(post("gone-adapter")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["code"], "model_not_found");
+    assert_eq!(app.oneshot(post("mock-model")).await.unwrap().status(), StatusCode::OK);
+}

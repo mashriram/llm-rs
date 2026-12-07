@@ -440,6 +440,7 @@ mod tests {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            adapters: Vec::new(),
         };
 
         let mut kv_cache = RawKvCache::new();
@@ -491,6 +492,7 @@ mod tests {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            adapters: Vec::new(),
         };
         let kv_cache = RawKvCache::new();
         let head_dim = 4;
