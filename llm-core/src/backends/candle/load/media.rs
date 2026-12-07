@@ -131,4 +131,38 @@ impl CandleBackend {
         }
         Ok(())
     }
+
+    /// Thin wrapper: resolve a weight tensor by delegating to `WeightStore`.
+    ///
+    /// This keeps the ~20 call sites in `forward_pass` unchanged while the
+    /// actual resolution logic lives in `weights.rs`.
+    /// The vision encoder on the compute device, loading it on first use.
+    pub(crate) fn vision_encoder_on_device(&self) -> Result<std::sync::Arc<VisionEncoder>> {
+        let mut slot = self.vision_encoder.lock();
+        if let Some(enc) = slot.as_ref() {
+            return Ok(enc.clone());
+        }
+        let src = self.vision_src.as_ref().ok_or_else(|| anyhow!("this model has no usable vision encoder"))?;
+        println!("  [mmproj] loading vision encoder onto the device (first image request)");
+        let enc = std::sync::Arc::new(
+            VisionEncoder::load(src, &self.device).context("loading the vision encoder onto the device")?,
+        );
+        *slot = Some(enc.clone());
+        Ok(enc)
+    }
+
+    /// The audio encoder on the compute device, loading it on first use.
+    pub(crate) fn audio_encoder_on_device(&self) -> Result<std::sync::Arc<AudioEncoder>> {
+        let mut slot = self.audio_encoder.lock();
+        if let Some(enc) = slot.as_ref() {
+            return Ok(enc.clone());
+        }
+        let src = self.audio_src.as_ref().ok_or_else(|| anyhow!("this model has no usable audio encoder"))?;
+        println!("  [mmproj] loading audio encoder onto the device (first audio request)");
+        let enc = std::sync::Arc::new(
+            AudioEncoder::load(src, &self.device).context("loading the audio encoder onto the device")?,
+        );
+        *slot = Some(enc.clone());
+        Ok(enc)
+    }
 }

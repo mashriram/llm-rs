@@ -187,4 +187,66 @@ impl CandleBackend {
 
         Ok(())
     }
+
+    /// After the GGUF caches are filled: unquantized matmul weights (F16/BF16/
+    /// F32 GGUF tensors, which candle wraps as an F32 `QMatMul::Tensor`) become
+    /// dense, pre-transposed weights in `matmul_dtype`; tied embedding tables
+    /// that double as the LM head are stored in `matmul_dtype` too. Truly
+    /// quantized tensors keep their quantized kernels.
+    pub(super) fn densify_unquantized_matmuls(&mut self) -> Result<()> {
+        if self.device.is_cpu() || self.matmul_dtype == DType::F32 {
+            return Ok(());
+        }
+        let mm_dt = self.matmul_dtype;
+        let (matmul_names, embed_names): (std::collections::HashSet<String>, std::collections::HashSet<String>) =
+            match self.graph.as_ref() {
+                Some(g) => (
+                    g.ops.iter().filter_map(|op| match op { Operator::MatMul { weight, .. } => Some(weight.clone()), _ => None }).collect(),
+                    g.ops.iter().filter_map(|op| match op { Operator::Embed { weight, .. } => Some(weight.clone()), _ => None }).collect(),
+                ),
+                None => return Ok(()),
+            };
+        let mut moved = 0usize;
+        {
+            let mut qcache = self.qmatmul_cache.lock();
+            let mut dq = self.deq_cache.lock();
+            let names: Vec<String> = qcache.keys().cloned().collect();
+            for name in names {
+                let dense = match qcache.get(&name) {
+                    Some(candle_core::quantized::QMatMul::Tensor(t)) | Some(candle_core::quantized::QMatMul::TensorF16(t)) => t.clone(),
+                    _ => continue,
+                };
+                // Only weights consumed by `MatMul` ops (other ops, e.g. the
+                // PLE projection, expect the original layout).
+                if dense.rank() != 2 || embed_names.contains(&name) || !matmul_names.contains(&name) {
+                    continue;
+                }
+                // Native F16 GGUF weights stay on the exact F32 path: BF16
+                // would drop mantissa bits, and an overflow-guarded F16 GEMM
+                // costs more launches than it saves. BF16 / genuine F32 data
+                // become dense BF16.
+                let native = native_half_dtype(&dense, mm_dt)?;
+                if native == DType::F16 {
+                    continue;
+                }
+                let prepared = dense.t()?.contiguous()?.to_dtype(native)?;
+                qcache.remove(&name);
+                dq.insert(name.clone(), prepared);
+                self.pretransposed_matmul_weights.insert(name);
+                moved += 1;
+            }
+            for name in matmul_names.intersection(&embed_names) {
+                if let Some(w) = dq.get(name) {
+                    if w.dtype() == DType::F32 {
+                        let c = w.to_dtype(native_half_dtype(w, mm_dt)?)?;
+                        dq.insert(name.clone(), c);
+                    }
+                }
+            }
+        }
+        if moved > 0 {
+            println!("  [matmul] {moved} unquantized GGUF matmul weights -> dense {mm_dt:?}");
+        }
+        Ok(())
+    }
 }
