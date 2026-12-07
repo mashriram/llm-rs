@@ -2,6 +2,7 @@
 //! CLI commands use (prompt rendering, model loading, generation loop).
 
 mod api;
+mod chat;
 mod generation;
 mod loading;
 mod media;
@@ -10,6 +11,7 @@ mod server;
 mod tools;
 
 pub use api::*;
+pub use chat::chat_completions;
 pub use generation::*;
 pub use loading::*;
 pub use media::*;
