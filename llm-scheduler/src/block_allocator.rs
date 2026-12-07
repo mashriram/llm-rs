@@ -68,6 +68,11 @@ impl BlockAllocator {
         }
     }
 
+    /// References currently held on `block_id` (0 = free or out of range).
+    pub fn ref_count(&self, block_id: BlockId) -> u32 {
+        self.ref_counts.get(block_id as usize).copied().unwrap_or(0)
+    }
+
     /// Get the number of free blocks remaining.
     pub fn free_blocks(&self) -> usize {
         self.free_list.len()

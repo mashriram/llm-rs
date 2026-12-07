@@ -12,7 +12,6 @@ use llm_core::conv_template::Conversation;
 use llm_core::backend::LlmBackend;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::metadata::parse_metadata;
-use llm_scheduler::prefix_cache::PrefixCache;
 use llm_scheduler::engine::ServingEngine;
 use llm_scheduler::scheduler::Scheduler;
 use llm_cluster::tensor_parallel::{shard_col_parallel, shard_row_parallel};
@@ -1537,7 +1536,7 @@ fn test_unicode_text() {
 }
 
 // ============================================================================
-// 8. PREFIX CACHE & RADIX TREE (High-Fidelity Parity)
+// 8. NODE PROFILING
 // ============================================================================
 
 #[test]
@@ -1546,138 +1545,6 @@ fn test_event_trace_recorder() {
     let capability = llm_cluster::profiler::profile_node().unwrap();
     assert!(capability.total_memory_gb > 0.0);
     assert!(capability.cpu_gflops > 0.0);
-}
-
-#[test]
-fn test_add() {
-    let mut prt = PrefixCache::new(4);
-    prt.add_sequence(0);
-    assert_eq!(prt.get_sequence(0), Some(&[][..]));
-    prt.add_sequence(1);
-    assert_eq!(prt.get_sequence(1), Some(&[][..]));
-}
-
-#[test]
-fn test_remove() {
-    let mut prt = PrefixCache::new(4);
-    prt.add_sequence(0);
-    prt.remove_sequence(0);
-    prt.add_sequence(0);
-    prt.extend_sequence(0, &vec![1; 200]);
-    prt.remove_sequence(0);
-
-    prt.add_sequence(1);
-    prt.extend_sequence(1, &vec![1; 200]);
-    prt.add_sequence(2);
-    prt.extend_sequence(2, &[&vec![1; 100][..], &vec![2; 100][..]].concat());
-    prt.remove_sequence(2);
-
-    prt.add_sequence(3);
-    prt.extend_sequence(3, &vec![1; 200]);
-    prt.remove_sequence(3);
-
-    prt.add_sequence(4);
-    prt.add_sequence(5);
-    prt.add_sequence(6);
-    prt.remove_sequence(4);
-    prt.remove_sequence(5);
-    prt.remove_sequence(6);
-}
-
-#[test]
-fn test_extend() {
-    let mut prt = PrefixCache::new(64);
-    let l = 64;
-    let h = l / 2;
-    let q = l / 4;
-    let mut seq_id = 0;
-    for &start_pos in &[0, h, l, l + h] {
-        for &length in &[q, l - h, l, 2 * l - h, 2 * l] {
-            prt.add_sequence(seq_id);
-            let mut expected = Vec::new();
-            if start_pos > 0 {
-                let tokens_1 = vec![seq_id as u32; start_pos];
-                prt.extend_sequence(seq_id, &tokens_1);
-                assert_eq!(prt.get_sequence(seq_id), Some(tokens_1.as_slice()));
-                expected.extend_from_slice(&tokens_1);
-            }
-            let tokens_2 = vec![seq_id as u32; length];
-            prt.extend_sequence(seq_id, &tokens_2);
-            expected.extend_from_slice(&tokens_2);
-            assert_eq!(prt.get_sequence(seq_id), Some(expected.as_slice()));
-            seq_id += 1;
-        }
-    }
-}
-
-#[test]
-fn test_fork() {
-    let mut prt = PrefixCache::new(64);
-    let l = 64;
-    let h = l / 2;
-    let q = l / 4;
-    let mut seq_id = 0;
-    let length_list = vec![q, h, l, l + q, l + h, l * 2];
-    for p_idx in 1..length_list.len() {
-        for c_idx in 0..=p_idx {
-            prt.add_sequence(seq_id);
-            let tokens = vec![seq_id as u32; length_list[p_idx]];
-            prt.extend_sequence(seq_id, &tokens);
-            prt.fork_sequence(seq_id + 1, seq_id, length_list[c_idx]);
-            assert_eq!(prt.get_sequence(seq_id + 1), Some(&tokens[..length_list[c_idx]]));
-            seq_id += 2;
-        }
-    }
-}
-
-#[test]
-fn test_fork_2() {
-    let mut prt = PrefixCache::new(64);
-    prt.add_sequence(0);
-    prt.extend_sequence(0, &[0, 1, 2, 3]);
-    prt.fork_sequence(1, 0, 3);
-    prt.extend_sequence(1, &[4]);
-    prt.fork_sequence(2, 0, 3);
-    prt.extend_sequence(2, &[5]);
-    assert_eq!(prt.match_sequence(&[0, 1, 2, 4]), (4, vec![1]));
-    assert_eq!(prt.match_sequence(&[0, 1, 2, 5]), (4, vec![2]));
-}
-
-#[test]
-fn test_rollback() {
-    let mut prt = PrefixCache::new(64);
-    let l = 64;
-    let h = l / 2;
-    let q = l / 4;
-    let mut seq_id = 0;
-    for &start_pos in &[h, l, l + h, 2 * l, 3 * l + h] {
-        for &length in &[q, h, l + q, 2 * l, 2 * l + q] {
-            if length > start_pos {
-                continue;
-            }
-            prt.add_sequence(seq_id);
-            let tokens = vec![seq_id as u32; start_pos];
-            prt.extend_sequence(seq_id, &tokens);
-            prt.rollback_sequence(seq_id, length);
-            assert_eq!(prt.get_sequence(seq_id), Some(&tokens[..start_pos - length]));
-            seq_id += 1;
-        }
-    }
-
-    for &start_pos in &[h, l, l + h, 2 * l, 3 * l + h] {
-        for &length in &[q, h, l + q, 2 * l, 2 * l + q] {
-            if length > start_pos {
-                continue;
-            }
-            prt.add_sequence(seq_id);
-            let tokens = vec![seq_id as u32; start_pos];
-            prt.extend_sequence(seq_id, &tokens);
-            prt.fork_sequence(seq_id + 1, seq_id, start_pos);
-            prt.rollback_sequence(seq_id + 1, length);
-            assert_eq!(prt.get_sequence(seq_id + 1), Some(&tokens[..start_pos - length]));
-            seq_id += 2;
-        }
-    }
 }
 
 // ============================================================================

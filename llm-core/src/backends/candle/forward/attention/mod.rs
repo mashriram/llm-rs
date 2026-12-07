@@ -85,13 +85,6 @@ impl CandleBackend {
         let dev = q_4d.device().clone();
         let is_shared = meta.is_kv_shared(layer_idx);
 
-        {
-            let mut seq_blocks_map = self.seq_blocks.lock();
-            for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
-                seq_blocks_map.insert(seq_id, batch.block_tables[i].clone());
-            }
-        }
-
         let quantized = matches!(self.kv_config.dtype, KvDtype::Q8 | KvDtype::Q4);
         // Quantized KV is stored Hadamard-rotated; rotating q too leaves q·k unchanged.
         let rotation = if quantized { Some(self.get_hadamard(head_dim, q_4d.dtype(), &dev)?) } else { None };

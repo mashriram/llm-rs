@@ -152,7 +152,16 @@ pub async fn metrics(Extension(state): Extension<Arc<AppState>>) -> axum::respon
          llm_tokens_generated_total {}\n\
          # HELP llm_errors_total Cumulative inference errors\n\
          # TYPE llm_errors_total counter\n\
-         llm_errors_total {}\n",
+         llm_errors_total {}\n\
+         # HELP llm_prompt_tokens_total Cumulative prompt tokens admitted\n\
+         # TYPE llm_prompt_tokens_total counter\n\
+         llm_prompt_tokens_total {}\n\
+         # HELP llm_prompt_tokens_cached_total Prompt tokens served from the prefix cache\n\
+         # TYPE llm_prompt_tokens_cached_total counter\n\
+         llm_prompt_tokens_cached_total {}\n\
+         # HELP llm_prefix_cache_blocks KV blocks held by the prefix cache (reclaimable)\n\
+         # TYPE llm_prefix_cache_blocks gauge\n\
+         llm_prefix_cache_blocks {}\n",
         if m.alive { 1 } else { 0 },
         m.running_requests,
         m.waiting_requests,
@@ -161,6 +170,9 @@ pub async fn metrics(Extension(state): Extension<Arc<AppState>>) -> axum::respon
         m.total_requests,
         m.total_tokens_generated,
         m.total_errors,
+        m.prompt_tokens_total,
+        m.prompt_tokens_cached,
+        m.prefix_cache_blocks,
     );
     axum::response::IntoResponse::into_response((
         axum::http::StatusCode::OK,

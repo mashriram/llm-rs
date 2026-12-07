@@ -4,7 +4,7 @@ use tracing::error;
 use llm_core::backend::LlmBackend;
 use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
-use crate::prefix_cache::PrefixCache;
+use crate::prefix_cache::{PrefixCache, Registered};
 
 /// Typed per-sequence outcome from a single scheduler step.
 #[derive(Debug, Clone)]
@@ -36,6 +36,21 @@ pub struct ActiveSequence {
     pub media: std::sync::Arc<MediaInputs>,
     /// Prompt tokens already prefilled (chunked prefill progress).
     pub prefill_pos: usize,
+    /// Tokens whose KV is in this sequence's blocks.
+    pub kv_len: usize,
+    /// Prefix-cache registration progress; `None` when this sequence's
+    /// blocks are not cached (media prompt, cache off, or its prefix was
+    /// cached concurrently by another sequence).
+    pub cache_chain: Option<CacheChain>,
+}
+
+/// How far a sequence's full blocks have been offered to the prefix cache.
+#[derive(Debug, Clone, Default)]
+pub struct CacheChain {
+    /// Last registered block (the next one's parent).
+    pub parent: Option<BlockId>,
+    /// Leading blocks already registered.
+    pub registered: usize,
 }
 
 /// Prefill tokens processed per step across all prefilling sequences
@@ -51,7 +66,6 @@ fn max_prefill_tokens() -> usize {
 pub struct Scheduler {
     backend: Box<dyn LlmBackend>,
     block_allocator: BlockAllocator,
-    prefix_cache: PrefixCache,
     waiting_queue: VecDeque<InferRequest>,
     running_queue: Vec<ActiveSequence>,
     block_size: usize,
@@ -63,6 +77,61 @@ pub struct Scheduler {
     /// rejections) whose step then failed. They are delivered by
     /// [`Self::take_undelivered`] or at the start of the next step, never dropped.
     undelivered: Vec<StepOutcome>,
+    /// Block-level prefix cache; `None` when the backend can't start a
+    /// sequence on shared blocks or `LLM_PREFIX_CACHE=0`.
+    prefix_cache: Option<PrefixCache>,
+    prompt_tokens_seen: u64,
+    prompt_tokens_cached: u64,
+}
+
+/// Drops one reference per block; blocks that reach zero go back to the
+/// pool and the backend drops their KV.
+fn release_blocks(alloc: &mut BlockAllocator, backend: &dyn LlmBackend, blocks: &[BlockId]) -> Result<()> {
+    let mut freed = Vec::new();
+    for &b in blocks {
+        if alloc.free(b)? {
+            freed.push(b);
+        }
+    }
+    if !freed.is_empty() {
+        backend.release_blocks(&freed);
+    }
+    Ok(())
+}
+
+/// Evicts unused cached blocks until `n` blocks are free. `false` when that
+/// is impossible right now (the rest are in use).
+fn make_room(
+    alloc: &mut BlockAllocator,
+    cache: &mut Option<PrefixCache>,
+    backend: &dyn LlmBackend,
+    n: usize,
+) -> Result<bool> {
+    while alloc.free_blocks() < n {
+        let Some(c) = cache.as_mut() else { return Ok(false) };
+        let Some(b) = c.evict(|b| alloc.ref_count(b) == 1) else { return Ok(false) };
+        release_blocks(alloc, backend, &[b])?;
+    }
+    Ok(true)
+}
+
+/// Offers `seq`'s newly completed full blocks to the cache (the cache takes
+/// one reference on each block it keeps).
+fn register_blocks(cache: &mut PrefixCache, alloc: &mut BlockAllocator, seq: &mut ActiveSequence, bs: usize) -> Result<()> {
+    let Some(mut chain) = seq.cache_chain.take() else { return Ok(()) };
+    while (chain.registered + 1) * bs <= seq.kv_len {
+        let i = chain.registered;
+        let Some(&block) = seq.block_table.get(i) else { break };
+        match cache.register(chain.parent, &seq.token_history[i * bs..(i + 1) * bs], block) {
+            Registered::Inserted => alloc.increment_ref(block)?,
+            Registered::AlreadyCached => {}
+            Registered::Duplicate => return Ok(()),
+        }
+        chain.parent = Some(block);
+        chain.registered += 1;
+    }
+    seq.cache_chain = Some(chain);
+    Ok(())
 }
 
 impl Scheduler {
@@ -82,10 +151,21 @@ impl Scheduler {
         }
 
         let eos_token_ids = backend.eos_token_ids();
+        let prefix_cache = if std::env::var("LLM_PREFIX_CACHE").as_deref() == Ok("0") {
+            tracing::info!("prefix cache off (LLM_PREFIX_CACHE=0)");
+            None
+        } else if backend.supports_prefix_reuse() {
+            Some(PrefixCache::new())
+        } else {
+            tracing::info!("prefix cache off: backend {} keeps per-sequence state outside KV blocks", backend.name());
+            None
+        };
         Ok(Self {
             backend,
             block_allocator: BlockAllocator::new(block_pool_size),
-            prefix_cache: PrefixCache::new(64), // Max 64 recycling sequences
+            prefix_cache,
+            prompt_tokens_seen: 0,
+            prompt_tokens_cached: 0,
             waiting_queue: VecDeque::new(),
             running_queue: Vec::new(),
             block_size,
@@ -168,7 +248,22 @@ impl Scheduler {
                 continue;
             }
 
-            if self.block_allocator.free_blocks() >= needed_blocks {
+            // Leading full blocks already cached for this prompt (a media
+            // prompt's placeholder tokens don't identify its content).
+            let hits = match self.prefix_cache.as_mut() {
+                Some(c) if req.media.is_empty() => c.lookup(&req.prompt_tokens, self.block_size),
+                _ => Vec::new(),
+            };
+            for &b in &hits {
+                self.block_allocator.increment_ref(b)?;
+            }
+            let room = make_room(
+                &mut self.block_allocator,
+                &mut self.prefix_cache,
+                self.backend.as_ref(),
+                needed_blocks - hits.len(),
+            )?;
+            if room {
                 // `waiting_queue.front()` returned `Some` above and `&mut self` gives
                 // us exclusive access with no intervening mutation, so the queue is
                 // still non-empty here.
@@ -177,30 +272,22 @@ impl Scheduler {
                     .pop_front()
                     .expect("waiting_queue was just observed non-empty via front()");
 
-                // Allocate blocks
-                let mut block_table = Vec::with_capacity(needed_blocks);
-                for _ in 0..needed_blocks {
+                let cached_tokens = hits.len() * self.block_size;
+                let mut block_table = hits;
+                while block_table.len() < needed_blocks {
                     block_table.push(self.block_allocator.allocate()?);
                 }
-
-                // Check prefix cache for matching blocks (Radix reuse).
-                //
-                // NOTE(#7 audit finding): `match_res` (fork_seq_id / reuse_seq_id)
-                // is intentionally NOT used to share physical blocks below. Doing
-                // so correctly requires the block allocator/cleanup path to keep a
-                // recycled sequence's block_table alive (today `step()`'s cleanup
-                // unconditionally frees every block of a finished sequence, even
-                // ones recycled into the prefix cache, so there is nothing left to
-                // share by the time a future request could reuse it), plus mapping
-                // the radix tree's token-granularity match onto this allocator's
-                // block-granularity ref-counting. That is a real feature-completion
-                // task, not a small bug fix, and was left out of this pass to avoid
-                // rushing changes to KV-cache sharing/ref-counting correctness.
-                // Today this subsystem computes correct match results but provides
-                // ZERO actual KV-block-sharing benefit — every sequence still gets
-                // freshly allocated blocks. Wiring this in is tracked as follow-up
-                // work; do not assume prefix caching provides any speedup.
-                let _match_res = self.prefix_cache.insert_sequence(req.seq_id, &req.prompt_tokens, -1);
+                if let Err(e) = self.backend.begin_sequence(req.seq_id, cached_tokens) {
+                    release_blocks(&mut self.block_allocator, self.backend.as_ref(), &block_table)?;
+                    admission_results.push(StepOutcome::Error { seq_id: req.seq_id, message: format!("{e:#}") });
+                    continue;
+                }
+                self.prompt_tokens_seen += prompt_len as u64;
+                self.prompt_tokens_cached += cached_tokens as u64;
+                let cache_chain = (self.prefix_cache.is_some() && req.media.is_empty()).then(|| CacheChain {
+                    parent: block_table[..cached_tokens / self.block_size].last().copied(),
+                    registered: cached_tokens / self.block_size,
+                });
 
                 let active_seq = ActiveSequence {
                     seq_id: req.seq_id,
@@ -211,10 +298,13 @@ impl Scheduler {
                     tokens_generated: 0,
                     is_prefill: true,
                     media: std::sync::Arc::new(req.media),
-                    prefill_pos: 0,
+                    prefill_pos: cached_tokens,
+                    kv_len: cached_tokens,
+                    cache_chain,
                 };
                 self.running_queue.push(active_seq);
             } else {
+                release_blocks(&mut self.block_allocator, self.backend.as_ref(), &hits)?;
                 // Not enough blocks *right now*; stop prefilling new requests to
                 // avoid thrashing. Requests that can never fit were already
                 // rejected above, so this can no longer permanently stall the
@@ -330,6 +420,16 @@ impl Scheduler {
             index.insert(seq.seq_id, idx);
         }
 
+        // This step's tokens now have KV; offer newly full blocks to the cache.
+        for (seq_id, &(len, _)) in &chunk_state {
+            let Some(&pos) = index.get(seq_id) else { continue };
+            let seq = &mut self.running_queue[pos];
+            seq.kv_len += len;
+            if let Some(cache) = self.prefix_cache.as_mut() {
+                register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
+            }
+        }
+
         for (i, seq_id) in batch_output.seq_ids.iter().enumerate() {
             // Find the active sequence in our running queue
             let Some(&pos) = index.get(seq_id) else { continue };
@@ -389,7 +489,7 @@ impl Scheduler {
                 let total_tokens = seq.token_history.len();
                 let capacity = seq.block_table.len() * self.block_size;
                 if total_tokens >= capacity {
-                    if self.block_allocator.free_blocks() > 0 {
+                    if make_room(&mut self.block_allocator, &mut self.prefix_cache, self.backend.as_ref(), 1)? {
                         let new_block = self.block_allocator.allocate()?;
                         seq.block_table.push(new_block);
                         step_results.push(StepOutcome::Token {
@@ -423,10 +523,7 @@ impl Scheduler {
         for seq_id in finished_seqs {
             if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
                 let seq = self.running_queue.remove(pos);
-                for block in seq.block_table {
-                    self.block_allocator.free(block)?;
-                }
-                self.prefix_cache.recycle_sequence(seq_id);
+                release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table)?;
                 self.backend.clear_sequence(seq_id);
             }
         }
@@ -440,21 +537,15 @@ impl Scheduler {
         self.waiting_queue.retain(|r| r.seq_id != seq_id);
         if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
             let seq = self.running_queue.remove(pos);
-            for block in seq.block_table {
-                let _ = self.block_allocator.free(block);
-            }
-            self.prefix_cache.recycle_sequence(seq_id);
+            let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
             self.backend.clear_sequence(seq_id);
         }
     }
 
     /// Abort all currently running sequences, freeing their allocated blocks.
     pub fn abort_all_running(&mut self) {
-        for seq in self.running_queue.drain(..) {
-            for block in seq.block_table {
-                let _ = self.block_allocator.free(block);
-            }
-            self.prefix_cache.recycle_sequence(seq.seq_id);
+        for seq in std::mem::take(&mut self.running_queue) {
+            let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
             // Same cleanup as the normal per-sequence-completion path (above):
             // without this, the backend's own per-sequence state (GPU KV-cache
             // blocks, KV-history cache, and any recurrent/matrix-memory state a
@@ -488,6 +579,12 @@ impl Scheduler {
 
     pub fn kv_blocks_capacity(&self) -> usize {
         self.block_allocator.capacity()
+    }
+
+    /// `(prompt tokens admitted, of which served from the prefix cache,
+    /// blocks currently cached)`.
+    pub fn prefix_cache_stats(&self) -> (u64, u64, usize) {
+        (self.prompt_tokens_seen, self.prompt_tokens_cached, self.prefix_cache.as_ref().map_or(0, PrefixCache::len))
     }
 
     pub fn kv_blocks_used(&self) -> usize {

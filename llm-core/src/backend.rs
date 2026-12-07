@@ -30,8 +30,31 @@ pub trait LlmBackend: Send + Sync {
     /// Backend name for logging/metrics.
     fn name(&self) -> &str;
 
-    /// Clean up any resources associated with the sequence.
+    /// Clean up any resources associated with the sequence (not its KV
+    /// blocks: those are released by [`Self::release_blocks`]).
     fn clear_sequence(&self, _seq_id: SeqId) {}
+
+    /// Whether a new sequence may start on full KV blocks that another
+    /// sequence filled (prefix caching). Requires every layer's per-sequence
+    /// state to live in the KV blocks (no recurrent state).
+    fn supports_prefix_reuse(&self) -> bool {
+        false
+    }
+
+    /// Declares, before `seq_id`'s first forward pass, that its first
+    /// `cached_tokens` tokens already have KV in the leading blocks of its
+    /// block table. Its first step then starts at that position.
+    fn begin_sequence(&self, seq_id: SeqId, cached_tokens: usize) -> Result<()> {
+        if cached_tokens == 0 {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("backend {} cannot start sequence {seq_id} on cached KV blocks", self.name()))
+        }
+    }
+
+    /// KV blocks the scheduler returned to its free pool: their contents
+    /// will not be read again and may be dropped.
+    fn release_blocks(&self, _blocks: &[BlockId]) {}
 
     /// Upper bound on concurrently running sequences this backend can hold
     /// right now (e.g. per-sequence recurrent state vs. free device memory).

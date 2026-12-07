@@ -73,6 +73,18 @@ impl LlmBackend for VulkanBackend {
         self.inner.clear_sequence(seq_id);
     }
 
+    fn supports_prefix_reuse(&self) -> bool {
+        self.inner.supports_prefix_reuse()
+    }
+
+    fn begin_sequence(&self, seq_id: SeqId, cached_tokens: usize) -> Result<()> {
+        self.inner.begin_sequence(seq_id, cached_tokens)
+    }
+
+    fn release_blocks(&self, blocks: &[BlockId]) {
+        self.inner.release_blocks(blocks);
+    }
+
     fn max_running_sequences(&self) -> Option<usize> {
         self.inner.max_running_sequences()
     }

@@ -1,5 +1,71 @@
 # Progress
 
+## Prefix caching: KV blocks shared across requests, 2026-12-07
+
+`PrefixCache` was a radix tree whose matches were discarded: no KV was
+ever shared (its own docs said so). It is now a block-level cache wired
+into admission.
+
+- **Scheduler (`llm-scheduler/src/prefix_cache.rs`, `scheduler.rs`):**
+  - A full KV block is cached under `(parent cached block, its tokens)`,
+    so a hit means the whole prefix is identical (exact, no hashing).
+  - Admission takes the longest cached run of whole blocks, always leaving
+    at least one token to compute for logits. It references those blocks,
+    calls `backend.begin_sequence(seq, cached_tokens)`, and starts prefill
+    at that token.
+  - Full blocks are registered as soon as their KV is written, generated
+    tokens included, so a multi-turn follow-up reuses the previous reply.
+  - The cache holds one reference per block. When the pool is short (at
+    admission or decode growth), unused leaf blocks are evicted, least
+    recently used first.
+  - Media prompts never match or register: placeholder tokens don't
+    identify the image.
+  - `LLM_PREFIX_CACHE=0` turns it off.
+  - `/metrics` adds `llm_prompt_tokens_total`,
+    `llm_prompt_tokens_cached_total` and `llm_prefix_cache_blocks`.
+- **Backend contract (`LlmBackend`):** all three default to
+  unsupported/no-op.
+  - `supports_prefix_reuse`.
+  - `begin_sequence`.
+  - `release_blocks`: block-store KV is now dropped when the allocator
+    frees a block (refcount 0). Previously `clear_sequence` dropped it
+    whenever a sequence finished, which would destroy shared KV.
+- **`CandleBackend` eligibility,** decided at load from the graph: the
+  graph has `PagedAttention`, no recurrent ops (SSM / DeltaNet state lives
+  outside the blocks), and no unfused ATen SDPA. Every KV path is
+  block-addressed: the block store (histories rebuild from block tables),
+  the CUDA paged pools, and the Vulkan device pool.
+- **Verified,** greedy output identical with the cache on vs off, same
+  866-token system prompt with three questions:
+
+| | 2nd request (new question), off -> on | repeat, off -> on |
+|---|---|---|
+| Qwen3-4B Q4_K_M, CUDA | 1039 -> 566 ms | 930 -> 441 ms |
+| Qwen3-4B Q4_K_M, Vulkan (resident) | 4557 -> 1473 ms | 4414 -> 1081 ms |
+| Gemma-4-E2B Q4_0, CUDA (SWA + KV-shared layers) | 705 -> 328 ms | 701 -> 324 ms |
+| Qwen2.5-0.5B, CPU | 5988 -> 2643 ms | 6135 -> 1997 ms |
+
+  - Qwen3.5 (DeltaNet) correctly caches nothing.
+  - 8 concurrent requests match their sequential outputs on Vulkan.
+- **Tests:**
+  - Cache unit tests: exact matching, a token left to compute, duplicates,
+    leaf-only LRU eviction.
+  - Scheduler tests with a recording backend: the second prompt starts at
+    token 8 on the first prompt's blocks; a multi-turn follow-up reuses the
+    generated-token block; cached blocks survive the owner finishing and
+    are released by eviction when the pool is needed; a backend without
+    support never gets a cached prefix.
+  - Removed the MLC-parity tests of the old radix tree's sequence
+    bookkeeping (code that is gone).
+- **Not changed, found while testing:** on CUDA, 2 of 8 concurrent greedy
+  outputs differ slightly from their sequential runs, with the cache on or
+  off: batch-size-dependent kernels. Vulkan matches.
+- **Follow-ups:**
+  - Requests admitted in the same step don't share with each other (blocks
+    register after their KV is written).
+  - Prompts are only matched at admission.
+  - The cache is not shared across tensor-parallel ranks.
+
 ## Vulkan: dedicated Q4_K / Q6_K GEMV kernels, 2026-12-07
 
 Decode on Vulkan is the quantized GEMV, so Q4_K and Q6_K (the formats of

@@ -18,7 +18,6 @@ use llm_core::backend::LlmBackend;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::metadata::parse_metadata;
 use llm_core::sampler;
-use llm_scheduler::prefix_cache::PrefixCache;
 use llm_scheduler::engine::ServingEngine;
 use llm_cluster::tensor_parallel::{shard_col_parallel, shard_row_parallel};
 use candle_core::{Tensor, Device};
@@ -944,72 +943,6 @@ fn test_backend_kv_cache_config_block_size_is_power_of_two() {
     let backend = DummyBackend::new();
     let cfg = backend.kv_cache_config();
     assert!(cfg.block_size.is_power_of_two(), "block_size must be a power of two, got {}", cfg.block_size);
-}
-
-// ============================================================================
-// 9. PREFIX CACHE
-// ============================================================================
-
-#[test]
-fn test_prefix_cache_insert_and_exact_match() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[10u32, 20, 30], -1);
-    let result = cache.insert_sequence(2, &[10u32, 20, 30], -1);
-    assert_eq!(result.matched_offset, 3, "exact prefix match must return full length 3");
-}
-
-#[test]
-fn test_prefix_cache_no_match_returns_zero() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2, 3], -1);
-    let result = cache.insert_sequence(2, &[4u32, 5, 6], -1);
-    assert_eq!(result.matched_offset, 0, "non-overlapping prefix must have matched_offset=0");
-}
-
-#[test]
-fn test_prefix_cache_partial_match() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2, 3], -1);
-    // Insert sequence sharing first 2 tokens
-    let result = cache.insert_sequence(2, &[1u32, 2, 99], -1);
-    assert_eq!(result.matched_offset, 2, "shared prefix of length 2 must be returned");
-}
-
-#[test]
-fn test_prefix_cache_fork_sibling_shares_prefix() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[10u32, 20], -1);
-    // Extend seq 1
-    cache.insert_sequence(1, &[10u32, 20, 30], -1);
-    // Fork: seq 2 and seq 3 both start with [10, 20]
-    let r2 = cache.insert_sequence(2, &[10u32, 20, 30, 40], -1);
-    let r3 = cache.insert_sequence(3, &[10u32, 20, 30, 50], -1);
-    assert_eq!(r2.matched_offset, 3, "seq 2 should match [10,20,30] from seq 1");
-    assert_eq!(r3.matched_offset, 3, "seq 3 should match [10,20,30] from seq 1");
-}
-
-#[test]
-fn test_prefix_cache_remove_allows_gc() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2, 3], -1);
-    cache.remove_sequence(1);
-    // After removal, inserting a different sequence with same prefix should not match
-    // (the cache may have evicted the entry)
-    let result = cache.insert_sequence(2, &[1u32, 2, 3, 4], -1);
-    // matched_offset may be 0 if the entry was evicted, or 3 if it was retained.
-    // What we assert: it must NOT be 4 (can't match tokens never seen under a live sequence)
-    assert!(result.matched_offset <= 3, "removed sequence's prefix must not produce match > 3");
-}
-
-#[test]
-fn test_prefix_cache_deep_fork_chain() {
-    // seq1: [1,2]  seq2: [1,2,3]  seq3: [1,2,3,4]
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2], -1);
-    let r2 = cache.insert_sequence(2, &[1u32, 2, 3], -1);
-    let r3 = cache.insert_sequence(3, &[1u32, 2, 3, 4], -1);
-    assert_eq!(r2.matched_offset, 2, "seq2 matches first 2 tokens from seq1");
-    assert_eq!(r3.matched_offset, 3, "seq3 matches first 3 tokens from seq2");
 }
 
 // ============================================================================

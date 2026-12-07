@@ -3,7 +3,6 @@ use llm_core::types::{
 };
 use llm_core::backend::LlmBackend;
 use llm_scheduler::block_allocator::BlockAllocator;
-use llm_scheduler::prefix_cache::PrefixCache;
 use llm_scheduler::scheduler::Scheduler;
 use anyhow::Result;
 
@@ -124,23 +123,133 @@ fn test_block_allocator_lifecycle() {
     assert_eq!(allocator.free_blocks(), 4);
 }
 
+/// What a prefix-reuse-capable backend saw, for assertions.
+#[derive(Default)]
+struct ReuseLog {
+    begins: Vec<(u64, usize)>,
+    batches: Vec<(Vec<u64>, Vec<Vec<u32>>, Vec<TokenId>)>,
+    released: Vec<u32>,
+}
+
+/// Mock backend that accepts cached prefixes (or refuses them when
+/// `reuse` is false) and records every call.
+struct ReuseBackend {
+    reuse: bool,
+    log: std::sync::Arc<std::sync::Mutex<ReuseLog>>,
+}
+
+impl LlmBackend for ReuseBackend {
+    fn load_weights(&mut self, _path: &std::path::Path) -> Result<ModelMeta> {
+        Err(anyhow::anyhow!("not used"))
+    }
+    fn forward_pass(&self, input: &BatchInput) -> Result<BatchOutput> {
+        self.log.lock().unwrap().batches.push((input.seq_ids.clone(), input.block_tables.clone(), input.token_ids.clone()));
+        Ok(BatchOutput { seq_ids: input.seq_ids.clone(), next_tokens: vec![42; input.seq_ids.len()], logits: None })
+    }
+    fn sample(&self, _l: &[f32], _p: &SampleParams, _h: &[TokenId]) -> Result<TokenId> {
+        Ok(42)
+    }
+    fn kv_cache_config(&self) -> KvCacheConfig {
+        KvCacheConfig { n_layers: 1, n_kv_heads: 1, head_dim: 8, block_size: 4, dtype: KvDtype::F16 }
+    }
+    fn name(&self) -> &str {
+        "reuse-mock"
+    }
+    fn supports_prefix_reuse(&self) -> bool {
+        self.reuse
+    }
+    fn begin_sequence(&self, seq_id: u64, cached_tokens: usize) -> Result<()> {
+        assert!(self.reuse || cached_tokens == 0, "cached prefix offered to a backend without reuse");
+        self.log.lock().unwrap().begins.push((seq_id, cached_tokens));
+        Ok(())
+    }
+    fn release_blocks(&self, blocks: &[u32]) {
+        self.log.lock().unwrap().released.extend_from_slice(blocks);
+    }
+}
+
+fn request(seq_id: u64, prompt: Vec<TokenId>, max_new_tokens: usize) -> InferRequest {
+    InferRequest {
+        seq_id,
+        prompt_tokens: prompt,
+        sample_params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 0, repetition_penalty: 1.0, max_new_tokens },
+        max_new_tokens,
+        media: Default::default(),
+    }
+}
+
+fn run_to_completion(s: &mut Scheduler) {
+    for _ in 0..64 {
+        if s.running_tasks() == 0 && s.waiting_tasks() == 0 {
+            return;
+        }
+        s.step_events().expect("step failed");
+    }
+    panic!("scheduler did not drain");
+}
+
 #[test]
-fn test_prefix_cache_radix_tree() {
-    // 1. Initialize prefix cache with max 2 recycling sequences
-    let mut cache = PrefixCache::new(2);
+fn prefix_cache_reuses_full_blocks_across_sequences() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(ReuseLog::default()));
+    let mut s = Scheduler::new(Box::new(ReuseBackend { reuse: true, log: log.clone() }), 16).unwrap();
+    let prompt_a: Vec<TokenId> = (1..=10).collect();
+    s.add_request(request(1, prompt_a.clone(), 3));
+    run_to_completion(&mut s);
+    let a_table = log.lock().unwrap().batches[0].1[0].clone();
+    // A's full blocks (prompt blocks 0-1, and block 2 = [9, 10, 42, 42]
+    // completed during decode) stay cached; its partial block 3 was freed.
+    assert_eq!(s.prefix_cache_stats().2, 3);
+    assert!(!log.lock().unwrap().released.iter().any(|b| a_table[..3].contains(b)));
 
-    // 2. Insert sequence 1: [1, 2, 3, 4]
-    let seq1 = vec![1, 2, 3, 4];
-    let match1 = cache.insert_sequence(101, &seq1, -1);
-    assert_eq!(match1.matched_offset, 0); // No prefix matched
+    // B shares A's first two blocks and starts computing at token 8.
+    let mut prompt_b = prompt_a.clone();
+    prompt_b.push(99);
+    s.add_request(request(2, prompt_b, 1));
+    s.step_events().unwrap();
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.begins.last(), Some(&(2, 8)));
+        let (ids, tables, tokens) = l.batches.last().unwrap();
+        assert_eq!(ids, &vec![2]);
+        assert_eq!(&tables[0][..2], &a_table[..2]);
+        assert_eq!(tokens, &vec![9, 10, 99]);
+    }
+    run_to_completion(&mut s);
 
-    // 3. Insert sequence 2: [1, 2, 3, 5]
-    let seq2 = vec![1, 2, 3, 5];
-    let match2 = cache.insert_sequence(102, &seq2, -1);
-    
-    // The common prefix is [1, 2, 3], length 3.
-    assert_eq!(match2.matched_offset, 3);
-    assert_eq!(match2.fork_seq_id, Some(101));
+    // A multi-turn follow-up (A's prompt + its reply + more) reuses all
+    // three blocks, including the one holding generated tokens.
+    let mut prompt_c = prompt_a.clone();
+    prompt_c.extend([42, 42, 7, 8]);
+    s.add_request(request(3, prompt_c, 1));
+    s.step_events().unwrap();
+    assert_eq!(log.lock().unwrap().begins.last(), Some(&(3, 12)));
+    run_to_completion(&mut s);
+    let (seen, cached, _) = s.prefix_cache_stats();
+    assert_eq!((seen, cached), (10 + 11 + 14, 8 + 12));
+
+    // A prompt needing the whole pool evicts every cached block (released
+    // to the backend) instead of waiting forever.
+    s.add_request(request(4, (100..164).collect(), 1));
+    run_to_completion(&mut s);
+    let l = log.lock().unwrap();
+    for b in &a_table[..3] {
+        assert!(l.released.contains(b), "cached block {b} was never released");
+    }
+}
+
+#[test]
+fn prefix_cache_stays_off_when_the_backend_cannot_reuse() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(ReuseLog::default()));
+    let mut s = Scheduler::new(Box::new(ReuseBackend { reuse: false, log: log.clone() }), 16).unwrap();
+    for id in 1..=2 {
+        s.add_request(request(id, (1..=10).collect(), 2));
+        run_to_completion(&mut s);
+    }
+    let l = log.lock().unwrap();
+    assert!(l.begins.iter().all(|&(_, c)| c == 0));
+    assert_eq!(s.prefix_cache_stats(), (20, 0, 0));
+    // Every block went back to the backend.
+    assert_eq!(l.released.len(), 6);
 }
 
 #[test]

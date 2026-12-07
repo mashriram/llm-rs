@@ -47,6 +47,16 @@ impl CandleBackend {
             .graph
             .as_ref()
             .is_some_and(crate::backends::cuda_graph::graph_has_ssm_ops);
+        // Prefix caching: every KV path (block store, paged pools, Vulkan
+        // device pool) is addressed by block id, so a sequence can start on
+        // another's full blocks - unless some per-sequence state lives
+        // outside the blocks: recurrent layers, or an attention op that kept
+        // no KV at all (unfused ATen SDPA).
+        self.prefix_reuse = self.graph.as_ref().is_some_and(|g| {
+            g.ops.iter().any(|op| matches!(op, Operator::PagedAttention { .. }))
+                && !self.has_ssm_ops
+                && !g.ops.iter().any(|op| matches!(op, Operator::Aten { target, .. } if target.contains("scaled_dot_product")))
+        });
         // Graphs holding recurrent-state (SSM / DeltaNet) ops: measured on
         // Qwen3.5-4B (RTX 2000 Ada 8 GB) that capture gains ~5% at 1-2
         // sequences but the captured graphs' memory is not reclaimed under

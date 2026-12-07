@@ -85,7 +85,6 @@ pub struct CandleBackend {
     vision_src: Option<std::path::PathBuf>,
     audio_src: Option<std::path::PathBuf>,
     gpu_kv_cache: Mutex<HashMap<(usize, BlockId), BlockData>>,
-    seq_blocks: Mutex<HashMap<SeqId, Vec<BlockId>>>,
     /// Per-(sequence, source-layer) cache of the already-repeated/transposed/
     /// contiguous full K/V history, so a decode step only needs to append its
     /// one new token instead of rebuilding the entire past from block storage
@@ -197,6 +196,9 @@ pub struct CandleBackend {
     /// Whole-step Vulkan program, when the graph compiles to one (decided
     /// once at load; `None` keeps per-op execution).
     vk_resident: Option<Mutex<vulkan_resident::Resident>>,
+    /// Whether sequences may start on another sequence's KV blocks
+    /// (decided at load by `plan_execution`).
+    prefix_reuse: bool,
     /// CUDA device ordinal for multi-GPU / tensor-parallel serving (default: 0).
     cuda_device_id: usize,
 }
@@ -250,7 +252,6 @@ impl CandleBackend {
             vision_src: None,
             audio_src: None,
             gpu_kv_cache: Mutex::new(HashMap::new()),
-            seq_blocks: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
             paged_kv_pools: Mutex::new(HashMap::new()),
             kv_layers: Vec::new(),
@@ -281,6 +282,7 @@ impl CandleBackend {
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
             vulkan: None,
             vk_resident: None,
+            prefix_reuse: false,
             cuda_device_id: 0,
         }
     }
@@ -392,20 +394,30 @@ impl LlmBackend for CandleBackend {
         crate::backends::cuda_graph::trim_graph_memory(&self.device);
     }
 
-    fn clear_sequence(&self, seq_id: SeqId) {
-        let blocks_to_clear = {
-            let mut seq_blocks_map = self.seq_blocks.lock();
-            seq_blocks_map.remove(&seq_id)
-        };
-        if let Some(blocks) = blocks_to_clear {
-            let mut cache = self.gpu_kv_cache.lock();
-            let n_layers = self.kv_config.n_layers;
-            for layer_idx in 0..n_layers {
-                for &block_id in &blocks {
-                    cache.remove(&(layer_idx, block_id));
-                }
+    fn supports_prefix_reuse(&self) -> bool {
+        self.prefix_reuse
+    }
+
+    fn begin_sequence(&self, seq_id: SeqId, cached_tokens: usize) -> Result<()> {
+        if cached_tokens > 0 && !self.supports_prefix_reuse() {
+            bail!("sequence {seq_id}: this model keeps recurrent state outside the KV blocks; it cannot start on cached blocks");
+        }
+        self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
+        let kv_cache = self.kv_cache.as_ref().ok_or_else(|| anyhow!("KV cache not initialized"))?;
+        kv_cache.lock().set_seq_len(seq_id, cached_tokens);
+        Ok(())
+    }
+
+    fn release_blocks(&self, blocks: &[BlockId]) {
+        let mut cache = self.gpu_kv_cache.lock();
+        for layer_idx in 0..self.kv_config.n_layers {
+            for &block_id in blocks {
+                cache.remove(&(layer_idx, block_id));
             }
         }
+    }
+
+    fn clear_sequence(&self, seq_id: SeqId) {
         // Must be cleared alongside gpu_kv_cache: if `seq_id` gets reused for
         // a different sequence later, a stale entry here would make the next
         // forward_pass call wrongly believe it can append onto someone else's

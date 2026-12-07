@@ -36,6 +36,12 @@ pub struct EngineMetricsSnapshot {
     pub total_requests: u64,
     pub total_tokens_generated: u64,
     pub total_errors: u64,
+    /// Prompt tokens admitted, and how many of them were served from the
+    /// prefix cache instead of being recomputed.
+    pub prompt_tokens_total: u64,
+    pub prompt_tokens_cached: u64,
+    /// KV blocks currently held by the prefix cache.
+    pub prefix_cache_blocks: usize,
 }
 
 #[derive(Default)]
@@ -48,6 +54,9 @@ struct EngineMetrics {
     total_requests: AtomicU64,
     total_tokens_generated: AtomicU64,
     total_errors: AtomicU64,
+    prompt_tokens_total: AtomicU64,
+    prompt_tokens_cached: AtomicU64,
+    prefix_cache_blocks: AtomicUsize,
 }
 
 enum EngineCommand {
@@ -192,6 +201,9 @@ impl ServingEngine {
             total_requests: self.metrics.total_requests.load(Ordering::Relaxed),
             total_tokens_generated: self.metrics.total_tokens_generated.load(Ordering::Relaxed),
             total_errors: self.metrics.total_errors.load(Ordering::Relaxed),
+            prompt_tokens_total: self.metrics.prompt_tokens_total.load(Ordering::Relaxed),
+            prompt_tokens_cached: self.metrics.prompt_tokens_cached.load(Ordering::Relaxed),
+            prefix_cache_blocks: self.metrics.prefix_cache_blocks.load(Ordering::Relaxed),
         }
     }
 
@@ -311,6 +323,10 @@ impl ServingEngine {
             metrics.running_requests.store(scheduler.running_tasks(), Ordering::Relaxed);
             metrics.waiting_requests.store(scheduler.waiting_tasks(), Ordering::Relaxed);
             metrics.kv_blocks_used.store(scheduler.kv_blocks_used(), Ordering::Relaxed);
+            let (seen, cached, blocks) = scheduler.prefix_cache_stats();
+            metrics.prompt_tokens_total.store(seen, Ordering::Relaxed);
+            metrics.prompt_tokens_cached.store(cached, Ordering::Relaxed);
+            metrics.prefix_cache_blocks.store(blocks, Ordering::Relaxed);
         }
 
         info!("ServingEngine dedicated OS thread shutting down.");
