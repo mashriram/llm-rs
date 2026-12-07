@@ -293,6 +293,7 @@ fn fused_device_ok(dev: &candle_core::Device) -> bool {
         }
 }
 
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn fused_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor) -> Result<Tensor> {
     match pool.device() {
         #[cfg(feature = "cuda")]
@@ -303,6 +304,7 @@ fn fused_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor, v: &Tenso
     }
 }
 
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn fused_prefill(pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: &Tensor, decay: &Tensor, beta: &Tensor) -> Result<Tensor> {
     match pool.device() {
         #[cfg(feature = "cuda")]

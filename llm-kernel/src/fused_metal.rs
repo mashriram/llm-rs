@@ -247,7 +247,6 @@ pub fn gated_delta_decode(pool: &Tensor, slots: &Tensor, q: &Tensor, k: &Tensor,
     enc.set_bytes(8, &(h as i32));
     enc.set_bytes(9, &((h * d * d) as i64));
     enc.dispatch_thread_groups(MTLSize { width: h, height: b, depth: 1 }, MTLSize { width: d, height: 1, depth: 1 });
-    drop(enc_h);
     drop(guard);
     drop((gp, gs, ins, gy));
     Ok(y)
@@ -288,7 +287,6 @@ pub fn gated_delta_prefill(pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: 
     enc.set_bytes(9, &(h as i32));
     enc.set_bytes(10, &((h * d * d) as i64));
     enc.dispatch_thread_groups(MTLSize { width: h, height: 1, depth: 1 }, MTLSize { width: d, height: 1, depth: 1 });
-    drop(enc_h);
     drop(guard);
     drop((gp, ins, gy));
     Ok(y)
@@ -334,7 +332,6 @@ pub fn mamba2_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b_exp: &Tensor, 
     enc.set_bytes(10, &(p as i32));
     enc.set_bytes(11, &((h * p * n) as i64));
     enc.dispatch_thread_groups(MTLSize { width: h, height: b, depth: 1 }, MTLSize { width: p, height: 1, depth: 1 });
-    drop(enc_h);
     drop(guard);
     drop((gp, gs, ins, gy));
     Ok(y)
@@ -378,7 +375,6 @@ pub fn mamba2_prefill(pool: &Tensor, slot: u32, x: &Tensor, b_exp: &Tensor, c_ex
     enc.set_bytes(11, &(p as i32));
     enc.set_bytes(12, &((h * p * n) as i64));
     enc.dispatch_thread_groups(MTLSize { width: h, height: 1, depth: 1 }, MTLSize { width: p, height: 1, depth: 1 });
-    drop(enc_h);
     drop(guard);
     drop((gp, ins, gy));
     Ok(y)

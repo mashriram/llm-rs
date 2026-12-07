@@ -13,7 +13,9 @@
 //! `weight` `[K, C]` F32 (row `k` multiplies input `t - (K-1) + k`),
 //! state pool `[capacity, (K-1) * C]` (F32 or BF16), slot per sequence.
 
-use anyhow::{anyhow, bail, Result};
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use anyhow::anyhow;
+use anyhow::{bail, Result};
 use candle_core::{DType, Device, Tensor};
 
 /// Where the sequence boundaries come from.
@@ -168,14 +170,14 @@ fn run_kernels(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, state: &Tensor, se
     let p = Params { n: n as i32, c: c as i32, k: k as i32, tokens: tokens as i64, uniform, has_bias: bias.is_some() as i32, silu: silu as i32 };
     match x.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda::launch(x, state, &slots, &cu, w, &bias_t, &out, p, bf16)?,
+        Device::Cuda(_) => cuda::launch(x, state, &slots, &cu, w, &bias_t, &out, p, bf16),
         #[cfg(feature = "metal")]
-        Device::Metal(_) => metal::launch(x, state, &slots, &cu, w, &bias_t, &out, p, bf16)?,
+        Device::Metal(_) => metal::launch(x, state, &slots, &cu, w, &bias_t, &out, p, bf16),
         _ => {
             let _ = (&slots, &cu, &bias_t, p, bf16);
-            bail!("causal_conv1d kernels: unsupported device");
+            Err(anyhow::anyhow!("causal_conv1d kernels: unsupported device"))
         }
-    }
+    }?;
     Ok(out)
 }
 
@@ -488,6 +490,7 @@ mod tests {
     use super::*;
 
     fn devices() -> Vec<Device> {
+        #[allow(unused_mut)]
         let mut v = vec![Device::Cpu];
         #[cfg(feature = "metal")]
         if let Ok(d) = Device::new_metal(0) {

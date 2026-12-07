@@ -10,12 +10,15 @@
 //! Same conventions as `fused_delta`: runtime compile once per shape/dtype,
 //! no CUDA headers, capture-safe launches on candle's stream.
 
+#[cfg(feature = "cuda")]
 use anyhow::{anyhow, bail, Result};
+#[cfg(feature = "cuda")]
 use candle_core::{DType, Tensor};
 
 /// Largest `d_state` held in registers per thread.
 pub const MAX_D_STATE: usize = 256;
 
+#[cfg(any(feature = "cuda", test))]
 fn source(n: usize, store_bf16: bool) -> String {
     let (ty, load, store) = if store_bf16 {
         (

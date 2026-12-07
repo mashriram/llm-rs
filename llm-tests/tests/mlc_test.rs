@@ -24,7 +24,6 @@ use llm_cluster::tensor_parallel::{shard_col_parallel, shard_row_parallel};
 use candle_core::{Tensor, Device};
 use std::sync::Arc;
 use anyhow::Result;
-use http_body_util::BodyExt;
 
 // ============================================================================
 // TEST INFRASTRUCTURE

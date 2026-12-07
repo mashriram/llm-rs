@@ -8,7 +8,9 @@
 //! device/dtype uses the exact candle composition. The choice is a pure
 //! function of device + dtype + shape, never a try-and-fall-back.
 
-use anyhow::{anyhow, bail, Result};
+#[cfg(any(feature = "cuda", feature = "metal"))]
+use anyhow::bail;
+use anyhow::{anyhow, Result};
 use candle_core::{DType, Device, Tensor};
 
 /// Gate activation of a gated MLP.
@@ -20,6 +22,7 @@ pub enum GateAct {
 }
 
 impl GateAct {
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     fn id(self) -> i32 {
         match self {
             GateAct::Silu => 0,
@@ -94,6 +97,7 @@ pub fn add_rms_norm(x: &Tensor, y: &Tensor, w: &Tensor, eps: f32) -> Result<(Ten
     Ok((sum, out))
 }
 
+#[cfg(feature = "cuda")]
 fn cuda_source(bf16: bool) -> String {
     let (ty, load, store) = if bf16 {
         (
@@ -140,6 +144,7 @@ extern "C" __global__ void add_rms(const T* __restrict__ x, const T* __restrict_
     )
 }
 
+#[cfg(feature = "metal")]
 fn metal_source(bf16: bool) -> String {
     let (ty, load, store) = if bf16 {
         (
@@ -186,28 +191,30 @@ kernel void add_rms(device const T* x [[buffer(0)]], device const T* y [[buffer(
     )
 }
 
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn run_gated(gate: &Tensor, up: &Tensor, act: GateAct) -> Result<Tensor> {
     let out = Tensor::zeros(gate.shape(), gate.dtype(), gate.device())?;
     match gate.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda::gated(gate, up, &out, act)?,
+        Device::Cuda(_) => cuda::gated(gate, up, &out, act),
         #[cfg(feature = "metal")]
-        Device::Metal(_) => metal::gated(gate, up, &out, act)?,
-        _ => bail!("fused gated_act: no kernel for this device"),
-    }
+        Device::Metal(_) => metal::gated(gate, up, &out, act),
+        _ => Err(anyhow!("fused gated_act: no kernel for this device")),
+    }?;
     Ok(out)
 }
 
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn run_add_rms(x: &Tensor, y: &Tensor, w: &Tensor, eps: f32) -> Result<(Tensor, Tensor)> {
     let sum = Tensor::zeros(x.shape(), x.dtype(), x.device())?;
     let out = Tensor::zeros(x.shape(), x.dtype(), x.device())?;
     match x.device() {
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda::add_rms(x, y, w, &sum, &out, eps)?,
+        Device::Cuda(_) => cuda::add_rms(x, y, w, &sum, &out, eps),
         #[cfg(feature = "metal")]
-        Device::Metal(_) => metal::add_rms(x, y, w, &sum, &out, eps)?,
-        _ => bail!("fused add_rms_norm: no kernel for this device"),
-    }
+        Device::Metal(_) => metal::add_rms(x, y, w, &sum, &out, eps),
+        _ => Err(anyhow!("fused add_rms_norm: no kernel for this device")),
+    }?;
     Ok((sum, out))
 }
 
@@ -379,6 +386,7 @@ mod tests {
     /// Fused (when this device has kernels) vs composition; on CPU this checks
     /// the composition itself against a hand-computed reference.
     fn devices() -> Vec<Device> {
+        #[allow(unused_mut)]
         let mut v = vec![Device::Cpu];
         #[cfg(feature = "metal")]
         if let Ok(d) = Device::new_metal(0) {

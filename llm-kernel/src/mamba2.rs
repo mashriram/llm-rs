@@ -306,6 +306,7 @@ fn fused_ok(dev: &candle_core::Device, d_state: usize) -> bool {
 
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
     match pool.device() {
         #[cfg(feature = "cuda")]
@@ -317,6 +318,7 @@ fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tenso
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn fused_prefill(pool: &Tensor, slot: u32, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
     match pool.device() {
         #[cfg(feature = "cuda")]

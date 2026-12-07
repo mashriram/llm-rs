@@ -18,7 +18,9 @@
 //! per (head dim, storage dtype). Capture-safe: one launch on candle's stream,
 //! no host synchronization; the module is loaded on first (eager) use.
 
+#[cfg(feature = "cuda")]
 use anyhow::{anyhow, bail, Result};
+#[cfg(feature = "cuda")]
 use candle_core::{DType, Tensor};
 
 /// Largest head dim the register-resident column supports.
@@ -48,6 +50,7 @@ pub fn nvrtc_available() -> bool {
     })
 }
 
+#[cfg(any(feature = "cuda", test))]
 fn kernel_source(d: usize, store_bf16: bool) -> String {
     let (ty, load, store) = if store_bf16 {
         (

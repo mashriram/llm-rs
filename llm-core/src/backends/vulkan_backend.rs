@@ -96,7 +96,7 @@ impl LlmBackend for VulkanBackend {
 // these remain as tested references for the standalone kernels).
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vulkan"))]
 /// Execute `A [..., K] @ B [K, N] -> [..., N]` on the Vulkan GPU.
 pub(crate) fn vulkan_matmul(vk: &VulkanContext, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     let orig_dtype = a.dtype();
@@ -125,7 +125,7 @@ pub(crate) fn vulkan_matmul(vk: &VulkanContext, a: &Tensor, b: &Tensor) -> Resul
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vulkan"))]
 /// Execute row-wise RMSNorm on the Vulkan GPU.
 pub(crate) fn vulkan_rmsnorm(
     vk: &VulkanContext,
@@ -153,7 +153,7 @@ pub(crate) fn vulkan_rmsnorm(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vulkan"))]
 /// Execute element-wise SiLU on the Vulkan GPU.
 pub(crate) fn vulkan_silu(vk: &VulkanContext, x: &Tensor) -> Result<Tensor> {
     let orig_dtype = x.dtype();
