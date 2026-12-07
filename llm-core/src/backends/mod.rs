@@ -12,6 +12,7 @@ pub(crate) use llm_kernel::{
 // Backend-specific orchestrator helpers.
 pub(crate) mod attention;
 pub(crate) mod cuda_graph;
+pub(crate) mod kv_cache;
 pub(crate) mod ir_ops;
 pub(crate) mod multimodal;
 pub(crate) mod weights;

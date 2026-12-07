@@ -16,88 +16,13 @@ use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_sca
 use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_agnostic, meta_f32_agnostic, find_meta_key};
 use crate::backends::audio::AudioEncoder;
 use crate::backends::flash_paged;
+use crate::backends::kv_cache::{
+    dequantize, generate_hadamard_orthogonal, quantize, rebuild_history, update_block_tensor, BlockData, KvHistory,
+};
 
 
 
 
-
-#[derive(Clone)]
-pub(crate) struct BlockData {
-    pub k: Tensor,
-    pub k_scale: Option<Tensor>,
-    pub v: Tensor,
-    pub v_scale: Option<Tensor>,
-}
-
-fn generate_hadamard_orthogonal(d: usize) -> Vec<f32> {
-    let mut p2 = 1;
-    while p2 * 2 <= d {
-        p2 *= 2;
-    }
-    
-    let mut h = vec![0.0f32; d * d];
-    let mut h_sub = vec![1.0f32; p2 * p2];
-    let mut step = 1;
-    while step < p2 {
-        for i in 0..step {
-            for j in 0..step {
-                let val = h_sub[i * p2 + j];
-                h_sub[i * p2 + (j + step)] = val;
-                h_sub[(i + step) * p2 + j] = val;
-                h_sub[(i + step) * p2 + (j + step)] = -val;
-            }
-        }
-        step *= 2;
-    }
-    
-    let scale = 1.0 / (p2 as f32).sqrt();
-    for i in 0..p2 {
-        for j in 0..p2 {
-            h[i * d + j] = h_sub[i * p2 + j] * scale;
-        }
-    }
-    for i in p2..d {
-        h[i * d + i] = 1.0;
-    }
-    h
-}
-
-fn quantize(x: &Tensor, dtype: KvDtype, comp_dtype: DType) -> Result<(Tensor, Tensor)> {
-    let dev = x.device();
-    let abs_x = x.abs()?;
-    let max_val = abs_x.max_keepdim(3)?;
-    
-    let max_quant = match dtype {
-        KvDtype::Q8 => 127.0f32,
-        KvDtype::Q4 => 7.0f32,
-        _ => 1.0f32,
-    };
-    
-    let scale = max_val.affine(1.0 / max_quant as f64, 0.0)?.broadcast_add(&Tensor::new(1e-5f32, dev)?.to_dtype(comp_dtype)?)?;
-    let scaled = x.broadcast_div(&scale)?;
-    let rounded = scaled.round()?;
-    
-    let offset = match dtype {
-        KvDtype::Q8 => 128.0f32,
-        KvDtype::Q4 => 8.0f32,
-        _ => 0.0f32,
-    };
-    
-    let u8_tensor = rounded.affine(1.0, offset as f64)?.to_dtype(DType::U8)?;
-    Ok((u8_tensor, scale))
-}
-
-fn dequantize(u8_tensor: &Tensor, scale: &Tensor, dtype: KvDtype, comp_dtype: DType) -> Result<Tensor> {
-    let f_tensor = u8_tensor.to_dtype(comp_dtype)?;
-    let offset = match dtype {
-        KvDtype::Q8 => 128.0f32,
-        KvDtype::Q4 => 8.0f32,
-        _ => 0.0f32,
-    };
-    let centered = f_tensor.affine(1.0, -offset as f64)?;
-    let dequantized = centered.broadcast_mul(scale)?;
-    Ok(dequantized)
-}
 
 /// Best-effort EOS token id resolution from a GGUF file's `tokenizer.ggml.tokens`
 /// vocabulary array, tried only when the explicit `tokenizer.ggml.eos_token_id`
@@ -242,102 +167,6 @@ fn find_mmproj_path(base_path: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-fn update_block_tensor(
-    block_tensor: &Tensor,
-    slice_tensor: &Tensor,
-    start_offset: usize,
-    chunk_len: usize,
-) -> Result<Tensor> {
-    let block_size = block_tensor.dim(1)?;
-    let end_offset = start_offset + chunk_len;
-    
-    let left = if start_offset > 0 {
-        Some(block_tensor.narrow(1, 0, start_offset)?)
-    } else {
-        None
-    };
-    
-    let right = if end_offset < block_size {
-        Some(block_tensor.narrow(1, end_offset, block_size - end_offset)?)
-    } else {
-        None
-    };
-    
-    let res = match (left, right) {
-        (Some(l), Some(r)) => {
-            Tensor::cat(&[&l, slice_tensor, &r], 1)?
-        }
-        (Some(l), None) => {
-            Tensor::cat(&[&l, slice_tensor], 1)?
-        }
-        (None, Some(r)) => {
-            Tensor::cat(&[slice_tensor, &r], 1)?
-        }
-        (None, None) => {
-            slice_tensor.clone()
-        }
-    };
-    Ok(res)
-}
-
-/// Full block-gather-and-reconstruct fallback: dequantizes and concatenates
-/// every stored block for this sequence/layer, from scratch. This is what
-/// every decode step did unconditionally before the `kv_history_cache` fast
-/// path was added below - O(total context length) of tensor work per layer,
-/// per single new token, which is the dominant real cost of long-context
-/// decode (confirmed by direct benchmarking: decode throughput dropped from
-/// ~31 t/s at a 28-token context to ~16 t/s at a 278-token context on the
-/// same 3B model/hardware, far more than a model this size should degrade
-/// over such a small range). Kept as the correctness-guaranteed fallback for
-/// cache misses (new sequence, evicted/reused seq_id, quantized KV dtype).
-#[allow(clippy::too_many_arguments)]
-fn rebuild_kv_history_from_blocks(
-    gpu_cache: &HashMap<(usize, BlockId), BlockData>,
-    src_layer: usize,
-    block_table: &[BlockId],
-    offset: usize,
-    this_seq_len: usize,
-    block_size: usize,
-    dtype: KvDtype,
-    compute_dtype: DType,
-    n_rep: usize,
-) -> Result<(Tensor, Tensor)> {
-    let total_len = offset + this_seq_len;
-    let num_active_blocks = std::cmp::min(
-        (total_len + block_size - 1) / block_size,
-        block_table.len(),
-    );
-    let mut k_blocks = Vec::with_capacity(num_active_blocks);
-    let mut v_blocks = Vec::with_capacity(num_active_blocks);
-
-    for &block_id in &block_table[0..num_active_blocks] {
-        let block_data = gpu_cache.get(&(src_layer, block_id))
-            .ok_or_else(|| anyhow!("Block ID {} not found for layer {}", block_id, src_layer))?;
-
-        let k_deq = if dtype == KvDtype::Q8 || dtype == KvDtype::Q4 {
-            dequantize(&block_data.k, block_data.k_scale.as_ref().unwrap(), dtype, compute_dtype)?
-        } else {
-            block_data.k.clone()
-        };
-        let v_deq = if dtype == KvDtype::Q8 || dtype == KvDtype::Q4 {
-            dequantize(&block_data.v, block_data.v_scale.as_ref().unwrap(), dtype, compute_dtype)?
-        } else {
-            block_data.v.clone()
-        };
-
-        k_blocks.push(k_deq.squeeze(0)?);
-        v_blocks.push(v_deq.squeeze(0)?);
-    }
-
-    let k_hist_squeezed = Tensor::cat(&k_blocks, 0)?.narrow(0, 0, total_len)?;
-    let v_hist_squeezed = Tensor::cat(&v_blocks, 0)?.narrow(0, 0, total_len)?;
-
-    let k_hist_rep = repeat_kv(k_hist_squeezed.transpose(0, 1)?, n_rep)?.contiguous()?;
-    let v_hist_rep = repeat_kv(v_hist_squeezed.transpose(0, 1)?, n_rep)?.contiguous()?;
-
-    Ok((k_hist_rep, v_hist_rep))
-}
-
 /// KV bytes per cached token across `kv_layers` at `elem_bytes` per value,
 /// plus `extra` bytes per (layer, kv head) (int8 scales).
 fn kv_bytes_per_token(meta: &ModelMeta, kv_layers: &[usize], elem_bytes: usize, extra: usize) -> usize {
@@ -464,7 +293,7 @@ pub struct CandleBackend {
     /// quantize-then-dequantize round trip the block store applies, so the
     /// cache stays bit-identical to reading the same chunk back from
     /// `gpu_kv_cache` (see the call site's `is_quantized` branch).
-    kv_history_cache: Mutex<HashMap<(SeqId, usize), (usize, Tensor, Tensor)>>,
+    kv_history_cache: Mutex<HashMap<(SeqId, usize), KvHistory>>,
     /// Paged KV pools (`[blocks, PAGE, n_kv, head_dim]`) per source layer,
     /// used when `use_paged_kv` (CUDA; activation-dtype or int8 pages). See `flash_paged`.
     paged_kv_pools: Mutex<HashMap<usize, flash_paged::PagedPool>>,
@@ -4397,107 +4226,55 @@ impl LlmBackend for CandleBackend {
                     // path and the old per-sequence loop below consume this), so this is
                     // now the one, shared place this lookup/extend happens instead of being
                     // duplicated per path.
+                    // Per-sequence token-major history `[total, n_kv, d]` (see
+                    // `kv_cache::KvHistory`): extended in place by this step's
+                    // new tokens, rebuilt from the block store on a miss.
+                    // KV-shared layers read the history their source layer
+                    // already extended this step.
                     let mut per_seq_hist: Vec<(Tensor, Tensor, usize)> = Vec::with_capacity(batch.seq_ids.len());
+                    let mut hist_cache = self.kv_history_cache.lock();
                     for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
-                        let block_table = &batch.block_tables[i];
                         let offset = kv_cache.get_seq_len(seq_id);
                         let tok_start = batch.cu_seqlens[i] as usize;
                         let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
                         let total_len = offset + this_seq_len;
-
-                        // Fast path: extend the cached, already-repeated/transposed/contiguous
-                        // K/V history instead of rebuilding it from block storage every step
-                        // (see `rebuild_kv_history_from_blocks`'s doc comment for why this is
-                        // the dominant real cost of long-context decode). Covers the quantized
-                        // (Q8/Q4, Hadamard-rotated) KV path too: `k_4d`/`v_4d` here already ARE
-                        // the rotated tensors (the rotation is applied once, upstream, before
-                        // this match arm - see `k_4d_rotated` above), and the new chunk is put
-                        // through the exact same quantize-then-dequantize round trip the block
-                        // store itself applies, so this stays bit-identical to reading the same
-                        // chunk back from `gpu_cache` rather than trading precision for speed.
-                        let cached_entry = self.kv_history_cache.lock().get(&(seq_id, src_layer)).cloned();
-
-                        let (k_hist_rep, v_hist_rep, total_seq_len) = match cached_entry {
-                            Some((cached_len, cached_k, cached_v)) if cached_len == total_len => {
-                                // A KV-shared layer whose owning layer already extended the
-                                // cache to this exact length earlier in this same
-                                // forward_pass call - nothing left to do.
-                                (cached_k, cached_v, cached_len)
+                        let key = (seq_id, src_layer);
+                        let hist_len = hist_cache.get(&key).map(|h| h.len());
+                        let fresh = match (hist_len, &k_4d, &v_4d) {
+                            (Some(len), _, _) if len == total_len => true,
+                            (Some(len), Some(k4), Some(v4)) if len == offset && !is_shared => {
+                                let mut k_i = k4.narrow(1, tok_start, this_seq_len)?;
+                                let mut v_i = v4.narrow(1, tok_start, this_seq_len)?;
+                                if is_quantized {
+                                    // Same quantize/dequantize round trip the block
+                                    // store applies, so history == stored values.
+                                    let dt = self.kv_config.dtype;
+                                    let (qk, sk) = quantize(&k_i.to_dtype(self.compute_dtype)?, dt, self.compute_dtype)?;
+                                    let (qv, sv) = quantize(&v_i.to_dtype(self.compute_dtype)?, dt, self.compute_dtype)?;
+                                    k_i = dequantize(&qk, &sk, dt, self.compute_dtype)?;
+                                    v_i = dequantize(&qv, &sv, dt, self.compute_dtype)?;
+                                }
+                                if let Some(h) = hist_cache.get_mut(&key) {
+                                    h.append(&k_i.squeeze(0)?, &v_i.squeeze(0)?)?;
+                                }
+                                true
                             }
-                            Some((cached_len, cached_k, cached_v)) if cached_len == offset && !is_shared => {
-                                // Common decode-step case: append just the newly computed
-                                // tokens onto the cached history instead of re-reading,
-                                // re-dequantizing, and re-repeating the entire past.
-                                let k_4d_val = k_4d.as_ref().unwrap();
-                                let v_4d_val = v_4d.as_ref().unwrap();
-                                let k_i = k_4d_val.narrow(1, tok_start, this_seq_len)?;
-                                let v_i = v_4d_val.narrow(1, tok_start, this_seq_len)?;
-                                let (k_i, v_i) = if is_quantized {
-                                    let k_cast = k_i.to_dtype(self.compute_dtype)?;
-                                    let v_cast = v_i.to_dtype(self.compute_dtype)?;
-                                    let (q_k, q_k_scale) = quantize(&k_cast, self.kv_config.dtype, self.compute_dtype)?;
-                                    let (q_v, q_v_scale) = quantize(&v_cast, self.kv_config.dtype, self.compute_dtype)?;
-                                    (
-                                        dequantize(&q_k, &q_k_scale, self.kv_config.dtype, self.compute_dtype)?,
-                                        dequantize(&q_v, &q_v_scale, self.kv_config.dtype, self.compute_dtype)?,
-                                    )
-                                } else {
-                                    (k_i, v_i)
-                                };
-                                // Kept un-repeated (n_kv_heads-wide, not n_heads-wide) - see
-                                // this cache's own doc note below for why. Still needs the
-                                // dtype-align-to-cache step: `k_4d`/`v_4d` (this layer's own
-                                // K/V projection output `k_i`/`v_i` comes from) can be F32 on
-                                // some architectures/code paths (confirmed real on Gemma-4)
-                                // even when the cache itself is reliably `compute_dtype`
-                                // (F16) - `repeat_kv` used to be the thing this cast ran
-                                // after, but removing it doesn't remove the need for the cast
-                                // itself.
-                                let k_new = k_i.squeeze(0)?.transpose(0, 1)?.contiguous()?;
-                                let v_new = v_i.squeeze(0)?.transpose(0, 1)?.contiguous()?;
-                                let k_new = if k_new.dtype() != cached_k.dtype() {
-                                    k_new.to_dtype(cached_k.dtype())?
-                                } else {
-                                    k_new
-                                };
-                                let v_new = if v_new.dtype() != cached_v.dtype() {
-                                    v_new.to_dtype(cached_v.dtype())?
-                                } else {
-                                    v_new
-                                };
-                                let k_full = Tensor::cat(&[&cached_k, &k_new], 1)?.contiguous()?;
-                                let v_full = Tensor::cat(&[&cached_v, &v_new], 1)?.contiguous()?;
-                                (k_full, v_full, total_len)
-                            }
-                            _ => {
-                                // Cache miss, or stale/mismatched length (new sequence,
-                                // evicted/reused seq_id, prefix-cache reuse, etc.) - safe
-                                // fallback to full reconstruction rather than risk building
-                                // on top of the wrong history. `n_rep=1`: see this cache's
-                                // own doc note on why it stays un-repeated now.
-                                let (k, v) = rebuild_kv_history_from_blocks(
-                                    &gpu_cache, src_layer, block_table, offset, this_seq_len,
-                                    block_size, self.kv_config.dtype, self.compute_dtype, 1,
-                                )?;
-                                (k, v, total_len)
-                            }
+                            _ => false,
                         };
-
-                        // Cached UN-repeated (`n_kv_heads`-wide, not `n_heads`-wide): GQA
-                        // expansion is now applied at the point of use instead - the flash
-                        // path doesn't need it at all (the kernel broadcasts `n_kv_heads`
-                        // over `n_heads` internally), and the old per-sequence loop below
-                        // applies `repeat_kv` itself, after windowing (smaller tensor at that
-                        // point). For an extreme-MQA model (`n_kv_heads=1`, confirmed real on
-                        // Gemma-4-2B: `n_rep=8`), storing the expanded form here was wasting
-                        // ~8x the VRAM this cache actually needs - a real, confirmed
-                        // contributor to this backend's VRAM ceiling under concurrency.
-                        self.kv_history_cache.lock().insert(
-                            (seq_id, src_layer),
-                            (total_seq_len, k_hist_rep.clone(), v_hist_rep.clone()),
-                        );
-                        per_seq_hist.push((k_hist_rep, v_hist_rep, total_seq_len));
+                        if !fresh {
+                            let h = rebuild_history(
+                                &gpu_cache, src_layer, &batch.block_tables[i], total_len,
+                                block_size, self.kv_config.dtype, self.compute_dtype,
+                            )?;
+                            hist_cache.insert(key, h);
+                        }
+                        let (k_h, v_h) = hist_cache
+                            .get(&key)
+                            .ok_or_else(|| anyhow!("KV history for seq {seq_id} layer {src_layer} missing"))?
+                            .view()?;
+                        per_seq_hist.push((k_h, v_h, total_len));
                     }
+                    drop(hist_cache);
 
                     // Fused, batched attention (see `flash_paged`'s module doc) - one kernel
                     // call for the WHOLE batch instead of the per-sequence loop below, using
@@ -4522,11 +4299,18 @@ impl LlmBackend for CandleBackend {
                     let att_out_flat = if let Some(flash_out) = flash_result {
                         // (total_q_tokens, n_heads, head_dim) -> (total_q_tokens, n_heads*head_dim)
                         flash_out.reshape((seq_len, layer_n_heads * layer_head_dim))?
+                    } else if q_dev.is_cpu() {
+                        crate::backends::attention::host_attention(
+                            &q_4d_rotated, &batch.cu_seqlens, &per_seq_hist, softmax_scale, window_len,
+                        )?
                     } else {
                     let mut att_outputs = Vec::with_capacity(batch.seq_ids.len());
-                    for (i, (k_hist_rep, v_hist_rep, total_seq_len)) in per_seq_hist.iter().cloned().enumerate() {
+                    for (i, (k_hist, v_hist, total_seq_len)) in per_seq_hist.iter().cloned().enumerate() {
                         let tok_start = batch.cu_seqlens[i] as usize;
                         let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
+                        // History is token-major `[total, n_kv, d]`; this loop works head-major.
+                        let k_hist_rep = k_hist.transpose(0, 1)?.contiguous()?;
+                        let v_hist_rep = v_hist.transpose(0, 1)?.contiguous()?;
 
                         // Sliding window is applied to a local view only - the cache above
                         // always holds the full un-windowed history so later steps can keep
@@ -5782,49 +5566,6 @@ mod tests {
         assert_eq!(g.get(&1), Some(&vec![2, 4]));
         assert_eq!(g.get(&6), Some(&vec![7]));
         assert_eq!(g.len(), 2, "{g:?}");
-    }
-
-    #[test]
-    fn test_hadamard_orthogonal() {
-        let d = 128;
-        let h_vec = generate_hadamard_orthogonal(d);
-        assert_eq!(h_vec.len(), d * d);
-        
-        let dev = &Device::Cpu;
-        let h_tensor = Tensor::from_vec(h_vec, (d, d), dev).unwrap();
-        let h_t = h_tensor.t().unwrap();
-        let identity = h_tensor.matmul(&h_t).unwrap();
-        
-        let identity_expected = Tensor::eye(d, DType::F32, dev).unwrap();
-        let diff = (identity - identity_expected).unwrap().abs().unwrap();
-        let max_diff = diff.max_all().unwrap().to_scalar::<f32>().unwrap();
-        assert!(max_diff < 1e-4, "Hadamard matrix is not orthogonal: max diff = {}", max_diff);
-    }
-
-    #[test]
-    fn test_kv_quantization_q8() {
-        let dev = &Device::Cpu;
-        let x = Tensor::from_slice(&[1.0f32, -2.0, 3.5, -4.0, 0.5, 0.0], (1, 1, 1, 6), dev).unwrap();
-        
-        let (u8_tensor, scale) = quantize(&x, KvDtype::Q8, DType::F32).unwrap();
-        let deq = dequantize(&u8_tensor, &scale, KvDtype::Q8, DType::F32).unwrap();
-        
-        let diff = (&x - &deq).unwrap().abs().unwrap();
-        let max_diff = diff.max_all().unwrap().to_scalar::<f32>().unwrap();
-        assert!(max_diff < 0.1, "Q8 quantization loss too high: max diff = {}", max_diff);
-    }
-
-    #[test]
-    fn test_kv_quantization_q4() {
-        let dev = &Device::Cpu;
-        let x = Tensor::from_slice(&[1.0f32, -2.0, 3.5, -4.0, 0.5, 0.0], (1, 1, 1, 6), dev).unwrap();
-        
-        let (u8_tensor, scale) = quantize(&x, KvDtype::Q4, DType::F32).unwrap();
-        let deq = dequantize(&u8_tensor, &scale, KvDtype::Q4, DType::F32).unwrap();
-        
-        let diff = (&x - &deq).unwrap().abs().unwrap();
-        let max_diff = diff.max_all().unwrap().to_scalar::<f32>().unwrap();
-        assert!(max_diff < 0.7, "Q4 quantization loss too high: max diff = {}", max_diff);
     }
 
     /// Regression test: `forward_pass` must reject a batch whose `cu_seqlens`

@@ -68,12 +68,10 @@ pub struct FlashPagedArgs<'a> {
     pub head_dim: usize,
     /// `batch.cu_seqlens` - cumulative NEW-token boundaries this step.
     pub cu_seqlens: &'a [u32],
-    /// Per-sequence `(k_hist_rep, v_hist_rep, total_len)`, same order as
-    /// `cu_seqlens` - the SAME cached, already-repeated (GQA-expanded),
-    /// already-transposed-to-`(n_heads, total_len, head_dim)` history
-    /// tensors `CandleBackend::kv_history_cache` maintains for the existing
-    /// per-sequence loop (see that loop's own doc comment in `candle.rs`
-    /// for why this is cheap: append-only, not a from-scratch rebuild).
+    /// Per-sequence `(k, v, total_len)`, same order as `cu_seqlens`: the
+    /// contiguous token-major `(total_len, n_kv_heads, head_dim)` history
+    /// views kept by the backend's KV history cache (GQA is broadcast by
+    /// the kernel, not expanded).
     pub per_seq_hist: &'a [(Tensor, Tensor, usize)],
     pub softmax_scale: f32,
     /// `Some(window_len)` for sliding-window layers, `None` for full causal.
@@ -102,12 +100,10 @@ pub fn try_run(
     let mut acc = 0u32;
     let mut max_seqlen_k = 0usize;
     for (k, v, total_len) in args.per_seq_hist {
-        // `k`/`v` arrive as `(n_heads, total_len, head_dim)` (matching the
-        // per-sequence loop's own `k_hist_rep`/`v_hist_rep` layout) - flash's
-        // varlen kernel wants the token axis first: `(total_len, n_heads,
-        // head_dim)`, packed back-to-back across sequences.
-        k_parts.push(k.transpose(0, 1)?.contiguous()?);
-        v_parts.push(v.transpose(0, 1)?.contiguous()?);
+        // Token-major `(total_len, n_kv_heads, head_dim)` already, as the
+        // varlen kernel wants; packed back-to-back across sequences.
+        k_parts.push(k.clone());
+        v_parts.push(v.clone());
         acc += *total_len as u32;
         seqlens_k_vec.push(acc);
         max_seqlen_k = max_seqlen_k.max(*total_len);

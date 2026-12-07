@@ -1,5 +1,29 @@
 # Progress
 
+## Long-context decode: in-place KV history + CPU GQA attention kernel, 2026-12-07
+
+Decode no longer degrades with context length on the host attention path.
+Qwen3-4B Q4_K_M, 573-token prompt: CPU decode 3.2 -> 9.15 tok/s (short
+context 7.45 -> 10.1), Vulkan 2.6 -> 15.6; prefill CPU 56 -> 62, Vulkan
+72 -> 91.
+- Cause: every decode step, every layer, copied the whole K/V history
+  (`cat(history, new).contiguous()`), then `repeat_kv` and a K transpose made
+  two more full copies before the scores matmul.
+- `backends/kv_cache.rs` (new; block store helpers moved out of candle.rs):
+  `KvHistory` keeps each (sequence, layer) history token-major
+  `[cap, n_kv, d]`, appends in place with `slice_set`, doubles when full;
+  views are contiguous narrows (no copy).
+- `llm_kernel::cpu_attention` (new): causal/windowed GQA attention reading
+  that layout directly (one work item per (token, kv head) group, candle's
+  worker pool); `attention::host_attention` borrows tensor storage, no
+  `to_vec`. Used for every CPU-device attention (CPU and Vulkan backends).
+- CUDA flash path consumes the same token-major views (its per-call
+  transpose + copy removed). Metal's per-sequence loop transposes the view.
+- Verified: Gemma-4 (KV-shared layers, sliding window) CPU == CUDA tokens on
+  short and 573-token prompts, short-prompt tokens unchanged from before;
+  Qwen3-4B long prompt CUDA == Vulkan for 32 tokens. Kernel vs f64 reference
+  test (decode, prefill, GQA, window); `KvHistory` growth/in-place test.
+
 ## Vulkan: resident quantized weights + WGSL GEMV/GEMM (#14), 2026-12-07
 
 `LLM_FORCE_VULKAN=1` (CPU-device CandleBackend + wgpu context). Every MatMul

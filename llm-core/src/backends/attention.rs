@@ -346,6 +346,60 @@ pub(crate) fn repeat_kv(xs: Tensor, n_rep: usize) -> Result<Tensor> {
     Ok(xs.reshape((n_kv_heads * n_rep, seq_len, head_dim))?)
 }
 
+// ---------------------------------------------------------------------------
+// Host attention
+// ---------------------------------------------------------------------------
+
+/// Borrowed contiguous f32 contents of a CPU tensor (no copy); a non-f32
+/// tensor is converted first.
+fn with_cpu_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> Result<R>) -> Result<R> {
+    let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32)? };
+    let t = t.contiguous()?;
+    let (storage, layout) = t.storage_and_layout();
+    let candle_core::Storage::Cpu(cpu) = &*storage else {
+        return Err(anyhow!("host attention: tensor is not on the CPU"));
+    };
+    let (start, end) = layout
+        .contiguous_offsets()
+        .ok_or_else(|| anyhow!("host attention: tensor is not contiguous"))?;
+    f(&cpu.as_slice::<f32>()?[start..end])
+}
+
+/// Causal attention for a packed batch on the CPU. `q`: `(1, total_q,
+/// n_heads, d)` (rotated); `hist[i]`: sequence i's token-major history
+/// `([total, n_kv, d], [total, n_kv, d], total)` including its new tokens.
+/// Returns `(total_q, n_heads * d)` in `cu_seqlens` order.
+pub(crate) fn host_attention(
+    q: &Tensor,
+    cu_seqlens: &[u32],
+    hist: &[(Tensor, Tensor, usize)],
+    scale: f32,
+    window: Option<usize>,
+) -> Result<Tensor> {
+    let (_, _, n_heads, head_dim) = q.dims4()?;
+    let mut outs = Vec::with_capacity(hist.len());
+    for (i, (k, v, total)) in hist.iter().enumerate() {
+        let start = cu_seqlens[i] as usize;
+        let q_len = (cu_seqlens[i + 1] - cu_seqlens[i]) as usize;
+        let (_, n_kv, _) = k.dims3()?;
+        let shape = llm_kernel::cpu_attention::AttnShape {
+            q_len,
+            total: *total,
+            n_heads,
+            n_kv,
+            head_dim,
+            scale,
+            window,
+        };
+        let q_i = q.narrow(1, start, q_len)?;
+        let out = with_cpu_f32(&q_i, |qs| {
+            with_cpu_f32(k, |ks| with_cpu_f32(v, |vs| llm_kernel::cpu_attention::attend(qs, ks, vs, shape)))
+        })?;
+        outs.push(Tensor::from_vec(out, (q_len, n_heads * head_dim), q.device())?);
+    }
+    Ok(Tensor::cat(&outs, 0)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
