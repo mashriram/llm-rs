@@ -1,5 +1,53 @@
 # Progress
 
+## Maintainability refactor + deterministic HF placement, 2026-12-07
+
+Separation of concerns; no behaviour change except the placement fix. Each
+step was gated on `scripts/token_regress.sh check` (12 cases: CUDA, CPU,
+Vulkan; GGUF, HF, MoE, DeltaNet, Gemma-4) matching a baseline taken before
+the refactor, plus the workspace tests (344 passing).
+- `backends/candle.rs` (5.7k lines) is now `backends/candle/`:
+  - `load/`: device selection, GGUF/HF readers, the shared placement
+    planner, quantized and dense weight prep, KV configuration, media
+    encoders.
+  - `forward/`: `run_step` plus one executor per op family (embed, norm,
+    matmul, rope, attention, elementwise, ple, ssm, moe), sharing a
+    read-only `Step` and a mutable `RangeState`.
+  - Topic modules: `experts`, `residency`, `derived` (cached masks, RoPE
+    frequencies, Hadamard), `kv_budget`, `model_files`, `dtype`, `vulkan`,
+    `ir`, `diagnostics`.
+  - `mod.rs` is down to 592 lines: the struct, its constructor, and the
+    `LlmBackend` impl.
+- PagedAttention is `forward/attention/`, built from named stages:
+  - `LayerAttn` describes the layer.
+  - `kv_store.rs` handles paged-pool growth, block-store writes and the
+    history extend/rebuild.
+  - `reference.rs` is the per-sequence masked attention.
+  - Three `unwrap()`s were removed from library code.
+- `llm-cli/src/lib.rs` (1.4k lines) is split by concern into `api`,
+  `server`, `chat`, `media`, `prompt`, `tools`, `loading` and `generation`.
+  - Chat completions run in three stages: `admit`, then `stream_response`
+    or `complete_response`.
+  - Public `llm_cli::*` paths are unchanged.
+  - Verified live: streaming, non-streaming, the max_tokens 400 response,
+    and stop sequences.
+- Bug fixed: HF weight placement was nondeterministic under a budget. Layer
+  names the ranker did not recognize were ordered by HashMap iteration, so
+  gemma4-hf sometimes placed a BF16 activation against an F32 host weight
+  ("dtype mismatch in matmul"). GGUF and HF now share one deterministic
+  planner (`load/placement.rs`): rank Small < Matmul < Experts < Lookup,
+  then layer index, then name. `LLM_WEIGHT_BUDGET_GB` can lower the budget,
+  for testing partial offload.
+- Zero compiler warnings on every feature set: none, cuda, vulkan, and metal
+  (cross-checked). Fixes:
+  - feature-gated imports and CUDA source generators;
+  - device dispatch yields a `Result`, so the no-kernel arm is an explicit
+    `Err`;
+  - no-op `drop(&guard)` calls removed from `fused_metal`.
+- Still large and cohesive, and left for later: `audio.rs` (1.6k),
+  `graph/aten_fuse.rs` (1.5k), `cuda_graph.rs` (1.4k), `vision.rs` (1.3k),
+  `llm-kernel/aten.rs` (1.2k).
+
 ## Long-context decode: in-place KV history + CPU GQA attention kernel, 2026-12-07
 
 Decode no longer degrades with context length on the host attention path.
