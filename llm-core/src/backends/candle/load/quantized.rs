@@ -229,10 +229,13 @@ impl CandleBackend {
                 if native == DType::F16 {
                     continue;
                 }
-                let prepared = dense.t()?.contiguous()?.to_dtype(native)?;
+                let keep_layout = matches!(self.device, Device::Cuda(_)); // see `dense.rs`
+                let prepared = if keep_layout { dense.contiguous()? } else { dense.t()?.contiguous()? }.to_dtype(native)?;
                 qcache.remove(&name);
                 dq.insert(name.clone(), prepared);
-                self.pretransposed_matmul_weights.insert(name);
+                if !keep_layout {
+                    self.pretransposed_matmul_weights.insert(name);
+                }
                 moved += 1;
             }
             for name in matmul_names.intersection(&embed_names) {

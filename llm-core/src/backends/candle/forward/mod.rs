@@ -182,7 +182,6 @@ impl CandleBackend {
             }
             plan.clone()
         };
-        let one_f32: Option<Tensor> = self.one_f32.lock().clone();
 
         if profile_step {
             profile_stage_times.insert("00_setup_before_op_loop", profile_t_entry.elapsed());
@@ -207,12 +206,13 @@ impl CandleBackend {
         // Vulkan: resident-weight MatMuls reading the same input (Q/K/V,
         // gate/up) run as one device submit; the leader op computes them all.
         let vk_followers: HashMap<usize, Vec<usize>> = match self.vulkan.as_ref() {
-            Some(vk) => vulkan_matmul_groups(&graph.ops, |w| vk.has_weight(w)),
+            Some(vk) => matmul_groups(&graph.ops, |w| vk.has_weight(w)),
             None => HashMap::new(),
         };
 
         // Shared op-range runner used by eager prefill/decode, whole-graph CUDA capture,
         // and piecewise/segmented CUDA capture.
+        let no_merged = HashMap::new();
         let mut run_op_range = |ctx: &mut ExecContext,
                                 op_range: std::ops::Range<usize>,
                                 decode_positions: Option<&Tensor>,
@@ -243,9 +243,9 @@ impl CandleBackend {
                 num_seqs,
                 dev: &dev,
                 compiled_qmatmul: &compiled_qmatmul,
-                one_f32: one_f32.as_ref(),
                 // Adapters act per layer: no fused multi-weight Vulkan groups.
                 vk_followers: if has_adapters { &no_vk_groups } else { &vk_followers },
+                merged: if has_adapters { &no_merged } else { &self.merged_matmuls },
                 adapters: &step_adapters,
                 image_seqs: &image_seqs,
                 audio_seqs: &audio_seqs,
@@ -263,6 +263,7 @@ impl CandleBackend {
                 media_spans: Vec::new(),
                 cos_sin_step_cache: HashMap::new(),
                 vk_pending: HashMap::new(),
+                merged_pending: HashMap::new(),
             };
 
         // Execute operators sequentially over `op_range`
@@ -410,12 +411,15 @@ impl CandleBackend {
             } else {
                 Vec::new()
             };
-            let host = crate::backends::cuda_graph::DecodeStepHostInputs::build(
+            let mut host = crate::backends::cuda_graph::DecodeStepHostInputs::build(
                 &batch.token_ids,
                 &batch.block_tables,
                 &before,
                 seq_slots,
             )?;
+            for (&seq, p) in batch.seq_ids.iter().zip(host.positions.chunks_mut(1)) {
+                self.shift_text_positions(seq, p);
+            }
             let paged_gen = self.ensure_paged_kv_pools(meta, host.max_block + 1)?;
             let pool_gen = paged_gen ^ self.ssm_pool.lock().pool_gen().rotate_left(32);
             let mut cache = self.decode_graphs.lock();
@@ -465,12 +469,15 @@ impl CandleBackend {
             } else {
                 Vec::new()
             };
-            let host = crate::backends::cuda_graph::DecodeStepHostInputs::build(
+            let mut host = crate::backends::cuda_graph::DecodeStepHostInputs::build(
                 &batch.token_ids,
                 &batch.block_tables,
                 &before,
                 seq_slots,
             )?;
+            for (&seq, p) in batch.seq_ids.iter().zip(host.positions.chunks_mut(1)) {
+                self.shift_text_positions(seq, p);
+            }
             let paged_gen = self.ensure_paged_kv_pools(meta, host.max_block + 1)?;
             let pool_gen = paged_gen ^ self.ssm_pool.lock().pool_gen().rotate_left(32);
             let should_cap = self.segment_graphs.lock().should_capture(&host);
@@ -607,7 +614,7 @@ impl CandleBackend {
         };
         // Argmax on the device for every row (NaN-free rows; NaN logits are a
         // model bug surfaced elsewhere); only `num_seqs` ids cross to the host.
-        let mut next_tokens: Vec<TokenId> = rows.to_dtype(DType::F32)?.argmax(candle_core::D::Minus1)?.to_dtype(DType::U32)?.to_vec1::<u32>()?;
+        let mut next_tokens: Vec<TokenId> = llm_kernel::fused_step::argmax_rows(&rows)?;
         // Rows with sampling params are drawn on the device in one batch.
         let sampled_rows: Vec<usize> = (0..num_seqs).filter(|&i| matches!(batch.sampling.get(i), Some(Some(_)))).collect();
         if !sampled_rows.is_empty() {

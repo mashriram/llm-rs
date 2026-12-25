@@ -55,7 +55,7 @@ impl CandleBackend {
         let allow_cpu_fallback = std::env::var("LLM_ALLOW_CPU_FALLBACK").is_ok();
         let dev = match target_backend {
             crate::profile::BackendChoice::Cuda => {
-                match Device::new_cuda_with_stream(self.cuda_device_id) {
+                match crate::backends::cuda_graph::open_cuda(self.cuda_device_id) {
                     Ok(d) => {
                         #[cfg(feature = "cuda")]
                         if let Device::Cuda(cd) = &d {

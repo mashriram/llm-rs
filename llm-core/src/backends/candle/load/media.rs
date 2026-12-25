@@ -95,14 +95,14 @@ impl CandleBackend {
         }
         if meta.has_audio_encoder {
             let audio_path = media_path();
-            let probe_on = |d: &Device| -> Result<usize> {
+            let probe_on = |d: &Device| -> Result<(usize, bool)> {
                 let enc = AudioEncoder::load(&audio_path, d)?;
                 let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
                 let wav = crate::types::MediaSource::Bytes(silent_wav_16k(16_000).into());
                 let (mel, valid) = crate::backends::audio::load_audio(&wav, d, enc.architecture)?;
                 let n = enc.encode(&mel.to_dtype(dt)?, valid)?.dim(1)?;
                 d.synchronize()?;
-                Ok(n)
+                Ok((n, enc.output_follows_length()))
             };
             // Retry on the host only when the device lacked memory; any other
             // failure (unsupported weights, ...) would fail there too.
@@ -115,9 +115,11 @@ impl CandleBackend {
                 }
             });
             match probe {
-                Ok(n) => {
-                    println!("  [mmproj] audio encoder: one clip = {n} embeddings (loads onto the device on first clip)");
+                Ok((n, follows_length)) => {
+                    let per = if follows_length { "one second" } else { "one clip" };
+                    println!("  [mmproj] audio encoder: {per} = {n} embeddings (loads onto the device on first clip)");
                     meta.audio_token_count = Some(n);
+                    meta.audio_tokens_follow_length = follows_length;
                     self.audio_src = Some(audio_path.clone());
                     if eager_media {
                         *self.audio_encoder.lock() = Some(std::sync::Arc::new(AudioEncoder::load(&audio_path, &dev)?));

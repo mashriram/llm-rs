@@ -476,9 +476,9 @@ pub fn kron(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// llama.cpp LoRA adapter (`convert_lora_to_gguf.py`): `<tensor>.lora_a`
 /// `[r, in]` and `<tensor>.lora_b` `[out, r]`, scale `adapter.lora.alpha / r`.
 fn load_gguf(path: &Path) -> Result<Adapter> {
-    use candle_core::quantized::gguf_file::{Content, Value};
+    use candle_core::quantized::gguf_file::Value;
     let mut f = std::fs::File::open(path).with_context(|| format!("adapter: cannot open {}", path.display()))?;
-    let c = Content::read(&mut f).with_context(|| format!("adapter: {} is not a GGUF file", path.display()))?;
+    let c = crate::loader::gguf::read_content(&mut f).with_context(|| format!("adapter: {} is not a GGUF file", path.display()))?;
     let s = |k: &str| match c.metadata.get(k) {
         Some(Value::String(s)) => Some(s.clone()),
         _ => None,

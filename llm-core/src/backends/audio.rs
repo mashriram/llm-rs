@@ -113,7 +113,7 @@ impl AudioEncoder {
         if is_gguf {
             let mut file = std::fs::File::open(path)
                 .context(format!("Failed to open audio GGUF file: {:?}", path))?;
-            let model = candle_core::quantized::gguf_file::Content::read(&mut file)
+            let model = crate::loader::gguf::read_content(&mut file)
                 .context("Failed to read GGUF audio content")?;
 
             let get_metadata_u32 = |key: &str| -> Option<u32> {
@@ -137,7 +137,7 @@ impl AudioEncoder {
                 // mmproj GGUF files — skipping `v.*`/`mm.*` vision tensors avoids
                 // duplicating ~500 MB+ of vision weights inside AudioEncoder VRAM
                 // (which caused OOM on 8 GB GPUs during audio prefill).
-                if !name.starts_with("a.") && !name.contains("audio") {
+                if !name.starts_with("a.") && !name.starts_with("mm.a.") && !name.contains("audio") {
                     continue;
                 }
                 let qtensor = model.tensor(&mut file, name, &cpu)
@@ -224,6 +224,11 @@ impl AudioEncoder {
             num_mel_bins,
             ir_graph: None,
         })
+    }
+
+    /// Whether a clip's embedding count follows its length ([`conformer_tokens`]).
+    pub(crate) fn output_follows_length(&self) -> bool {
+        self.ir_graph.is_none() && self.architecture == AudioArchitecture::GemmaConformer
     }
 
     /// `valid_frames`: how many of `audio_values`' time-axis positions are
@@ -357,10 +362,7 @@ impl AudioEncoder {
             let k = k.reshape((b, seq, self.num_heads, head_dim))?.transpose(1, 2)?;
             let v = v.reshape((b, seq, self.num_heads, head_dim))?.transpose(1, 2)?;
 
-            let scores = q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)?;
-            let scores = (scores * scale)?;
-            let attn = candle_nn::ops::softmax(&scores, 3)?;
-            let context = attn.matmul(&v.contiguous()?)?;
+            let context = llm_kernel::flash_paged::full_attention(&q, &k, &v, scale)?;
 
             // Transpose back: [b, seq, hidden_dim]
             let context = context.transpose(1, 2)?.contiguous()?.reshape((b, seq, d))?;
@@ -545,17 +547,14 @@ impl AudioEncoder {
         let x = matmul_3d_2d(&x, op_w)?;
         let x = x.broadcast_add(op_b)?;
 
-        // Reference's final step (`AudioEncoder.__call__`): force EXACTLY
-        // zero for any position at/past the valid length, regardless of
-        // any small nonzero "leakage" the lconv1d's causal receptive field
-        // may have re-introduced near the valid/invalid boundary inside the
-        // last block (each block re-masks before its own lconv1d, but
-        // nothing re-masks AFTER the last block's lconv1d until this final
-        // pass). Without this, those few leaked-nonzero frames (plus
-        // whatever splice_audio_embeddings does with the full fixed-size
-        // 750-frame output regardless of real clip length) get spliced into
-        // the LLM's input embeddings as if they were real audio content.
-        zero_invalid_time_steps(&x, 1, valid_len1)
+        // Embeddings of padding are dropped: a clip becomes as many tokens as
+        // it has audio for. The rest go through the multimodal embedder,
+        // which maps them into the text model's space.
+        let x = x.narrow(1, 0, valid_len1.min(seq_len))?;
+        let x = rms_norm(&x, self.weights.get("mm.a.soft_emb_norm.weight"), 1e-6)?;
+        let w = self.weights.get("mm.a.input_projection.weight")
+            .ok_or_else(|| anyhow!("mm.a.input_projection.weight not found"))?;
+        matmul_3d_2d(&x, w)
     }
 
     fn forward_conformer_block(&self, i: usize, x: &Tensor, pos_embed: &Tensor, rel_len: usize, valid_seq_len: usize) -> Result<Tensor> {
@@ -642,11 +641,11 @@ impl AudioEncoder {
         let max_future_horizon = 0;
         let context_size = 24;
 
-        // q = q * q_scale * softplus(per_dim_scale)
+        // q = q * q_scale * per_dim_scale (GGUF stores softplus already applied)
         let per_dim_scale = self.weights.get(&format!("a.blk.{}.per_dim_scale.weight", i))
             .ok_or_else(|| anyhow!("per_dim_scale weight for layer {} not found", i))?;
         let q_scale = (head_dim as f64).powf(-0.5) / 2.0f64.ln();
-        let q_scale_factor = (softplus(per_dim_scale)? * q_scale)?;
+        let q_scale_factor = (per_dim_scale * q_scale)?;
         let q_reshaped = q.reshape((batch_size, seq_len, num_heads, head_dim))?;
         let q_scaled = q_reshaped.broadcast_mul(&q_scale_factor)?;
 
@@ -841,8 +840,10 @@ impl AudioEncoder {
 
         // 5. norm_out
         let out_in = x.clamp(-grad_clip, grad_clip)?;
-        let out_norm = self.weights.get(&format!("a.blk.{}.norm_out.weight", i));
-        let x = rms_norm(&out_in, out_norm, 1e-6)?;
+        let out_norm = self.weights.get(&format!("a.blk.{i}.ln2.weight"))
+            .or_else(|| self.weights.get(&format!("a.blk.{i}.norm_out.weight")))
+            .ok_or_else(|| anyhow!("output norm of audio layer {i} not found"))?;
+        let x = rms_norm(&out_in, Some(out_norm), 1e-6)?;
 
         Ok(x)
     }
@@ -980,17 +981,6 @@ fn clippable_linear_forward(
     }
 
     Ok(hidden_states)
-}
-
-fn softplus(x: &Tensor) -> Result<Tensor> {
-    // Numerically stable softplus in F32: relu(x) + ln(1 + exp(-|x|)), avoiding
-    // F16 exp() overflow for x > 11.09.
-    let orig_dtype = x.dtype();
-    let x_f32 = if orig_dtype == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
-    let pos = x_f32.relu()?;
-    let neg_abs = x_f32.abs()?.neg()?;
-    let out_f32 = (pos + (neg_abs.exp()? + 1.0)?.log()?)?;
-    if orig_dtype == DType::F32 { Ok(out_f32) } else { Ok(out_f32.to_dtype(orig_dtype)?) }
 }
 
 fn glu(x: &Tensor) -> Result<Tensor> {
@@ -1176,14 +1166,47 @@ fn normalize_audio_tensors(
     Ok(normalized)
 }
 
-/// Returns `(mel_spectrogram, valid_frames)` - `valid_frames` is how many of
-/// the tensor's time-axis positions are real audio vs. zero-padding (see
-/// `gemma3n_num_frames`).
+/// Longest clip an encoder takes, in 16 kHz samples (30 s).
+const MAX_CLIP_SAMPLES: usize = 480_000;
+
+/// Embeddings a clip of `samples` 16 kHz samples becomes in an encoder whose
+/// output follows the clip's length ([`AudioArchitecture::GemmaConformer`]).
+pub(crate) fn conformer_tokens(samples: usize) -> usize {
+    let frames = gemma4_num_frames(samples.min(MAX_CLIP_SAMPLES) + 320 / 2);
+    conv_stride2_out_len(conv_stride2_out_len(frames))
+}
+
+/// The mel spectrogram an encoder of `architecture` takes, and how many of
+/// its frames are audio rather than padding.
 pub fn load_audio(
     source: &crate::types::MediaSource,
     device: &Device,
     architecture: AudioArchitecture,
 ) -> Result<(Tensor, usize)> {
+    let mut pcm = decode_pcm(source)?;
+    if pcm.len() > MAX_CLIP_SAMPLES {
+        tracing::warn!("{}: only the first 30 s of {:.1} s are used", source.describe(), pcm.len() as f32 / 16000.0);
+    }
+    match architecture {
+        // Whisper takes a fixed 30 s buffer and treats every frame as audio.
+        AudioArchitecture::Whisper => {
+            pcm.resize(MAX_CLIP_SAMPLES, 0.0);
+            Ok((whisper_mel_spectrogram(&pcm, device)?, 3000))
+        }
+        // The conformer runs on the clip's own length.
+        AudioArchitecture::GemmaConformer => {
+            pcm.truncate(MAX_CLIP_SAMPLES);
+            let frames = gemma4_num_frames(pcm.len() + 320 / 2);
+            if frames == 0 {
+                anyhow::bail!("audio clip is too short ({} samples at 16 kHz)", pcm.len());
+            }
+            Ok((gemma4_mel_spectrogram(&pcm, device)?, frames))
+        }
+    }
+}
+
+/// Decodes any supported container to mono 16 kHz samples.
+pub(crate) fn decode_pcm(source: &crate::types::MediaSource) -> Result<Vec<f32>> {
     tracing::info!("Loading audio from {}", source.describe());
 
     let mut hint = symphonia::core::probe::Hint::new();
@@ -1293,29 +1316,7 @@ pub fn load_audio(
         }
     }
 
-    let target_samples = 480000;
-    let real_sample_count = pcm_data.len().min(target_samples);
-    if pcm_data.len() < target_samples {
-        pcm_data.resize(target_samples, 0.0);
-    } else {
-        pcm_data.truncate(target_samples);
-    }
-
-    match architecture {
-        // Whisper was trained expecting a fixed, always-fully-padded 30s
-        // buffer processed uniformly (no reference-confirmed masking
-        // behavior for this path, unlike Gemma-4 below) - `3000` here
-        // means "every frame is valid," a no-op for the caller's masking.
-        AudioArchitecture::Whisper => Ok((whisper_mel_spectrogram(&pcm_data, device)?, 3000)),
-        AudioArchitecture::GemmaConformer => {
-            // real_sample_count is left-padded by FRAME_LENGTH/2 the same
-            // way the mel computation itself is - see `gemma4_num_frames`.
-            let padded_real_samples = real_sample_count + 320 / 2;
-            let mel = gemma4_mel_spectrogram(&pcm_data, device)?;
-            let valid_frames = gemma4_num_frames(padded_real_samples);
-            Ok((mel, valid_frames))
-        }
-    }
+    Ok(pcm_data)
 }
 
 /// Number of real (non-padded) mel frames Gemma-4's feature extractor
@@ -1648,5 +1649,19 @@ mod arch_detection_tests {
         for (i, row) in filters.iter().enumerate() {
             assert!(row.iter().any(|&v| v > 0.0), "mel filter row {i} is all zero");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conformer_tokens_follow_the_clip_length() {
+        assert_eq!(conformer_tokens(16_000), 25);
+        assert_eq!(conformer_tokens(100), 0);
+        assert_eq!(conformer_tokens(MAX_CLIP_SAMPLES), 750);
+        // Anything past 30 s is cut off.
+        assert_eq!(conformer_tokens(MAX_CLIP_SAMPLES * 2), 750);
     }
 }

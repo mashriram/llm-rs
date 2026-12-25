@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use anyhow::Result;
-use candle_core::{DType, Device, Module, Tensor};
+use candle_core::{DType, Device, Tensor};
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
 use parking_lot::Mutex;
 
@@ -65,14 +65,7 @@ pub fn forward_linear(
         } else {
             x.clone()
         };
-        if x_f32.rank() == 3 {
-            let (b, m, k) = x_f32.dims3()?;
-            let y = qm.forward(&x_f32.reshape((b * m, k))?)?;
-            let n = y.dim(1)?;
-            Ok(y.reshape((b, m, n))?)
-        } else {
-            Ok(qm.forward(&x_f32)?)
-        }
+        crate::moe::qmatmul_forward_any(&qm, &x_f32)
     } else {
         let x_f32 = if x.dtype() != DType::F32 {
             x.to_dtype(DType::F32)?

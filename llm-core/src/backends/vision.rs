@@ -23,8 +23,66 @@ impl VisionAct {
     }
 }
 
+/// How a tower with 2-D rotary positions rotates a head's dimensions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VitRope {
+    /// Qwen-VL: (row, column) angles, one rotation over the whole head.
+    Joint { theta: f32 },
+    /// Gemma-4: the first half of the head turns with the column, the second
+    /// with the row, each half rotated on its own.
+    PerAxis { theta: f32 },
+}
+
+impl VitRope {
+    /// `(cos, sin)` as `[1, 1, h * w, head_dim]`.
+    fn tables(self, h: usize, w: usize, head_dim: usize, device: &Device) -> Result<(Tensor, Tensor)> {
+        let (half, quarter) = (head_dim / 2, head_dim / 4);
+        let (VitRope::Joint { theta } | VitRope::PerAxis { theta }) = self;
+        let freq: Vec<f32> = (0..quarter).map(|k| theta.powf(-((2 * k) as f32) / half as f32)).collect();
+        let mut angles = Vec::with_capacity(h * w * head_dim);
+        for row in 0..h {
+            for col in 0..w {
+                let axes = match self {
+                    VitRope::Joint { .. } => [row, col, row, col],
+                    VitRope::PerAxis { .. } => [col, col, row, row],
+                };
+                angles.extend(axes.iter().flat_map(|&p| freq.iter().map(move |f| p as f32 * f)));
+            }
+        }
+        let a = Tensor::from_vec(angles, (1, 1, h * w, head_dim), device)?;
+        Ok((a.cos()?, a.sin()?))
+    }
+
+    /// Rotates `t` (`[1, heads, patches, head_dim]`).
+    fn apply(self, t: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<Tensor> {
+        let d = t.dim(3)?;
+        let parts = match self {
+            VitRope::Joint { .. } => 1,
+            VitRope::PerAxis { .. } => 2,
+        };
+        let half = d / parts / 2;
+        let mut turned = Vec::with_capacity(2 * parts);
+        for p in 0..parts {
+            turned.push(t.narrow(3, (2 * p + 1) * half, half)?.neg()?);
+            turned.push(t.narrow(3, 2 * p * half, half)?);
+        }
+        let turned = Tensor::cat(&turned, 3)?;
+        let (cos, sin) = (cos.to_dtype(t.dtype())?, sin.to_dtype(t.dtype())?);
+        Ok((t.broadcast_mul(&cos)? + turned.broadcast_mul(&sin)?)?)
+    }
+}
+
+/// Soft tokens Gemma-4's processor spends on one image by default.
+const POOLED_IMAGE_TOKENS: usize = 280;
+
 pub struct VisionEncoder {
     weights: HashMap<String, Tensor>,
+    /// Activation limits of clipped linear layers by weight name without
+    /// `.weight`: input min, input max, output min, output max.
+    clamps: HashMap<String, [f32; 4]>,
+    rope: Option<VitRope>,
+    /// Side of the patch square averaged into one embedding (1: no pooling).
+    pool: usize,
     pub image_size: usize,
     pub patch_size: usize,
     pub hidden_dim: usize,
@@ -114,6 +172,9 @@ impl VisionEncoder {
             tracing::info!("Using exported vision graph {} ({} ops, {image_size}px)", json.display(), g.ir.graph.ops.len());
             return Ok(Self {
                 weights: HashMap::new(),
+                clamps: HashMap::new(),
+                rope: None,
+                pool: 1,
                 image_size,
                 patch_size: 0,
                 hidden_dim: 0,
@@ -151,13 +212,15 @@ impl VisionEncoder {
         let mut ffn_act = VisionAct::Gelu;
         let mut has_gguf_norm = false;
         let mut feature_layers: Option<Vec<usize>> = None;
+        let mut clamps: HashMap<String, [f32; 4]> = HashMap::new();
+        let mut pool_factor = 3;
 
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
         if is_gguf {
             let mut file = std::fs::File::open(path)
                 .context(format!("Failed to open mmproj GGUF file: {:?}", path))?;
-            let model = candle_core::quantized::gguf_file::Content::read(&mut file)
+            let model = crate::loader::gguf::read_content(&mut file)
                 .context("Failed to read GGUF mmproj content")?;
 
             let get_metadata_u32 = |key: &str| -> Option<u32> {
@@ -181,6 +244,8 @@ impl VisionEncoder {
             if let Some(v) = get_metadata_u32("clip.vision.attention.head_count") { num_heads = v as usize; }
             if let Some(v) = get_metadata_u32("clip.vision.projection_dim") { projection_dim = v as usize; }
             if let Some(v) = get_metadata_u32("clip.vision.spatial_merge_size") { spatial_merge_size = v as usize; }
+
+            if let Some(v) = get_metadata_u32("clip.vision.projector.scale_factor") { pool_factor = (v as usize).max(1); }
 
             let get_metadata_f32_3 = |key: &str| -> Option<[f32; 3]> {
                 match model.metadata.get(key) {
@@ -263,10 +328,11 @@ impl VisionEncoder {
                 if !name.starts_with("v.") && !name.starts_with("mm.") {
                     continue;
                 }
-                // Skip quantization scale/min/max tensors (input_max, input_min, output_max, output_min)
-                // These are calibration tensors from quantized models, not actual weights.
-                let last_part = name.rsplit('.').next().unwrap_or("");
-                if matches!(last_part, "input_max" | "input_min" | "output_max" | "output_min") {
+                // Limits of a clipped linear layer: part of the forward pass.
+                if let Some((base, slot)) = clamp_slot(name) {
+                    let v = model.tensor(&mut file, name, &cpu)?.dequantize(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    let limit = *v.first().ok_or_else(|| anyhow!("{name} is empty"))?;
+                    clamps.entry(base).or_insert([f32::MIN, f32::MAX, f32::MIN, f32::MAX])[slot] = limit;
                     continue;
                 }
                 let qtensor = model.tensor(&mut file, name, &cpu)
@@ -363,7 +429,41 @@ impl VisionEncoder {
             }
         }
 
+        // A second patch kernel is the other half of a temporal convolution
+        // over two frames (Qwen-VL). A still image is the same frame twice,
+        // so the kernels add up. These towers also use rotary positions,
+        // with or without a learned position table.
+        let temporal = match (raw_weights.remove("v.patch_embd.weight.1"), raw_weights.get("v.patch_embd.weight")) {
+            (Some(second), Some(first)) => {
+                let sum = (first + second)?;
+                raw_weights.insert("v.patch_embd.weight".to_string(), sum);
+                true
+            }
+            _ => false,
+        };
+
         let mut weights = normalize_vision_tensors(raw_weights, num_layers, device)?;
+
+        // Positions stored as one table per axis mark Gemma-4's tower: it also
+        // rotates per axis, takes pixels in [-1, 1] and averages patch squares.
+        let pos = weights.get("vision.pos_embed.weight");
+        let per_axis_table = pos.is_some_and(|p| p.rank() == 3 && p.dims()[0] == 2);
+        let head_dim = hidden_dim / num_heads.max(1);
+        let rope = if head_dim < 4 || !head_dim.is_multiple_of(4) || num_layers == 0 {
+            None
+        } else if per_axis_table {
+            Some(VitRope::PerAxis { theta: 100.0 })
+        } else if temporal || pos.is_none() {
+            Some(VitRope::Joint { theta: 10000.0 })
+        } else {
+            None
+        };
+        let pool = if per_axis_table && num_layers > 0 { pool_factor } else { 1 };
+        if pool > 1 {
+            // `image_size` in these files is a placeholder: the processor
+            // sizes an image by its token budget. Largest square within it.
+            image_size = POOLED_IMAGE_TOKENS.isqrt() * pool * patch_size;
+        }
 
         // Shape-driven CLIP/SigLIP GGUF MLP orientation fix:
         // `llama.cpp`'s CLIP GGUF converter names `fc1` (hidden -> inter) as
@@ -490,6 +590,10 @@ impl VisionEncoder {
             let q_key = format!("vision.layers.{}.attn_q.weight", layer_idx);
             let k_key = format!("vision.layers.{}.attn_k.weight", layer_idx);
             let v_key = format!("vision.layers.{}.attn_v.weight", layer_idx);
+            // Clipped projections have their own limits and stay separate.
+            if clamps.contains_key(&format!("vision.layers.{layer_idx}.attn_q")) {
+                continue;
+            }
             if let (Some(q), Some(k), Some(v)) = (weights.get(&q_key), weights.get(&k_key), weights.get(&v_key)) {
                 // `transpose_square_weights=true` means this file's
                 // convention is `[out, in]` (output axis = dim 0);
@@ -519,6 +623,9 @@ impl VisionEncoder {
 
         Ok(Self {
             weights,
+            clamps,
+            rope,
+            pool,
             image_size,
             patch_size,
             hidden_dim,
@@ -534,6 +641,33 @@ impl VisionEncoder {
             ffn_act,
             ir_graph: None,
         })
+    }
+
+    /// `x @ weight` for the layer named `key`, within its activation limits.
+    fn lin(&self, x: &Tensor, weight: &Tensor, key: &str) -> Result<Tensor> {
+        let Some([in_min, in_max, out_min, out_max]) = self.clamps.get(key) else {
+            return linear(x, weight, self.transpose_square_weights);
+        };
+        let y = linear(&x.clamp(*in_min, *in_max)?, weight, self.transpose_square_weights)?;
+        Ok(y.clamp(*out_min, *out_max)?)
+    }
+
+    /// Averages every `pool x pool` square of the `h x w` patch grid and
+    /// applies the tower's output scale (`[1, h * w, c]` in and out).
+    fn pool_patches(&self, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+        let (k, c) = (self.pool, x.dim(2)?);
+        let (gh, gw) = (h / k, w / k);
+        if gh * k != h || gw * k != w {
+            anyhow::bail!("vision pooling: a {h}x{w} patch grid is not a multiple of {k}");
+        }
+        let x = x.to_dtype(DType::F32)?.reshape(&[gh, k, gw, k, c][..])?.mean((1, 3))?;
+        let x = (x.reshape((1, gh * gw, c))? * (c as f64).sqrt())?;
+        match (self.weights.get("vision.std_bias"), self.weights.get("vision.std_scale")) {
+            (Some(b), Some(s)) => {
+                Ok(x.broadcast_sub(&b.to_dtype(DType::F32)?)?.broadcast_mul(&s.to_dtype(DType::F32)?)?)
+            }
+            _ => Ok(x),
+        }
     }
 
     pub fn encode(&self, pixel_values: &Tensor) -> Result<Tensor> {
@@ -571,6 +705,13 @@ impl VisionEncoder {
             .ok_or_else(|| anyhow!("vision.patch_embed.weight weight not found"))?;
         let patch_emb_b = self.weights.get("vision.patch_embed.bias");
 
+        let rescaled;
+        let pixel_values = if self.pool > 1 {
+            rescaled = ((pixel_values * 2.0)? - 1.0)?;
+            &rescaled
+        } else {
+            pixel_values
+        };
         let mut x = pixel_values.conv2d(patch_emb_w, 0, self.patch_size, 1, 1)?;
 
         if let Some(bias) = patch_emb_b {
@@ -600,9 +741,9 @@ impl VisionEncoder {
         if let Some(pos_emb) = self.weights.get("vision.pos_embed.weight") {
             let pos_shape = pos_emb.shape();
             if pos_shape.dims().len() == 3 && pos_shape.dims()[0] == 2 {
-                // Factorized 2D position embedding lookup
-                let y_table = pos_emb.get(0)?.narrow(0, 0, h)?; // Shape [h, c]
-                let x_table = pos_emb.get(1)?.narrow(0, 0, w)?; // Shape [w, c]
+                // One table per axis, the column's first.
+                let x_table = pos_emb.get(0)?.narrow(0, 0, w)?; // Shape [w, c]
+                let y_table = pos_emb.get(1)?.narrow(0, 0, h)?; // Shape [h, c]
                 let y_reshaped = y_table.reshape((h, 1, c))?;
                 let x_reshaped = x_table.reshape((1, w, c))?;
                 let grid_pos = y_reshaped.broadcast_add(&x_reshaped)?; // Shape [h, w, c]
@@ -647,43 +788,9 @@ impl VisionEncoder {
         // Determine working dtype from the patch embedding weight
         let work_dtype = patch_emb_w.dtype();
 
-        // Generic 2D spatial RoPE for ViT encoders that have no learned absolute
-        // position embedding table (e.g. Qwen2-VL, Qwen2.5-VL, Pixtral).
-        let rope_2d: Option<(Tensor, Tensor)> = if !self.weights.contains_key("vision.pos_embed.weight")
-            && head_dim >= 4
-            && head_dim % 4 == 0
-        {
-            let half_d = head_dim / 2;
-            let quarter_d = half_d / 2;
-            let theta = 10000.0f32;
-            let inv_freq: Vec<f32> = (0..quarter_d)
-                .map(|k| 1.0 / theta.powf((2 * k) as f32 / half_d as f32))
-                .collect();
-            let mut cos_v = Vec::with_capacity(num_patches * head_dim);
-            let mut sin_v = Vec::with_capacity(num_patches * head_dim);
-            for r in 0..h {
-                for col in 0..w {
-                    let mut angles = Vec::with_capacity(half_d);
-                    for &f in &inv_freq {
-                        angles.push(r as f32 * f);
-                    }
-                    for &f in &inv_freq {
-                        angles.push(col as f32 * f);
-                    }
-                    // NeoX half-split layout: [cos(a), cos(a)], [sin(a), sin(a)]
-                    for &a in angles.iter().chain(angles.iter()) {
-                        cos_v.push(a.cos());
-                        sin_v.push(a.sin());
-                    }
-                }
-            }
-            let cos_t = Tensor::from_vec(cos_v, (1, 1, num_patches, head_dim), x.device())?
-                .to_dtype(work_dtype)?;
-            let sin_t = Tensor::from_vec(sin_v, (1, 1, num_patches, head_dim), x.device())?
-                .to_dtype(work_dtype)?;
-            Some((cos_t, sin_t))
-        } else {
-            None
+        let rope = match self.rope {
+            Some(r) => Some((r, r.tables(h, w, head_dim, x.device())?)),
+            None => None,
         };
 
         // HF `hidden_states` tuple convention (confirmed against
@@ -709,19 +816,25 @@ impl VisionEncoder {
                 rms_norm(&x, ln1_w, 1e-6)?
             };
 
-            // Self Attention QKV
-            let qkv_w = self.weights.get(&format!("vision.layers.{}.attn_qkv.weight", i))
-                .ok_or_else(|| anyhow!("vision.layers.{}.attn_qkv.weight not found", i))?;
-            let qkv_b = self.weights.get(&format!("vision.layers.{}.attn_qkv.bias", i));
-
-            let mut qkv = linear(&x_ln1, qkv_w, self.transpose_square_weights)?;
-            if let Some(bias) = qkv_b {
-                qkv = qkv.broadcast_add(bias)?;
-            }
-            let qkv_chunks = qkv.chunk(3, 2)?;
-            let mut q = qkv_chunks[0].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
-            let mut k = qkv_chunks[1].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
-            let mut v = qkv_chunks[2].reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?;
+            // Self attention: one fused projection, or three clipped ones.
+            let split = |t: &Tensor| -> Result<Tensor> {
+                Ok(t.reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?)
+            };
+            let [mut q, mut k, mut v] = if let Some(qkv_w) = self.weights.get(&format!("vision.layers.{i}.attn_qkv.weight")) {
+                let mut qkv = linear(&x_ln1, qkv_w, self.transpose_square_weights)?;
+                if let Some(bias) = self.weights.get(&format!("vision.layers.{i}.attn_qkv.bias")) {
+                    qkv = qkv.broadcast_add(bias)?;
+                }
+                let c = qkv.chunk(3, 2)?;
+                [split(&c[0])?, split(&c[1])?, split(&c[2])?]
+            } else {
+                let project = |name: &str| -> Result<Tensor> {
+                    let key = format!("vision.layers.{i}.{name}");
+                    let w = self.weights.get(&format!("{key}.weight")).ok_or_else(|| anyhow!("{key}.weight not found"))?;
+                    split(&self.lin(&x_ln1, w, &key)?)
+                };
+                [project("attn_q")?, project("attn_k")?, project("attn_v")?]
+            };
 
             // QK-Norm (and parameterless V-Norm when post-norm ViT layout is present)
             let q_norm_w = self.weights.get(&format!("vision.layers.{}.attn_q_norm.weight", i));
@@ -734,24 +847,12 @@ impl VisionEncoder {
                 }
             }
 
-            // Apply generic 2D spatial RoPE (NeoX half-split) when no learned pos_embed is present
-            if let Some((ref cos_2d, ref sin_2d)) = rope_2d {
-                let half_d = head_dim / 2;
-                let rotate_half = |t: &Tensor| -> Result<Tensor> {
-                    let t1 = t.narrow(3, 0, half_d)?;
-                    let t2 = t.narrow(3, half_d, half_d)?;
-                    Ok(Tensor::cat(&[&t2.neg()?, &t1], 3)?)
-                };
-                let q_dt = q.dtype();
-                let cos_a = cos_2d.to_dtype(q_dt)?;
-                let sin_a = sin_2d.to_dtype(q_dt)?;
-                q = (q.broadcast_mul(&cos_a)? + rotate_half(&q)?.broadcast_mul(&sin_a)?)?;
-                k = (k.broadcast_mul(&cos_a)? + rotate_half(&k)?.broadcast_mul(&sin_a)?)?;
+            if let Some((r, tables)) = &rope {
+                q = r.apply(&q, tables)?;
+                k = r.apply(&k, tables)?;
             }
 
-            let attn_weights = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-            let attn_probs = candle_nn::ops::softmax(&attn_weights, candle_core::D::Minus1)?;
-            let attn_out = attn_probs.matmul(&v.contiguous()?)?;
+            let attn_out = llm_kernel::flash_paged::full_attention(&q, &k, &v, scale)?;
 
             let attn_out = attn_out.permute((0, 2, 1, 3))?.contiguous()?.reshape((1, num_patches, self.hidden_dim))?;
 
@@ -759,7 +860,7 @@ impl VisionEncoder {
             let out_w = self.weights.get(&format!("vision.layers.{}.attn_out.weight", i))
                 .ok_or_else(|| anyhow!("vision.layers.{}.attn_out.weight not found", i))?;
             let out_b = self.weights.get(&format!("vision.layers.{}.attn_out.bias", i));
-            let mut attn_out_proj = linear(&attn_out, out_w, self.transpose_square_weights)?.to_dtype(work_dtype)?;
+            let mut attn_out_proj = self.lin(&attn_out, out_w, &format!("vision.layers.{i}.attn_out"))?.to_dtype(work_dtype)?;
             if let Some(bias) = out_b {
                 attn_out_proj = attn_out_proj.broadcast_add(&bias.to_dtype(work_dtype)?)?;
             }
@@ -794,18 +895,18 @@ impl VisionEncoder {
 
             let mlp = if let Some(gate_w) = ffn_gate_w {
                 // Gated MLP (GeGLU)
-                let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w, self.transpose_square_weights)?, ffn_up_b, "ffn_up")?;
-                let gate = add_bias_if_matching(linear(&x_ln2, gate_w, self.transpose_square_weights)?, ffn_gate_b, "ffn_gate")?;
+                let up = add_bias_if_matching(self.lin(&x_ln2, ffn_up_w, &format!("vision.layers.{i}.ffn_up"))?, ffn_up_b, "ffn_up")?;
+                let gate = add_bias_if_matching(self.lin(&x_ln2, gate_w, &format!("vision.layers.{i}.ffn_gate"))?, ffn_gate_b, "ffn_gate")?;
                 let gate_act = self.ffn_act.apply(&gate)?;
                 (gate_act * up)?
             } else {
                 // Standard MLP
-                let up = add_bias_if_matching(linear(&x_ln2, ffn_up_w, self.transpose_square_weights)?, ffn_up_b, "ffn_up")?;
+                let up = add_bias_if_matching(self.lin(&x_ln2, ffn_up_w, &format!("vision.layers.{i}.ffn_up"))?, ffn_up_b, "ffn_up")?;
                 self.ffn_act.apply(&up)?
             };
 
             let mut mlp_out = add_bias_if_matching(
-                linear(&mlp, ffn_down_w, self.transpose_square_weights)?.to_dtype(work_dtype)?,
+                self.lin(&mlp, ffn_down_w, &format!("vision.layers.{i}.ffn_down"))?.to_dtype(work_dtype)?,
                 ffn_down_b.map(|b| b.to_dtype(work_dtype)).transpose()?.as_ref(),
                 "ffn_down",
             )?;
@@ -857,6 +958,9 @@ impl VisionEncoder {
         }
 
         // 4. Post LN & Projector
+        if self.pool > 1 {
+            x = self.pool_patches(&x, h, w)?;
+        }
         let x_ln = if let Some(layers) = &self.feature_layers {
             let parts = layers.iter()
                 .map(|l| captured.get(l).cloned().ok_or_else(|| anyhow!("feature layer {} was not captured", l)))
@@ -873,7 +977,8 @@ impl VisionEncoder {
             rms_norm_no_scale(&x, 1e-6)?
         } else {
             x.clone()
-        };
+        }
+        .to_dtype(work_dtype)?;
 
         // Spatial Merge final output
         let merged = spatial_merge(&x_ln, self.spatial_merge_size)?;
@@ -883,7 +988,7 @@ impl VisionEncoder {
             .ok_or_else(|| anyhow!("projector.0.weight not found"))?;
         let mm_0_b = self.weights.get("projector.0.bias");
  
-        let mut proj = linear(&merged, mm_0_w, self.transpose_square_weights)?;
+        let mut proj = self.lin(&merged, mm_0_w, "projector.0")?;
         if let Some(b) = mm_0_b {
             proj = proj.broadcast_add(b)?;
         }
@@ -906,6 +1011,19 @@ impl VisionEncoder {
             Ok(proj)
         }
     }
+}
+
+/// `v.blk.0.attn_q.input_min` -> (`vision.layers.0.attn_q`, 0): the layer a
+/// limit belongs to, by our weight name, and its index in `clamps`.
+fn clamp_slot(name: &str) -> Option<(String, usize)> {
+    let (layer, limit) = name.rsplit_once('.')?;
+    let slot = ["input_min", "input_max", "output_min", "output_max"].iter().position(|l| *l == limit)?;
+    let base = match layer.strip_prefix("v.blk.") {
+        Some(rest) => format!("vision.layers.{rest}"),
+        None if layer == "mm.input_projection" => "projector.0".to_string(),
+        None => layer.to_string(),
+    };
+    Some((base, slot))
 }
 
 fn spatial_merge(x: &Tensor, merge_size: usize) -> Result<Tensor> {
@@ -940,6 +1058,8 @@ fn normalize_vision_tensors(
                 normalized.insert("vision.patch_embed.bias".to_string(), v);
             } else if k == "v.position_embd.weight" {
                 normalized.insert("vision.pos_embed.weight".to_string(), v);
+            } else if k == "v.std_bias" || k == "v.std_scale" {
+                normalized.insert(k.replacen("v.", "vision.", 1), v);
             } else if k == "v.post_ln.weight" {
                 normalized.insert("vision.post_ln.weight".to_string(), v);
             } else if k == "v.post_ln.bias" {
@@ -955,11 +1075,6 @@ fn normalize_vision_tensors(
             } else if k.starts_with("v.blk.") {
                 // e.g. v.blk.0.ln1.weight  OR  v.blk.0.attn_post_norm.weight
                 let parts: Vec<&str> = k.split('.').collect();
-                // Skip quantization calibration tensors (e.g. v.blk.0.attn_k.input_max)
-                let last = parts.last().copied().unwrap_or("");
-                if matches!(last, "input_max" | "input_min" | "output_max" | "output_min") {
-                    continue;
-                }
                 if parts.len() >= 5 {
                     let layer_opt = parts[2].parse::<usize>();
                     if let Ok(layer) = layer_opt {
@@ -1169,7 +1284,7 @@ pub fn load_image_with_norm(
     };
     let img = decoded
         .with_context(|| format!("Failed to decode image {}", source.describe()))?
-        .resize_exact(image_size as u32, image_size as u32, image::imageops::FilterType::Triangle);
+        .resize_exact(image_size as u32, image_size as u32, image::imageops::FilterType::CatmullRom);
 
     let rgb = img.to_rgb8();
     let mut data = vec![0.0f32; 3 * image_size * image_size];
@@ -1275,3 +1390,38 @@ fn add_bias_if_matching(x: Tensor, bias: Option<&Tensor>, what: &str) -> Result<
     Ok(x.broadcast_add(bias)?)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::IndexOp;
+
+    #[test]
+    fn rope_turns_each_patch_by_its_row_and_column() -> Result<()> {
+        let dev = Device::Cpu;
+        // Head of 4: one frequency (1.0) per axis, so angles are positions.
+        let t = Tensor::ones((1, 1, 6, 4), DType::F32, &dev)?;
+        let at = |rope: VitRope, patch: usize| -> Result<Vec<f32>> {
+            let out = rope.apply(&t, &rope.tables(2, 3, 4, &dev)?)?;
+            Ok(out.i((0, 0, patch))?.to_vec1()?)
+        };
+        // Patch 5 of a 2x3 grid is row 1, column 2.
+        let (r, c) = (1f32, 2f32);
+        let joint = [r.cos() - r.sin(), c.cos() - c.sin(), r.cos() + r.sin(), c.cos() + c.sin()];
+        let per_axis = [c.cos() - c.sin(), c.cos() + c.sin(), r.cos() - r.sin(), r.cos() + r.sin()];
+        for (rope, want) in [(VitRope::Joint { theta: 1e4 }, joint), (VitRope::PerAxis { theta: 100.0 }, per_axis)] {
+            for (g, w) in at(rope, 5)?.iter().zip(want) {
+                assert!((g - w).abs() < 1e-5, "{g} vs {w}");
+            }
+            assert_eq!(at(rope, 0)?, [1.0; 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clamp_tensors_map_to_their_layer() {
+        assert_eq!(clamp_slot("v.blk.3.attn_q.input_max"), Some(("vision.layers.3.attn_q".into(), 1)));
+        assert_eq!(clamp_slot("mm.input_projection.output_min"), Some(("projector.0".into(), 2)));
+        assert_eq!(clamp_slot("v.blk.3.attn_q.weight"), None);
+    }
+}

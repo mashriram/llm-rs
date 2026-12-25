@@ -95,11 +95,11 @@ impl CandleBackend {
     }
 }
 
-/// Groups of resident-weight `MatMul`s that read the same input, for one
-/// batched Vulkan submit: leader op index -> follower op indices. A follower
+/// Groups of eligible `MatMul`s that read the same input, to run as one
+/// device submit (Vulkan) or one GEMM: leader op index -> follower op indices. A follower
 /// must come before anything rewrites the shared input, and logits
 /// projections (whose input is sliced per sequence first) never join a group.
-pub(super) fn vulkan_matmul_groups(ops: &[Operator], resident: impl Fn(&str) -> bool) -> HashMap<usize, Vec<usize>> {
+pub(super) fn matmul_groups(ops: &[Operator], resident: impl Fn(&str) -> bool) -> HashMap<usize, Vec<usize>> {
     const WINDOW: usize = 16;
     let is_logits = |o: &str| o == "logits" || o == "raw_logits";
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -136,7 +136,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vulkan_matmul_groups_share_input_until_rewritten() {
+    fn matmul_groups_share_input_until_rewritten() {
         let mm = |i: &str, w: &str, o: &str| Operator::MatMul { input: i.into(), weight: w.into(), bias: None, output: o.into() };
         let norm = |i: &str, o: &str| Operator::RMSNorm { input: i.into(), weight: "nw".into(), output: o.into(), eps: 1e-6 };
         let ops = vec![
@@ -150,7 +150,7 @@ mod tests {
             mm("h", "up", "u_out"),
             mm("h", "lm", "logits"),
         ];
-        let g = vulkan_matmul_groups(&ops, |w| w != "cpu_only");
+        let g = matmul_groups(&ops, |w| w != "cpu_only");
         assert_eq!(g.get(&1), Some(&vec![2, 4]));
         assert_eq!(g.get(&6), Some(&vec![7]));
         assert_eq!(g.len(), 2, "{g:?}");

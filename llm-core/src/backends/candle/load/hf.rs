@@ -193,6 +193,15 @@ impl CandleBackend {
                 // Read partial RoPE dimension from HF config.json if declared.
                 if let Some(ref cv) = config_value {
                     let tc = cv.get("text_config").unwrap_or(cv);
+                    let rope = tc.get("rope_parameters").or_else(|| tc.get("rope_scaling"));
+                    self.mrope = rope.and_then(|r| {
+                        let s = r.get("mrope_section")?.as_array()?;
+                        let s: Vec<usize> = s.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+                        Some(crate::backends::attention::Mrope {
+                            sections: s.try_into().ok()?,
+                            interleaved: r.get("mrope_interleaved").and_then(|v| v.as_bool()).unwrap_or(false),
+                        })
+                    });
                     let full = tc.get("rope_parameters").and_then(|rp| rp.get("full_attention"));
                     let proportional = full.and_then(|f| f.get("rope_type")).and_then(|v| v.as_str()) == Some("proportional");
                     if proportional {

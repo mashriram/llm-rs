@@ -12,6 +12,7 @@ mod graph;
 mod hf;
 mod kv;
 mod media;
+pub(super) mod merge;
 mod placement;
 mod plan;
 mod quantized;
@@ -35,7 +36,8 @@ impl CandleBackend {
     /// 2. read metadata and tensors (`gguf.rs` / `hf.rs`);
     /// 3. build the compute graph (`graph.rs`);
     /// 4. prepare dense weights and configure the KV cache (`dense.rs`, `kv.rs`);
-    /// 5. install state, then prepare quantized weights (`quantized.rs`);
+    /// 5. install state, prepare quantized weights (`quantized.rs`), merge
+    ///    sibling dense matmuls (`merge.rs`);
     /// 6. decide the execution plan: Vulkan upload, CUDA graphs (`plan.rs`);
     /// 7. attach media encoders (`media.rs`).
     pub(super) fn load_model(&mut self, path: &Path) -> Result<ModelMeta> {
@@ -71,6 +73,7 @@ impl CandleBackend {
         self.kv_cache = Some(Mutex::new(kv_cache));
 
         self.prepare_quantized_weights()?;
+        self.merge_sibling_matmuls()?;
         self.plan_execution()?;
         self.attach_media_encoders(path, &mut meta)?;
         self.meta = Some(meta.clone());

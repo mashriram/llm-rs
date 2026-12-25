@@ -74,6 +74,11 @@ pub struct BenchArgs {
     #[arg(short, long, default_value = "1,8,32,64")]
     pub concurrency: String,
 
+    /// Generate exactly `--max-new-tokens` per sequence, ignoring EOS, so
+    /// every level measures the same amount of work.
+    #[arg(long, default_value_t = false)]
+    pub ignore_eos: bool,
+
     /// KV-cache blocks allocated per concurrent sequence.
     #[arg(long, default_value_t = 64)]
     pub blocks_per_seq: usize,
@@ -166,6 +171,7 @@ pub async fn execute(args: BenchArgs) -> anyhow::Result<()> {
             let eos_ids = eos_token_ids.clone();
             let max_new = args.max_new_tokens;
             let sampling = (args.temperature, args.top_p, args.top_k, args.repetition_penalty);
+            let ignore_eos = args.ignore_eos;
             let seq_id = next_seq_id;
             next_seq_id += 1;
 
@@ -182,44 +188,53 @@ pub async fn execute(args: BenchArgs) -> anyhow::Result<()> {
                         top_k: sampling.2,
                         repetition_penalty: sampling.3,
                         max_new_tokens: max_new,
+                        ignore_eos,
                     },
                     media: Default::default(),
                     adapter: None,
                 };
-                engine.add_request(req).expect("add_request failed");
+                engine.add_request(req)?;
 
                 let mut ttft: Option<Duration> = None;
                 let mut tokens_generated = 0usize;
                 loop {
                     match rx.recv().await {
                         Ok(event) if event.seq_id == seq_id => {
+                            if let Some(e) = event.error {
+                                anyhow::bail!("request {seq_id} failed: {e}");
+                            }
                             if ttft.is_none() {
                                 ttft = Some(start.elapsed());
                             }
+                            // The token that hits the length limit is a
+                            // generated token; an end-of-sequence one is not.
                             if event.is_eos {
+                                if event.finish_reason.as_deref() == Some("length") {
+                                    tokens_generated += 1;
+                                }
                                 break;
                             }
                             tokens_generated += 1;
-                            if eos_ids.contains(&event.token_id) {
+                            if !ignore_eos && eos_ids.contains(&event.token_id) {
                                 break;
                             }
                         }
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => anyhow::bail!("engine stopped before request {seq_id} finished"),
                     }
                 }
-                RequestOutcome {
+                Ok(RequestOutcome {
                     ttft: ttft.unwrap_or_else(|| start.elapsed()),
                     total: start.elapsed(),
                     tokens_generated,
-                }
+                })
             }));
         }
 
         let mut outcomes = Vec::with_capacity(n);
         for h in handles {
-            outcomes.push(h.await.expect("request task panicked"));
+            outcomes.push(h.await??);
         }
         let wall_clock = bench_start.elapsed();
 

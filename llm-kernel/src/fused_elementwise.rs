@@ -193,7 +193,8 @@ kernel void add_rms(device const T* x [[buffer(0)]], device const T* y [[buffer(
 
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn run_gated(gate: &Tensor, up: &Tensor, act: GateAct) -> Result<Tensor> {
-    let out = Tensor::zeros(gate.shape(), gate.dtype(), gate.device())?;
+    // SAFETY: the kernel launched below writes every element.
+    let out = unsafe { Tensor::empty(gate.shape(), gate.dtype(), gate.device())? };
     match gate.device() {
         #[cfg(feature = "cuda")]
         Device::Cuda(_) => cuda::gated(gate, up, &out, act),
@@ -206,8 +207,10 @@ fn run_gated(gate: &Tensor, up: &Tensor, act: GateAct) -> Result<Tensor> {
 
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
 fn run_add_rms(x: &Tensor, y: &Tensor, w: &Tensor, eps: f32) -> Result<(Tensor, Tensor)> {
-    let sum = Tensor::zeros(x.shape(), x.dtype(), x.device())?;
-    let out = Tensor::zeros(x.shape(), x.dtype(), x.device())?;
+    // SAFETY: the kernel launched below writes every element.
+    let sum = unsafe { Tensor::empty(x.shape(), x.dtype(), x.device())? };
+    // SAFETY: the kernel launched below writes every element.
+    let out = unsafe { Tensor::empty(x.shape(), x.dtype(), x.device())? };
     match x.device() {
         #[cfg(feature = "cuda")]
         Device::Cuda(_) => cuda::add_rms(x, y, w, &sum, &out, eps),

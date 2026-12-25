@@ -327,6 +327,7 @@ impl LLM {
                     top_k: params.top_k,
                     repetition_penalty: params.repetition_penalty,
                     max_new_tokens: params.max_tokens,
+                    ignore_eos: false,
                 },
                 media: Default::default(),
                 adapter: None,

@@ -211,6 +211,18 @@ pub(crate) fn meta_f32(metadata: &GgufMeta, key: &str) -> Option<f32> {
     }
 }
 
+/// A whole array of non-negative integers.
+pub(crate) fn meta_usizes(metadata: &GgufMeta, key: &str) -> Option<Vec<usize>> {
+    let Some(GgufValue::Array(arr)) = metadata.get(key) else { return None };
+    arr.iter().map(|v| match v {
+        GgufValue::U32(v) => Some(*v as usize),
+        GgufValue::I32(v) => usize::try_from(*v).ok(),
+        GgufValue::U64(v) => usize::try_from(*v).ok(),
+        GgufValue::I64(v) => usize::try_from(*v).ok(),
+        _ => None,
+    }).collect()
+}
+
 /// Find the full key in `metadata` that ends with `.suffix` or equals `suffix`.
 ///
 /// GGUF keys are architecture-prefixed (e.g. `llama.context_length`). This

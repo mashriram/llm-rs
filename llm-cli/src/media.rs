@@ -2,7 +2,7 @@
 //! and expansion of `<image>`/`<audio>` markers into placeholder tokens.
 
 use llm_core::tokenizer::LlmTokenizer;
-use llm_core::types::ModelMeta;
+use llm_core::media::MediaTokens;
 
 /// Pick the tokenizer's single-token placeholder (and optional start/end
 /// wrapper tokens) for one media kind. Candidates are tried in order; the
@@ -33,58 +33,56 @@ fn media_tokens(
 }
 
 /// Replace each `<image>` / `<audio>` marker in a rendered prompt with the
-/// model's real placeholder run, sized from the encoder's MEASURED output
-/// length (`ModelMeta::image_token_count` / `audio_token_count`). The number
-/// of markers must equal the number of attached items of that kind.
+/// model's real placeholder run, one per attached item and as long as that
+/// item has embeddings (`llm_core::media::inspect`). The number of markers
+/// must equal the number of attached items of that kind.
 pub fn expand_media_placeholders(
     prompt: &str,
     tokenizer: &LlmTokenizer,
-    meta: &ModelMeta,
-    n_images: usize,
-    n_audio: usize,
+    media: &MediaTokens,
 ) -> anyhow::Result<String> {
     let mut out = prompt.to_string();
-    let specs: [(&str, &str, usize, Option<usize>, &[&'static str], &[(&'static str, &'static str)]); 2] = [
+    let specs: [(&str, &str, &[usize], &[&'static str], &[(&'static str, &'static str)]); 2] = [
         (
             "image",
             "<image>",
-            n_images,
-            meta.image_token_count,
+            &media.images,
             &["<|image_pad|>", "<|image|>", "<image>", "<image_soft_token>"],
             &[("<|vision_start|>", "<|vision_end|>"), ("<|image>", "<image|>"), ("<start_of_image>", "<end_of_image>")],
         ),
         (
             "audio",
             "<audio>",
-            n_audio,
-            meta.audio_token_count,
+            &media.audio,
             &["<|audio_pad|>", "<|AUDIO|>", "<|audio|>", "<audio>", "<audio_soft_token>"],
             &[("<|audio>", "<audio|>"), ("<|audio_bos|>", "<|audio_eos|>"), ("<start_of_audio>", "<end_of_audio>")],
         ),
     ];
-    for (kind, marker, items, per_item, pads, wrappers) in specs {
+    for (kind, marker, items, pads, wrappers) in specs {
         let markers = out.matches(marker).count();
-        if markers != items {
+        if markers != items.len() {
             anyhow::bail!(
-                "prompt has {markers} {marker} marker(s) but {items} {kind}(s) were attached; \
-                 they must match one-to-one"
+                "prompt has {markers} {marker} marker(s) but {} {kind}(s) were attached; \
+                 they must match one-to-one",
+                items.len()
             );
         }
-        if items == 0 {
+        if items.is_empty() {
             continue;
         }
-        let n = per_item.ok_or_else(|| {
-            anyhow::anyhow!("this model does not accept {kind} input (no {kind} encoder loaded)")
-        })?;
         let (pad, wrap) = media_tokens(tokenizer, pads, wrappers, kind)?;
-        let run = pad.repeat(n);
-        let replacement = match wrap {
-            Some((a, b)) => format!("{a}{run}{b}"),
-            None => run,
-        };
-        // Split-and-join (not `replace`): the replacement may itself contain
-        // the marker text (e.g. Granite's pad token IS `<image>`).
-        out = out.split(marker).collect::<Vec<_>>().join(&replacement);
+        let (open, close) = wrap.unwrap_or(("", ""));
+        // Built from the split text, never searched again: a run may itself
+        // contain the marker (e.g. Granite's pad token IS `<image>`).
+        let mut parts = out.split(marker);
+        let mut expanded = parts.next().unwrap_or_default().to_string();
+        for (part, &n) in parts.zip(items) {
+            expanded.push_str(open);
+            expanded.push_str(&pad.repeat(n));
+            expanded.push_str(close);
+            expanded.push_str(part);
+        }
+        out = expanded;
     }
     Ok(out)
 }

@@ -853,6 +853,7 @@ mod tests {
             bos_token_id: None,
             image_token_count: None,
             audio_token_count: None,
+            audio_tokens_follow_length: false,
         }
     }
 

@@ -4,6 +4,19 @@ use super::super::*;
 use super::step::{RangeState, Step};
 
 impl CandleBackend {
+    /// Turns token indices of `seq` into rotary positions, for text tokens:
+    /// images before them take up less than one position per token.
+    pub(super) fn shift_text_positions(&self, seq: SeqId, positions: &mut [u32]) {
+        if self.mrope.is_none() {
+            return;
+        }
+        if let Some(grids) = self.image_grids.lock().get(&seq) {
+            for p in positions {
+                *p = crate::backends::attention::Mrope::position(grids, *p as usize)[0] as u32;
+            }
+        }
+    }
+
     pub(super) fn exec_rope(
         &self,
         st: &Step<'_>,
@@ -14,6 +27,7 @@ impl CandleBackend {
     ) -> Result<()> {
         let Step { batch, meta, decode_positions, kv_cache, .. } = *st;
         let RangeState { cos_sin_step_cache, .. } = rs;
+        let grids = self.image_grids.lock();
         match op {
             Operator::Rope { q, k, output_q, output_k, layer_idx, rope_theta } => {
                 let q_t = ctx.get(q)?;
@@ -39,7 +53,7 @@ impl CandleBackend {
                         let half_dim = eff_rope_dim / 2;
                         let (c, s) = match decode_positions {
                             Some(pos_gpu) => crate::backends::attention::build_cos_sin_from_positions(b_sz, seq_len, pos_gpu, &inv_freq, q_4d.dtype())?,
-                            None => crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?,
+                            None => crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device(), self.mrope.as_ref().map(|m| (m, &*grids)))?,
                         };
                         let c = c.reshape((b_sz, seq_len, 1, half_dim))?;
                         let s = s.reshape((b_sz, seq_len, 1, half_dim))?;
@@ -73,7 +87,7 @@ impl CandleBackend {
                         let half_dim = eff_rope_dim / 2;
                         let (c, s) = match decode_positions {
                             Some(pos_gpu) => crate::backends::attention::build_cos_sin_from_positions(b_sz, seq_len, pos_gpu, &inv_freq, q_4d.dtype())?,
-                            None => crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device())?,
+                            None => crate::backends::attention::build_cos_sin(b_sz, seq_len, batch, &kv_cache, &inv_freq, q_4d.dtype(), q_4d.device(), self.mrope.as_ref().map(|m| (m, &*grids)))?,
                         };
                         let c = c.reshape((b_sz, seq_len, 1, half_dim))?;
                         let s = s.reshape((b_sz, seq_len, 1, half_dim))?;

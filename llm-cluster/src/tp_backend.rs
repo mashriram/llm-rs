@@ -202,6 +202,7 @@ fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
                     top_k: d.u64()? as usize,
                     repetition_penalty: d.f32()?,
                     max_new_tokens: d.u64()? as usize,
+                    ignore_eos: false,
                 }),
             })
         })
@@ -486,7 +487,7 @@ mod tests {
                 Arc::new(MediaInputs::default()),
             ],
             need_logits: vec![false, true],
-            sampling: vec![None, Some(SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, repetition_penalty: 1.1, max_new_tokens: 5 })],
+            sampling: vec![None, Some(SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, repetition_penalty: 1.1, max_new_tokens: 5, ignore_eos: false })],
             penalty_tokens: vec![vec![], vec![4, 4]],
             adapters: vec![Some(3), None],
         };

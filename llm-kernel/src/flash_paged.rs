@@ -193,9 +193,25 @@ pub struct PagedStep {
     /// (`[n]` u32) and the block table renumbered into that list. Int8 pools
     /// dequantize just these pages for the flash kernel.
     pub compact: Option<(Tensor, Tensor)>,
+    /// `seqlens_q` scaled by a query-group size, for grouped-query packing
+    /// (built on first use, then shared by every layer).
+    pub packed_q: std::sync::Mutex<Vec<(usize, Tensor)>>,
 }
 
 impl PagedStep {
+    /// Cumulative query rows with `g` rows per sequence (decode steps).
+    #[cfg(feature = "cuda")]
+    fn packed_seqlens_q(&self, g: usize) -> Result<Tensor> {
+        let mut c = self.packed_q.lock().map_err(|_| anyhow::anyhow!("packed query lengths poisoned"))?;
+        if let Some((_, t)) = c.iter().find(|(k, _)| *k == g) {
+            return Ok(t.clone());
+        }
+        let n = self.seqlens_q.elem_count();
+        let t = Tensor::from_vec((0..n as u32).map(|i| i * g as u32).collect(), n, self.seqlens_q.device())?;
+        c.push((g, t.clone()));
+        Ok(t)
+    }
+
     /// `seq_lens_before[i]`: tokens already cached for sequence `i`.
     pub fn build(
         cu_seqlens: &[u32],
@@ -266,20 +282,9 @@ impl PagedStep {
             max_k,
             max_block,
             compact,
+            packed_q: Default::default(),
         })
     }
-}
-
-/// Write this step's new K/V rows (`[tokens, n_kv * head_dim]`) into a pool
-/// (`[blocks, PAGE, n_kv, head_dim]`) in place.
-pub fn write_pool(pool: &Tensor, slots: &Tensor, new_rows: &Tensor) -> Result<()> {
-    let (nb, page, nkv, hd) = pool.dims4()?;
-    let d = nkv * hd;
-    let flat = pool.reshape((nb * page, d))?;
-    let rows = new_rows.to_dtype(pool.dtype())?.contiguous()?;
-    let idx = slots.unsqueeze(1)?.broadcast_as((slots.dim(0)?, d))?.contiguous()?;
-    flat.scatter_set(&idx, &rows, 0)?;
-    Ok(())
 }
 
 /// One paged-attention call for the whole batch. `q`: `[tokens, heads, hd]`.
@@ -306,6 +311,33 @@ fn paged_attention_table(
     window_len: Option<usize>,
 ) -> Result<Tensor> {
     let q = q.to_dtype(k_pool.dtype())?.contiguous()?;
+    let (tokens, heads, hd) = q.dims3()?;
+    let (_, _, n_kv, _) = k_pool.dims4()?;
+    // One new token per sequence and nothing masked: the `g` query heads that
+    // share a KV head become `g` query rows of that head, so its keys and
+    // values are read once instead of `g` times. Same math, exact.
+    let unmasked = step.max_q == 1 && window_len.is_none_or(|w| step.max_k <= w);
+    if unmasked && heads > n_kv && heads % n_kv == 0 {
+        let g = heads / n_kv;
+        let rows = crate::fused_step::swap_heads(&q.reshape((tokens, n_kv, g, hd))?)?.reshape((tokens * g, n_kv, hd))?;
+        let out = candle_flash_attn::flash_attn_varlen_paged_windowed(
+            &rows,
+            k_pool,
+            v_pool,
+            &step.packed_seqlens_q(g)?,
+            &step.seqlens_k,
+            block_table,
+            None,
+            g,
+            step.max_k,
+            softmax_scale,
+            None,
+            None,
+            PAGED_BLOCK_SIZE,
+            None,
+        )?;
+        return Ok(crate::fused_step::swap_heads(&out.reshape((tokens, g, n_kv, hd))?)?.reshape((tokens, heads, hd))?);
+    }
     let left = window_len.map(|w| w.saturating_sub(1));
     Ok(candle_flash_attn::flash_attn_varlen_paged_windowed(
         &q,
@@ -393,8 +425,7 @@ impl PagedPool {
                 crate::paged_q8::write(&self.v, vs, slots, &v_rows.to_dtype(self.act_dtype)?)
             }
             _ => {
-                write_pool(&self.k, slots, k_rows)?;
-                write_pool(&self.v, slots, v_rows)
+                crate::fused_step::kv_write(&self.k, &self.v, slots, k_rows, v_rows)
             }
         }
     }
@@ -438,4 +469,89 @@ pub fn paged_eligible(dtype: KvDtype, device: &Device, head_dims: impl IntoItera
         return false;
     }
     head_dims.into_iter().all(|h| h > 0 && h <= 512 && h % 8 == 0)
+}
+
+/// `softmax(scale * q k^T) v` of `[batch, heads, tokens, head_dim]` tensors
+/// with no mask: every token attends to all of its row, as in image and audio
+/// encoders. On CUDA the fused kernel never writes out the tokens x tokens
+/// scores, whose memory traffic otherwise dominates an image encoder.
+pub fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        let hd = q.dim(3)?;
+        let dt = q.dtype();
+        let half = matches!(dt, candle_core::DType::F16 | candle_core::DType::BF16);
+        if matches!(q.device(), Device::Cuda(_)) && half && hd <= 512 && hd % 8 == 0 {
+            let rows = |t: &Tensor| t.transpose(1, 2)?.contiguous();
+            let out = candle_flash_attn::flash_attn(&rows(q)?, &rows(k)?, &rows(v)?, scale as f32, false)?;
+            return Ok(out.transpose(1, 2)?);
+        }
+    }
+    let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
+    let probs = candle_nn::ops::softmax(&scores, candle_core::D::Minus1)?;
+    Ok(probs.matmul(&v.contiguous()?)?)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod packed_tests {
+    use super::*;
+    use candle_core::{DType, D};
+
+    /// Grouped-query packing against attention computed directly in F32, for
+    /// sequences of different lengths, plus a sliding window that is active
+    /// (never packed) and one that is not.
+    #[test]
+    fn packed_decode_matches_direct_attention() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else { return Ok(()) };
+        let (hd, lens) = (64usize, [1usize, 31, 33, 90]);
+        let b = lens.len();
+        for (heads, n_kv) in [(14usize, 2usize), (8, 1), (4, 4)] {
+            let blocks = b * 3;
+            let k = Tensor::randn(0f32, 1.0, (blocks, PAGED_BLOCK_SIZE, n_kv, hd), &dev)?.to_dtype(DType::BF16)?;
+            let v = Tensor::randn(0f32, 1.0, (blocks, PAGED_BLOCK_SIZE, n_kv, hd), &dev)?.to_dtype(DType::BF16)?;
+            let q = Tensor::randn(0f32, 1.0, (b, heads, hd), &dev)?.to_dtype(DType::BF16)?;
+            // Pages of one sequence are not adjacent.
+            let tables: Vec<Vec<u32>> = (0..b).map(|i| (0..3).map(|j| (j * b + i) as u32).collect()).collect();
+            let cu: Vec<u32> = (0..=b as u32).collect();
+            let before: Vec<usize> = lens.iter().map(|l| l - 1).collect();
+            let step = PagedStep::build(&cu, &tables, &before, &dev)?;
+            let scale = 1.0 / (hd as f32).sqrt();
+            for window in [None, Some(4096), Some(16)] {
+                let out = paged_attention(&q, &k, &v, &step, scale, window)?.to_dtype(DType::F32)?;
+                for (i, &len) in lens.iter().enumerate() {
+                    let hist = |p: &Tensor| -> Result<Tensor> {
+                        let idx = Tensor::from_slice(&tables[i], 3, &dev)?;
+                        let t = p.index_select(&idx, 0)?.reshape((3 * PAGED_BLOCK_SIZE, n_kv, hd))?;
+                        let keep = window.map_or(len, |w| len.min(w));
+                        Ok(t.narrow(0, len - keep, keep)?.to_dtype(DType::F32)?.transpose(0, 1)?.contiguous()?)
+                    };
+                    let g = heads / n_kv;
+                    let qi = q.narrow(0, i, 1)?.to_dtype(DType::F32)?.reshape((n_kv, g, hd))?;
+                    let (ki, vi) = (hist(&k)?, hist(&v)?);
+                    let w = candle_nn::ops::softmax(&(qi.matmul(&ki.t()?)? * scale as f64)?, D::Minus1)?;
+                    let want = w.matmul(&vi)?.reshape((heads, hd))?;
+                    let err = (out.narrow(0, i, 1)?.reshape((heads, hd))? - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    assert!(err < 0.03, "heads {heads}/{n_kv} len {len} window {window:?}: error {err}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_attention_matches_plain_math() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else { return Ok(()) };
+        // 72 is not a kernel size of its own (SigLIP's head).
+        for hd in [64usize, 72] {
+            let t = || Tensor::randn(0f32, 1.0, (1, 4, 300, hd), &dev);
+            let (q, k, v) = (t()?, t()?, t()?);
+            let scale = 1.0 / (hd as f64).sqrt();
+            let want = full_attention(&q, &k, &v, scale)?;
+            let h = |t: &Tensor| t.to_dtype(DType::F16);
+            let got = full_attention(&h(&q)?, &h(&k)?, &h(&v)?, scale)?.to_dtype(DType::F32)?;
+            let err = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(err < 0.01, "head {hd}: error {err}");
+        }
+        Ok(())
+    }
 }

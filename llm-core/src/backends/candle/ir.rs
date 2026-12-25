@@ -171,7 +171,7 @@ impl CandleBackend {
             .map_err(|e| anyhow!("Refusing to load IR weights: {e}"))?;
         let dev = match target {
             crate::profile::BackendChoice::Cuda => {
-                let d = Device::new_cuda_with_stream(0)?;
+                let d = crate::backends::cuda_graph::open_cuda(0)?;
                 #[cfg(feature = "cuda")]
                 if let Device::Cuda(ref cd) = d {
                     // SAFETY: single-stream serialized execution; event tracking blocks CUDA graph capture.

@@ -1955,6 +1955,7 @@ dependencies = [
  "bytemuck",
  "candle-core",
  "candle-flash-attn",
+ "candle-kernels",
  "candle-metal-kernels",
  "candle-nn",
  "half",

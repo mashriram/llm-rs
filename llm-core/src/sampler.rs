@@ -268,6 +268,7 @@ pub fn sample(logits: &[f32], temperature: f32) -> u32 {
         top_k: 0,
         repetition_penalty: 1.0,
         max_new_tokens: 512,
+        ignore_eos: false,
     };
     sample_logits(logits, &params, &[]).unwrap_or(0)
 }

@@ -12,10 +12,30 @@ impl CandleBackend {
         idx: usize,
         op: &Operator,
     ) -> Result<()> {
-        let Step { batch, graph, num_seqs, compiled_qmatmul, one_f32, vk_followers, adapters, .. } = *st;
-        let RangeState { local_cache, vk_pending, .. } = rs;
+        let Step { batch, graph, num_seqs, compiled_qmatmul, vk_followers, merged, adapters, .. } = *st;
+        let RangeState { local_cache, vk_pending, merged_pending, .. } = rs;
         match op {
             Operator::MatMul { input, weight, bias, output } => {
+                if let Some(t) = merged_pending.remove(&idx) {
+                    ctx.insert(output.clone(), t);
+                    return Ok(());
+                }
+                if let Some(m) = merged.get(&idx) {
+                    let x = ctx.get(input)?;
+                    let mut dims = x.dims().to_vec();
+                    let k = dims.pop().ok_or_else(|| anyhow!("matmul {weight}: scalar input"))?;
+                    let y = x.reshape(((), k))?.to_dtype(m.weight.dtype())?.matmul(&m.weight.t()?)?;
+                    let parts = llm_kernel::fused_step::split_columns(&y, m.bias.as_ref(), &m.sizes)?;
+                    for ((&j, &n), t) in m.ops.iter().zip(&m.sizes).zip(parts) {
+                        let t = t.reshape([dims.as_slice(), &[n]].concat())?;
+                        if j == idx {
+                            ctx.insert(output.clone(), t);
+                        } else {
+                            merged_pending.insert(j, t);
+                        }
+                    }
+                    return Ok(());
+                }
                 let mut in_t = ctx.get(input)?;
                 // Prefill optimization: `lm_head` only needs the LAST token's hidden
                 // state per sequence (not all `total_tokens` during prefill). Slicing
@@ -75,11 +95,6 @@ impl CandleBackend {
                     }
                     lead.ok_or_else(|| anyhow!("vulkan matmul group lost its leader {weight}"))?
                 } else if let Some(qmatmul) = qmatmul_opt {
-                    let in_t_f32 = if in_t.dtype() != DType::F32 {
-                        in_t.to_dtype(DType::F32)?
-                    } else {
-                        in_t.clone()
-                    };
                     // On CUDA, candle-core's MMQ/MMVQ kernels quantize activations into
                     // Q8_1 blocks whose block sum `s` is stored as `f16` (max 65504).
                     // `q/k/v/o/gate/up/lm_head` receive unit-RMS normalized or attention
@@ -87,12 +102,11 @@ impl CandleBackend {
                     // un-normalized SwiGLU/GeGLU products) can spike past f16 range.
                     // Guarding `down_proj` alone avoids ~860 extra GPU kernels + H2D
                     // uploads per batched decode step while keeping Granite & peers safe.
-                    if let Some(one) = one_f32.as_ref().filter(|_| weight.contains("down_proj")) {
-                        let max_abs = in_t_f32.abs()?.max_all()?;
-                        let scale = (max_abs / 128.0)?.maximum(*one)?;
-                        let scaled_in = in_t_f32.broadcast_div(&scale)?;
+                    if !self.device.is_cpu() && weight.contains("down_proj") {
+                        let (scaled_in, scale) = llm_kernel::fused_step::row_guard(&in_t, 128.0)?;
                         crate::backends::moe::qmatmul_forward_any(qmatmul, &scaled_in)?.broadcast_mul(&scale)?
                     } else {
+                        let in_t_f32 = if in_t.dtype() != DType::F32 { in_t.to_dtype(DType::F32)? } else { in_t.clone() };
                         // Weight may be host-resident (partial offload).
                         crate::backends::moe::qmatmul_forward_any(qmatmul, &in_t_f32)?
                     }
@@ -206,7 +220,7 @@ impl CandleBackend {
                     } else {
                         b_t
                     };
-                    out = out.broadcast_add(&b_t_aligned)?;
+                    out = llm_kernel::fused_step::add_bias(&out, &b_t_aligned)?;
                     bias_t = Some(b_t_aligned);
                 }
                 if !adapters.is_empty() {

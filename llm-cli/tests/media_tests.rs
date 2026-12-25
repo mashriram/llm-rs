@@ -3,6 +3,7 @@
 //! failure here must be a per-request error (never a batch-wide one).
 
 use llm_cli::{expand_media_placeholders, extract_request_media};
+use llm_core::media::MediaTokens;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::{MediaInputs, MediaSource, ModelMeta};
 use serde_json::json;
@@ -31,11 +32,8 @@ fn tokenizer_with(added: &[&str]) -> LlmTokenizer {
     LlmTokenizer::from_str(&tok.to_string()).expect("fixture tokenizer")
 }
 
-fn meta_with(image_tokens: Option<usize>) -> ModelMeta {
-    let mut m: ModelMeta = llm_core::backend::DummyBackend::new().meta;
-    m.has_vision_encoder = true;
-    m.image_token_count = image_tokens;
-    m
+fn images(tokens: &[usize]) -> MediaTokens {
+    MediaTokens { images: tokens.to_vec(), audio: vec![] }
 }
 
 #[test]
@@ -60,37 +58,44 @@ fn extracts_inline_base64_image_and_rejects_remote_urls() {
 #[test]
 fn expands_marker_to_measured_run_with_wrappers() {
     let tok = tokenizer_with(&["<|image|>", "<|image>", "<image|>"]);
-    let out = expand_media_placeholders("hi <image> describe", &tok, &meta_with(Some(5)), 1, 0).unwrap();
+    let out = expand_media_placeholders("hi <image> describe", &tok, &images(&[5])).unwrap();
     assert_eq!(out, format!("hi <|image>{}<image|> describe", "<|image|>".repeat(5)));
 }
 
 #[test]
 fn granite_style_pad_equal_to_marker_expands_once() {
     let tok = tokenizer_with(&["<image>"]);
-    let out = expand_media_placeholders("<image>\ndescribe", &tok, &meta_with(Some(4)), 1, 0).unwrap();
+    let out = expand_media_placeholders("<image>\ndescribe", &tok, &images(&[4])).unwrap();
     assert_eq!(out, format!("{}\ndescribe", "<image>".repeat(4)));
 }
 
 #[test]
 fn marker_count_must_match_attachments() {
     let tok = tokenizer_with(&["<image>"]);
-    let meta = meta_with(Some(4));
-    assert!(expand_media_placeholders("describe", &tok, &meta, 1, 0).is_err());
-    assert!(expand_media_placeholders("<image> <image>", &tok, &meta, 1, 0).is_err());
+    assert!(expand_media_placeholders("describe", &tok, &images(&[4])).is_err());
+    assert!(expand_media_placeholders("<image> <image>", &tok, &images(&[4])).is_err());
 }
 
 #[test]
 fn no_single_token_pad_is_an_error_not_a_string_fallback() {
     let tok = tokenizer_with(&[]);
-    let err = expand_media_placeholders("<image>", &tok, &meta_with(Some(4)), 1, 0).unwrap_err();
+    let err = expand_media_placeholders("<image>", &tok, &images(&[4])).unwrap_err();
     assert!(err.to_string().contains("no single-token image placeholder"), "{err}");
 }
 
 #[test]
-fn model_without_vision_encoder_rejects_images() {
-    let tok = tokenizer_with(&["<image>"]);
-    let err = expand_media_placeholders("<image>", &tok, &meta_with(None), 1, 0).unwrap_err();
-    assert!(err.to_string().contains("does not accept image"), "{err}");
-    let media = MediaInputs { images: vec![MediaSource::Bytes(vec![0u8].into())], audio: vec![] };
-    assert!(llm_core::media::check_placeholders(&[1, 2, 3], &media, &meta_with(None)).is_err());
+fn every_item_gets_a_run_of_its_own_length() {
+    let tok = tokenizer_with(&["<|image|>"]);
+    let out = expand_media_placeholders("<image> hi <image>", &tok, &images(&[4, 6])).unwrap();
+    assert_eq!(out, format!("{} hi {}", "<|image|>".repeat(4), "<|image|>".repeat(6)));
+}
+
+#[test]
+fn model_without_encoder_rejects_media() {
+    let meta: ModelMeta = llm_core::backend::DummyBackend::new().meta;
+    let mut png = Vec::new();
+    image::RgbImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let media = MediaInputs { images: vec![MediaSource::Bytes(png.into())], audio: vec![] };
+    let err = llm_core::media::inspect(&media, &meta).unwrap_err().to_string();
+    assert!(err.contains("does not accept image"), "{err}");
 }

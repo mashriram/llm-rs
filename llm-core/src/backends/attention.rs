@@ -194,6 +194,53 @@ pub(crate) fn build_inv_freq(
 /// assumed every sequence in the batch had the same length and were arranged
 /// one-per-batch-row. `batch.cu_seqlens` gives the exact token-axis boundary
 /// of each sequence in the packed buffer, so we walk those boundaries instead.
+/// Rotary positions with a time, row and column axis (Qwen-VL's M-RoPE): each
+/// frequency turns with one of them. Text has the same position on all three.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mrope {
+    /// Frequencies per axis.
+    pub sections: [usize; 3],
+    /// Axes alternate along the frequencies instead of taking a block each.
+    pub interleaved: bool,
+}
+
+/// An image in a sequence: `rows * cols` tokens from token `start` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ImageGrid {
+    pub start: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl Mrope {
+    fn axis(&self, k: usize) -> usize {
+        let [t, h, _] = self.sections;
+        if self.interleaved {
+            if k < self.sections[k % 3] * 3 { k % 3 } else { 0 }
+        } else if k < t {
+            0
+        } else if k < t + h {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// `(time, row, column)` position of token `t` of a sequence with `grids`
+    /// (in order). An image advances the text after it by its longer side.
+    pub(crate) fn position(grids: &[ImageGrid], t: usize) -> [usize; 3] {
+        let mut saved = 0;
+        for g in grids.iter().take_while(|g| g.start <= t) {
+            let (base, at) = (g.start - saved, t - g.start);
+            if at < g.rows * g.cols {
+                return [base, base + at / g.cols, base + at % g.cols];
+            }
+            saved += g.rows * g.cols - g.rows.max(g.cols);
+        }
+        [t - saved; 3]
+    }
+}
+
 pub(crate) fn build_cos_sin(
     b_sz: usize,
     seq_len: usize,
@@ -202,6 +249,7 @@ pub(crate) fn build_cos_sin(
     inv_freq: &Tensor,
     dtype: DType,
     dev: &candle_core::Device,
+    mrope: Option<(&Mrope, &std::collections::HashMap<crate::types::SeqId, Vec<ImageGrid>>)>,
 ) -> Result<(Tensor, Tensor)> {
     let total_tokens = b_sz * seq_len;
     if batch.cu_seqlens.last().copied() != Some(total_tokens as u32) {
@@ -210,13 +258,20 @@ pub(crate) fn build_cos_sin(
             batch.cu_seqlens.last(), total_tokens
         ));
     }
+    // Sequences without images have one position per token.
+    let mrope = mrope.filter(|(_, grids)| batch.seq_ids.iter().any(|s| grids.contains_key(s)));
     let mut pos_vec = Vec::with_capacity(total_tokens);
+    let mut pos_3d: Vec<f32> = Vec::new();
     for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
         let offset = kv_cache.get_seq_len(seq_id);
+        let grids = mrope.and_then(|(_, g)| g.get(&seq_id)).map_or(&[][..], Vec::as_slice);
         let start = batch.cu_seqlens[i] as usize;
         let end = batch.cu_seqlens[i + 1] as usize;
         for t in 0..(end - start) {
             pos_vec.push((offset + t) as f32);
+            if mrope.is_some() {
+                pos_3d.extend(Mrope::position(grids, offset + t).map(|p| p as f32));
+            }
         }
     }
     if pos_vec.len() != total_tokens {
@@ -225,8 +280,19 @@ pub(crate) fn build_cos_sin(
             pos_vec.len(), total_tokens
         ));
     }
-    let pos = Tensor::from_vec(pos_vec, (total_tokens, 1), dev)?;
-    let freqs = pos.matmul(inv_freq)?;
+    let freqs = match mrope {
+        None => Tensor::from_vec(pos_vec, (total_tokens, 1), dev)?.matmul(inv_freq)?,
+        Some((m, _)) => {
+            // [tokens, 3] x [3, half]: every frequency reads its own axis.
+            let half = inv_freq.dim(1)?;
+            if m.sections.iter().sum::<usize>() != half {
+                return Err(anyhow!("M-RoPE sections {:?} do not cover {half} frequencies", m.sections));
+            }
+            let select: Vec<f32> = (0..3 * half).map(|i| if m.axis(i % half) == i / half { 1.0 } else { 0.0 }).collect();
+            let select = Tensor::from_vec(select, (3, half), dev)?.to_dtype(inv_freq.dtype())?;
+            Tensor::from_vec(pos_3d, (total_tokens, 3), dev)?.matmul(&select.broadcast_mul(inv_freq)?)?
+        }
+    };
     let cos = freqs.cos()?.to_dtype(dtype)?.reshape((b_sz, seq_len, freqs.dim(1)?))?;
     let sin = freqs.sin()?.to_dtype(dtype)?.reshape((b_sz, seq_len, freqs.dim(1)?))?;
     Ok((cos, sin))
@@ -452,7 +518,7 @@ mod tests {
         let inv_freq = build_inv_freq(half_dim, head_dim, 10000.0, &dev).unwrap();
 
         let total_tokens = batch.token_ids.len();
-        let (cos, _sin) = build_cos_sin(1, total_tokens, &batch, &kv_cache, &inv_freq, DType::F32, &dev)
+        let (cos, _sin) = build_cos_sin(1, total_tokens, &batch, &kv_cache, &inv_freq, DType::F32, &dev, None)
             .expect("build_cos_sin must not error on a mixed-length packed batch");
 
         assert_eq!(cos.dims(), &[1, total_tokens, half_dim]);
@@ -480,6 +546,25 @@ mod tests {
     }
 
     #[test]
+    fn mrope_positions_follow_the_image_grid() {
+        // Two text tokens, a 2x3 image, one text token, a 2x2 image, text.
+        let grids = [ImageGrid { start: 2, rows: 2, cols: 3 }, ImageGrid { start: 9, rows: 2, cols: 2 }];
+        let at = |t| Mrope::position(&grids, t);
+        assert_eq!(at(1), [1, 1, 1]);
+        assert_eq!(at(2), [2, 2, 2]);
+        assert_eq!(at(7), [2, 3, 4]);
+        assert_eq!(at(8), [5, 5, 5]); // 2 + max(2, 3)
+        assert_eq!(at(12), [6, 7, 7]);
+        assert_eq!(at(13), [8, 8, 8]);
+        assert_eq!(Mrope::position(&[], 40), [40; 3]);
+        // transformers' Qwen3-VL interleaving: THWTHW...T, leftovers on time.
+        let m = Mrope { sections: [3, 2, 1], interleaved: true };
+        assert_eq!((0..6).map(|k| m.axis(k)).collect::<Vec<_>>(), [0, 1, 2, 0, 1, 0]);
+        let m = Mrope { sections: [1, 2, 3], interleaved: false };
+        assert_eq!((0..6).map(|k| m.axis(k)).collect::<Vec<_>>(), [0, 1, 1, 2, 2, 2]);
+    }
+
+    #[test]
     fn build_cos_sin_rejects_cu_seqlens_token_count_mismatch() {
         let dev = Device::Cpu;
         let batch = BatchInput {
@@ -497,7 +582,7 @@ mod tests {
         let kv_cache = RawKvCache::new();
         let head_dim = 4;
         let inv_freq = build_inv_freq(head_dim / 2, head_dim, 10000.0, &dev).unwrap();
-        let result = build_cos_sin(1, 4, &batch, &kv_cache, &inv_freq, DType::F32, &dev);
+        let result = build_cos_sin(1, 4, &batch, &kv_cache, &inv_freq, DType::F32, &dev, None);
         assert!(result.is_err(), "cu_seqlens/token-count mismatch must be a hard error, not silently truncated/padded");
     }
 }

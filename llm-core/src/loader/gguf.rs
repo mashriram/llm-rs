@@ -413,3 +413,56 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
         tensor_meta,
     })
 }
+
+/// Reads a GGUF header through candle. Every candle-based GGUF load goes
+/// through here, so all of them accept the same files.
+///
+/// Some writers (current `llama-quantize`) store every tensor with four
+/// dimensions, padding with 1s. When the whole file is written that way the
+/// padding is dropped; otherwise shapes are left exactly as stored, so a real
+/// 4-D tensor (a vision patch convolution) next to normal ones is untouched.
+pub fn read_content<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+) -> candle_core::Result<candle_core::quantized::gguf_file::Content> {
+    let mut c = candle_core::quantized::gguf_file::Content::read(r)?;
+    if c.tensor_infos.values().all(|t| t.shape.rank() == 4) {
+        for t in c.tensor_infos.values_mut() {
+            t.shape = unpadded(t.shape.dims()).into();
+        }
+    }
+    Ok(c)
+}
+
+/// `dims` (outermost first) without its leading 1s, keeping at least one.
+fn unpadded(dims: &[usize]) -> Vec<usize> {
+    let skip = dims.iter().take_while(|&&d| d == 1).count().min(dims.len().saturating_sub(1));
+    dims[skip..].to_vec()
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+    use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+    use candle_core::{DType, Device, Tensor};
+
+    fn shapes(tensors: &[(&str, &[usize])]) -> Result<HashMap<String, Vec<usize>>> {
+        let q = tensors
+            .iter()
+            .map(|(n, d)| Ok((*n, QTensor::quantize(&Tensor::zeros(*d, DType::F32, &Device::Cpu)?, GgmlDType::F32)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let refs: Vec<_> = q.iter().map(|(n, t)| (*n, t)).collect();
+        let mut f = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut f, &[], &refs)?;
+        f.set_position(0);
+        Ok(read_content(&mut f)?.tensor_infos.into_iter().map(|(n, t)| (n, t.shape.dims().to_vec())).collect())
+    }
+
+    #[test]
+    fn padding_is_dropped_only_when_the_whole_file_is_padded() -> Result<()> {
+        let s = shapes(&[("norm", &[1, 1, 1, 8]), ("w", &[1, 1, 4, 8]), ("one", &[1, 1, 1, 1])])?;
+        assert_eq!((&s["norm"][..], &s["w"][..], &s["one"][..]), (&[8][..], &[4, 8][..], &[1][..]));
+        let s = shapes(&[("norm", &[8]), ("conv", &[1, 3, 2, 2])])?;
+        assert_eq!((&s["norm"][..], &s["conv"][..]), (&[8][..], &[1, 3, 2, 2][..]));
+        Ok(())
+    }
+}

@@ -36,7 +36,7 @@ use dtype::{is_float_dtype, native_half_dtype, probe_bf16_matmul};
 use kv_budget::auto_kv_wants_q8;
 use model_files::{find_eos_in_gguf_tokens, find_eos_in_hf_tokenizer_files, find_mmproj_path, silent_wav_16k};
 use experts::moe_exec_opts;
-use vulkan::vulkan_matmul_groups;
+use vulkan::matmul_groups;
 use crate::backends::kv_cache::{
     dequantize, generate_hadamard_orthogonal, quantize, rebuild_history, update_block_tensor, BlockData, KvHistory,
 };
@@ -54,6 +54,8 @@ pub struct CandleBackend {
     /// value transposed or not) and was confirmed, on real CUDA hardware, to
     /// silently re-transpose (undo) exactly those square weights.
     pretransposed_matmul_weights: std::collections::HashSet<String>,
+    /// Sibling matmuls that run as one GEMM, by leader op index.
+    merged_matmuls: HashMap<usize, load::merge::MergedMatmul>,
     /// Quantized GGUF weights kept on CPU; dequantized lazily
     quantized_weights: HashMap<String, candle_core::quantized::QTensor>,
     /// Dequantization cache: embed/norm weights stored as f32 to avoid f16 overflow
@@ -130,8 +132,6 @@ pub struct CandleBackend {
     segment_graphs: Mutex<crate::backends::cuda_graph::SegmentGraphCache>,
     /// Captured CUDA graphs for generic ATen IR execution (`execute_ir_graph`).
     ir_graphs: Mutex<crate::backends::cuda_graph::IrGraphCache>,
-    /// Static 1-element `1.0f32` GPU tensor for the `down_proj` Q8_1 guard (capture-safe).
-    one_f32: Mutex<Option<Tensor>>,
     /// Precomputed per-op eviction lists for the loaded graph.
     evict_plan: Mutex<std::sync::Arc<Vec<Vec<String>>>>,
     /// Pre-resolved `QMatMul` per graph op index — avoids locking `qmatmul_cache`
@@ -191,6 +191,10 @@ pub struct CandleBackend {
     rope_dim: Option<usize>,
     /// `true` for HuggingFace SafeTensors (NeoX / half-split RoPE), `false` for GGUF (interleaved RoPE).
     use_neox_rope: bool,
+    /// Rotary positions with row and column axes for image tokens.
+    mrope: Option<crate::backends::attention::Mrope>,
+    /// Images of the sequences in the KV cache (only kept with `mrope`).
+    image_grids: Mutex<HashMap<SeqId, Vec<crate::backends::attention::ImageGrid>>>,
     /// Fixed-address GPU state pools for `Mamba2` and `GatedDeltaNet` layers
     /// (indexed by sequence slot, 100% CUDA-graph capture-safe).
     ssm_pool: Mutex<crate::backends::ssm_pool::SsmStatePool>,
@@ -220,6 +224,7 @@ impl Drop for CandleBackend {
         self.decode_graphs.lock().clear();
         self.segment_graphs.lock().clear();
         *self.ir_graphs.lock() = crate::backends::cuda_graph::IrGraphCache::default();
+        crate::backends::cuda_graph::close_later(&self.device);
     }
 }
 
@@ -234,6 +239,7 @@ impl CandleBackend {
         Self {
             weights: HashMap::new(),
             pretransposed_matmul_weights: std::collections::HashSet::new(),
+            merged_matmuls: HashMap::new(),
             quantized_weights: HashMap::new(),
             deq_cache: Mutex::new(HashMap::new()),
             gpu_cache_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -275,7 +281,6 @@ impl CandleBackend {
             decode_graphs: Mutex::new(crate::backends::cuda_graph::DecodeGraphCache::default()),
             segment_graphs: Mutex::new(crate::backends::cuda_graph::SegmentGraphCache::default()),
             ir_graphs: Mutex::new(crate::backends::cuda_graph::IrGraphCache::default()),
-            one_f32: Mutex::new(None),
             evict_plan: Mutex::new(std::sync::Arc::new(Vec::new())),
             compiled_qmatmul: Mutex::new(std::sync::Arc::new(Vec::new())),
             norm_w_cache: Mutex::new(HashMap::new()),
@@ -290,6 +295,8 @@ impl CandleBackend {
             causal_mask_cache: Mutex::new(HashMap::new()),
             rope_dim: None,
             use_neox_rope: false,
+            mrope: None,
+            image_grids: Mutex::new(HashMap::new()),
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
             vulkan: None,
             vk_resident: None,
@@ -469,6 +476,7 @@ impl LlmBackend for CandleBackend {
         // history instead of rebuilding from scratch.
         self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
         self.ssm_pool.lock().clear_sequence(seq_id);
+        self.image_grids.lock().remove(&seq_id);
         // Same reuse hazard for the tracked sequence length itself - a real,
         // confirmed bug (not previously fixed): without this, a reused
         // seq_id's RoPE position offset and KV bookkeeping would start from

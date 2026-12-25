@@ -55,14 +55,21 @@ pub struct CacheChain {
     pub registered: usize,
 }
 
-/// Prefill tokens processed per step across all prefilling sequences
-/// (chunked prefill), so a long prompt never stalls decoding sequences for
-/// more than one bounded step. `LLM_MAX_PREFILL_TOKENS` overrides.
-fn max_prefill_tokens() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("LLM_MAX_PREFILL_TOKENS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(512)
-    })
+/// Fixed prefill tokens per step from `LLM_MAX_PREFILL_TOKENS`, if set.
+fn prefill_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LLM_MAX_PREFILL_TOKENS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0))
+}
+
+/// Prefill tokens to process in one step across all prefilling sequences.
+/// Bigger chunks use a fast device better; smaller ones keep running
+/// sequences from stalling. So the chunk is what the device was measured to
+/// prefill in a bounded time, shorter while sequences are decoding.
+fn prefill_budget(tokens_per_sec: Option<f64>, decoding: bool) -> usize {
+    const MIN: usize = 512;
+    const MAX: usize = 2048;
+    let bound_secs = if decoding { 0.05 } else { 0.1 };
+    tokens_per_sec.map_or(MIN, |r| ((r * bound_secs) as usize).clamp(MIN, MAX))
 }
 
 pub struct Scheduler {
@@ -79,6 +86,8 @@ pub struct Scheduler {
     /// rejections) whose step then failed. They are delivered by
     /// [`Self::take_undelivered`] or at the start of the next step, never dropped.
     undelivered: Vec<StepOutcome>,
+    /// Measured prefill speed (tokens per second), see [`prefill_budget`].
+    prefill_rate: Option<f64>,
     /// Block-level prefix cache; `None` when the backend can't start a
     /// sequence on shared blocks or `LLM_PREFIX_CACHE=0`.
     prefix_cache: Option<PrefixCache>,
@@ -173,6 +182,7 @@ impl Scheduler {
             block_size,
             eos_token_ids,
             undelivered: Vec::new(),
+            prefill_rate: None,
         })
     }
 
@@ -333,7 +343,8 @@ impl Scheduler {
 
         // Which sequences run this step, and how many tokens each.
         // (running_queue index, first token, token count, completes prompt)
-        let mut budget = max_prefill_tokens();
+        let decoding = self.running_queue.iter().any(|s| !s.is_prefill);
+        let mut budget = prefill_override().unwrap_or_else(|| prefill_budget(self.prefill_rate, decoding));
         let mut parts: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(self.running_queue.len());
         for (qi, seq) in self.running_queue.iter().enumerate() {
             if !seq.is_prefill {
@@ -404,6 +415,7 @@ impl Scheduler {
         // (that would apply those updates twice). Release rebuildable caches
         // (CUDA graphs, retired buffers) so later steps fit, and fail this
         // batch explicitly.
+        let started = std::time::Instant::now();
         let batch_output = match self.backend.forward_pass(&batch_input) {
             Ok(o) => o,
             Err(e) => {
@@ -415,6 +427,14 @@ impl Scheduler {
                 return Err(e).context("Backend forward pass failed in Scheduler");
             }
         };
+
+        // Steps dominated by prefill tell how fast the device prefills. Media
+        // steps also run an encoder, so they do not.
+        let step_tokens = batch_input.token_ids.len();
+        if step_tokens >= 256 && step_tokens >= 4 * batch_input.seq_ids.len() && !any_media {
+            let rate = step_tokens as f64 / started.elapsed().as_secs_f64().max(1e-6);
+            self.prefill_rate = Some(self.prefill_rate.map_or(rate, |r| 0.7 * r + 0.3 * rate));
+        }
 
         // 4. Post-process and update sequence states
         let mut step_results = admission_results;
@@ -478,7 +498,7 @@ impl Scheduler {
             seq.token_history.push(next_token);
             seq.tokens_generated += 1;
 
-            let is_eos = self.eos_token_ids.contains(&next_token);
+            let is_eos = !seq.sample_params.ignore_eos && self.eos_token_ids.contains(&next_token);
             let reached_max = seq.tokens_generated >= seq.max_new_tokens;
 
             if is_eos || reached_max {
@@ -623,4 +643,17 @@ impl Scheduler {
 /// the full logits row never has to leave the device.
 fn is_greedy(p: &SampleParams) -> bool {
     p.temperature <= 1e-5 && (p.repetition_penalty - 1.0).abs() < 1e-6
+}
+
+#[cfg(test)]
+mod prefill_budget_tests {
+    use super::prefill_budget;
+
+    #[test]
+    fn chunk_follows_device_speed_and_running_streams() {
+        assert_eq!(prefill_budget(None, false), 512);
+        assert_eq!(prefill_budget(Some(300.0), true), 512); // slow CPU
+        assert_eq!(prefill_budget(Some(22_000.0), true), 1100);
+        assert_eq!(prefill_budget(Some(22_000.0), false), 2048);
+    }
 }

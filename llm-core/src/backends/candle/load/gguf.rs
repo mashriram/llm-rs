@@ -11,7 +11,7 @@ impl CandleBackend {
         let meta = {
                 let mut file = std::fs::File::open(path)
                     .context(format!("Failed to open GGUF file: {:?}", path))?;
-                let model = candle_core::quantized::gguf_file::Content::read(&mut file).map_err(|e| {
+                let model = crate::loader::gguf::read_content(&mut file).map_err(|e| {
                     // candle-core's GGUF header parser aborts the ENTIRE file scan
                     // (not just the offending tensor) the moment it hits a GGML
                     // tensor dtype id it doesn't recognize - confirmed via a real
@@ -57,7 +57,7 @@ impl CandleBackend {
                 if let Some(ref mp_path) = mmproj_path {
                     tracing::info!("Discovered mmproj file at {:?}; loading its metadata...", mp_path);
                     if let Ok(mut mp_file) = std::fs::File::open(mp_path) {
-                        if let Ok(mp_model) = candle_core::quantized::gguf_file::Content::read(&mut mp_file) {
+                        if let Ok(mp_model) = crate::loader::gguf::read_content(&mut mp_file) {
                             mmproj_metadata = mp_model.metadata;
                         }
                     }
@@ -408,11 +408,23 @@ impl CandleBackend {
                     arch,
                     "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4n"
                     | "qwen2" | "qwen2moe" | "qwen2vl" | "qwen3" | "qwen3moe" | "qwen35"
+                    | "qwen35moe" | "qwen3vl" | "qwen3vlmoe"
                     | "phi" | "phi2" | "phi3" | "phi4"
                     | "olmo" | "olmo2" | "olmo3" | "olmoe"
                     | "starcoder2" | "stablelm" | "gptneox" | "falcon"
                     | "command-r" | "nemotron" | "nemotron_h"
                 );
+
+                // Row/column rotary axes for image tokens. How the axes share the
+                // frequencies is a property of the family, not in the file.
+                self.mrope = find_meta_key(&model.metadata, "rope.dimension_sections")
+                    .and_then(|k| crate::backends::weights::meta_usizes(&model.metadata, &k))
+                    .and_then(|s| Some([*s.first()?, *s.get(1)?, *s.get(2)?]))
+                    .filter(|s| s[1] + s[2] > 0)
+                    .map(|sections| crate::backends::attention::Mrope {
+                        sections,
+                        interleaved: matches!(arch, "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe"),
+                    });
 
                 let rope_theta_swa = meta_f32_agnostic(&model.metadata, "rope.freq_base_swa");
 
@@ -540,6 +552,7 @@ impl CandleBackend {
                     audio_num_mel_bins,
                     image_token_count: None,
                     audio_token_count: None,
+                    audio_tokens_follow_length: false,
                     shared_kv_layers,
                     sliding_window_pattern,
                     sliding_window,

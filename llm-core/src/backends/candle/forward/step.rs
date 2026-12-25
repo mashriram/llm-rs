@@ -15,10 +15,10 @@ pub(super) struct Step<'a> {
     pub dev: &'a Device,
     /// Per-op compiled quantized matmul (`None` for non-MatMul ops).
     pub compiled_qmatmul: &'a [Option<QMatMul>],
-    /// Device scalar 1.0 (`down_proj` activation pre-scaling), when on device.
-    pub one_f32: Option<&'a Tensor>,
     /// Vulkan matmul groups: leader op -> follower ops sharing its input.
     pub vk_followers: &'a HashMap<usize, Vec<usize>>,
+    /// Dense sibling matmuls that run as one GEMM, by leader op.
+    pub merged: &'a HashMap<usize, super::super::load::merge::MergedMatmul>,
     /// Fine-tuning adapters used by this batch, with their rows.
     pub adapters: &'a [super::super::adapters::StepAdapter],
     pub image_seqs: &'a [(usize, &'a [MediaSource])],
@@ -48,4 +48,6 @@ pub(super) struct RangeState<'a> {
     pub cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)>,
     /// Vulkan matmul results computed by a group leader, keyed by op index.
     pub vk_pending: HashMap<usize, Tensor>,
+    /// Finished outputs of a merged matmul's other members, by op index.
+    pub merged_pending: HashMap<usize, Tensor>,
 }

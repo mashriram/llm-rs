@@ -124,6 +124,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
             top_k: 0,
             repetition_penalty: args.repetition_penalty,
             max_new_tokens: args.max_new_tokens,
+            ignore_eos: false,
         },
         media: Default::default(),
         adapter: None,

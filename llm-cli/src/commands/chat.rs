@@ -305,10 +305,13 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
         if let Some(ref aud) = audio_path {
             turn_media.audio.push(llm_core::types::MediaSource::Path(aud.clone()));
         }
-        if let Err(e) = llm_core::media::decode_check(&turn_media) {
-            eprintln!("[chat] {e:#}");
-            continue;
-        }
+        let media_tokens = match llm_core::media::inspect(&turn_media, &meta) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[chat] {e:#}");
+                continue;
+            }
+        };
 
         if text_content.is_empty() && image_path.is_none() && audio_path.is_none() {
             continue;
@@ -327,7 +330,7 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
         // Render the full conversation to tokens
         let prompt_str = render_prompt(&conversation, &meta);
         let prompt_str = match llm_cli::expand_media_placeholders(
-            &prompt_str, &tokenizer, &meta, turn_media.images.len(), turn_media.audio.len(),
+            &prompt_str, &tokenizer, &media_tokens,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -338,7 +341,7 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
         };
         let mut prompt_tokens = tokenizer.encode(&prompt_str, true)?;
         maybe_prepend_bos(&mut prompt_tokens, &meta);
-        if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &turn_media, &meta) {
+        if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &media_tokens) {
             eprintln!("[chat] {e:#}");
             conversation.pop();
             continue;
@@ -356,6 +359,7 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
                 top_k: 0,
                 repetition_penalty: args.repetition_penalty,
                 max_new_tokens: args.max_new_tokens,
+                ignore_eos: false,
             },
             media: turn_media,
             adapter: None,

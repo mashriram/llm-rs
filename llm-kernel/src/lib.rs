@@ -42,6 +42,10 @@ pub struct SampleParams {
     pub top_k: usize,            // 0 = disabled
     pub repetition_penalty: f32, // 1.0 = disabled
     pub max_new_tokens: usize,
+    /// Keep generating past end-of-sequence tokens until `max_new_tokens`
+    /// (fixed-length benchmarking; vLLM's `ignore_eos`).
+    #[serde(default)]
+    pub ignore_eos: bool,
 }
 
 impl Default for SampleParams {
@@ -52,16 +56,20 @@ impl Default for SampleParams {
             top_k: 0,
             repetition_penalty: 1.0,
             max_new_tokens: 512,
+            ignore_eos: false,
         }
     }
 }
 
 pub mod aten;
+#[cfg(feature = "cuda")]
+mod cuda_qmatmul;
 pub mod deltanet;
 pub mod flash_paged;
 pub mod fused_delta;
 pub mod fused_elementwise;
 pub mod fused_mamba2;
+pub mod fused_step;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 mod launch_checks;
 #[cfg(feature = "metal")]

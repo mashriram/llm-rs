@@ -1,5 +1,55 @@
 # Progress
 
+## Throughput and multimodal correctness, measured against llama.cpp and vLLM, 2026-12-25
+
+**Quantized matmul on CUDA (`llm-kernel/src/cuda_qmatmul.rs`).** candle
+0.11.1 (still the newest release; `main` has the same code) has two defects
+in its GGUF CUDA path:
+
+- It sums the *unrounded* activations of a block, while the kernels multiply
+  rounded ones. Q4_K/Q5_K had 2-3x the error int8 activations allow, and
+  Q4_0/Q4_1/Q5_0/Q5_1 were affected as well.
+- It keeps one shared scratch buffer, whose address a captured CUDA graph
+  can outlive (candle PR #4330 is open for that).
+
+We now quantize activations ourselves, with per-call scratch, and launch
+candle's compiled kernels. Error is 0.96-1.04x of the expected int8 error
+for every format (Q2_K 1.08-1.15x). Qwen3.5's greedy text now equals
+llama.cpp's for the same token ids; before, a near-tie on the first token
+went the other way. The matrix kernel takes over at 1-5 rows by format,
+from measured crossovers.
+
+**Decode.** Sibling matmuls merged at load (`load/merge.rs`), fused
+elementwise ops and paged KV writes (`fused_step.rs`), grouped-query packing
+in FlashAttention, adaptive prefill budget. All are decided from the graph
+and the device, never the model name, so ATen IR graphs get them too.
+
+**Multimodal.** The wrong answers were encoder bugs, not the matmul:
+
+- Gemma-4 vision: per-axis position tables and rotation, pixel range,
+  clipped linear layers and 3x3 pooling were missing.
+- Qwen3.5 vision: second temporal patch kernel and rotary positions were
+  missing; the text model had no row/column rotary positions (M-RoPE).
+- Gemma-4 audio: the final projection was never loaded, the block output
+  norm was looked up under a wrong name, softplus was applied twice, and
+  padding was passed on as audio. A clip now becomes as many tokens as it
+  has audio for (6 s -> 1.1 s for a short clip).
+- Encoder attention uses the fused kernel on CUDA (`full_attention`). One
+  image request: Gemma-4 864 -> 356 ms, Qwen3.5 1,476 -> 440 ms, Granite
+  506 -> 369 ms.
+
+**Results** are in README's head-to-head section, losses included: ahead of
+llama.cpp at 32 requests on all six models (1.12-2.03x), behind it for a
+single request on four of six; behind vLLM in throughput (BF16 up to 17%, AWQ
+18-66%); image requests slower than llama.cpp on two of three models.
+
+**Tests:** CPU 500 passed, CUDA (`llm-kernel`, `llm-core`) 138 passed.
+
+**Open:** single-request quantized decode; AWQ throughput; native image
+sizes; audio past 30 s; bidirectional image attention; no gain on
+the offloaded Qwen1.5-MoE (18.6 tok/s). `tokenizers` 1.0.1 is out (we use
+0.23.2) and not adopted.
+
 ## Fine-tuning adapters (LoRA and the PEFT family), served per request, 2026-12-07
 
 Adapters are applied at run time, per sequence, on top of any base model

@@ -428,6 +428,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         audio_num_mel_bins,
         image_token_count: None,
         audio_token_count: None,
+        audio_tokens_follow_length: false,
         shared_kv_layers,
         sliding_window_pattern,
         sliding_window,

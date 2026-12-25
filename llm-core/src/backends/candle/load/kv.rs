@@ -53,9 +53,6 @@ impl CandleBackend {
         self.paged_kv_pools.lock().clear();
         self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.decode_graphs.lock().clear();
-        if !self.device.is_cpu() {
-            *self.one_f32.lock() = Tensor::new(1.0f32, &self.device).ok();
-        }
         if self.use_paged_kv {
             println!(
                 "  [kv] paged KV cache: {}-token pages, {} pages, {} attention layers",

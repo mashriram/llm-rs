@@ -69,6 +69,23 @@ impl CandleBackend {
                 let (out, spans) = crate::backends::multimodal::splice_media(
                     &t_emb, &batch.token_ids, &batch.cu_seqlens, &visual_segs, "image", media_pre_divide,
                 )?;
+                if self.mrope.is_some() {
+                    let mut grids = self.image_grids.lock();
+                    for (si, _) in visual_segs.iter() {
+                        let (lo, hi) = (batch.cu_seqlens[*si] as usize, batch.cu_seqlens[*si + 1] as usize);
+                        let offset = st.kv_cache.get_seq_len(batch.seq_ids[*si]);
+                        let of_seq = spans.iter().filter(|(start, _)| (lo..hi).contains(start));
+                        let of_seq = of_seq.map(|&(start, n)| {
+                            // Every image is resized to a square.
+                            let side = n.isqrt();
+                            if side * side != n {
+                                return Err(anyhow!("cannot place {n} image embeddings on a square grid"));
+                            }
+                            Ok(crate::backends::attention::ImageGrid { start: offset + start - lo, rows: side, cols: side })
+                        });
+                        grids.insert(batch.seq_ids[*si], of_seq.collect::<Result<_>>()?);
+                    }
+                }
                 media_spans.extend(spans);
                 ctx.insert(output.clone(), out);
             }

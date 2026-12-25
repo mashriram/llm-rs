@@ -102,6 +102,15 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub max_tokens: Option<usize>,
+    /// 0 disables top-k (vLLM / llama.cpp extension, like the next two).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    /// 1.0 disables the penalty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f32>,
+    /// Generate exactly `max_tokens` tokens, ignoring end-of-sequence.
+    #[serde(default)]
+    pub ignore_eos: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopParam>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

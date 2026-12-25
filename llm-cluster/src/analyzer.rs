@@ -124,6 +124,7 @@ mod tests {
             audio_num_mel_bins: None,
             image_token_count: None,
             audio_token_count: None,
+            audio_tokens_follow_length: false,
             shared_kv_layers: None,
             sliding_window_pattern: None,
             sliding_window: None,

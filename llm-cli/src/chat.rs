@@ -71,15 +71,19 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         )
             .into_response()
     })?;
+    let mut media_tokens = llm_core::media::MediaTokens::default();
     if !media.is_empty() {
         // Decode on a blocking thread: large images/audio must not stall the
         // async runtime, and a corrupt file must fail THIS request only.
-        let m = media.clone();
-        match tokio::task::spawn_blocking(move || llm_core::media::decode_check(&m)).await {
-            Ok(Ok(())) => {}
+        let (m, meta) = (media.clone(), state.meta.clone());
+        match tokio::task::spawn_blocking(move || llm_core::media::inspect(&m, &meta)).await {
+            Ok(Ok(t)) => media_tokens = t,
             Ok(Err(e)) => return Err(bad_request_json(&format!("{e:#}"), "invalid_request_error")),
             Err(e) => return Err(bad_request_json(&format!("media decode task failed: {e}"), "invalid_request_error")),
         }
+    }
+    if req.repetition_penalty.is_some_and(|p| !p.is_finite() || p <= 0.0) {
+        return Err(bad_request_json("repetition_penalty must be a positive number", "invalid_request_error"));
     }
     if let Some(requested) = req.max_tokens {
         if requested == 0 {
@@ -104,7 +108,7 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         .unwrap_or_default();
 
     let prompt = render_prompt_with_tools(&req.messages, req.tools.as_deref(), &state.meta);
-    let prompt = expand_media_placeholders(&prompt, &state.tokenizer, &state.meta, media.images.len(), media.audio.len())
+    let prompt = expand_media_placeholders(&prompt, &state.tokenizer, &media_tokens)
         .map_err(|e| bad_request_json(&e.to_string(), "invalid_request_error"))?;
     let prompt_tokens = match state.tokenizer.encode(&prompt, true) {
         Ok(mut t) => {
@@ -116,7 +120,7 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
             return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to encode prompt").into_response());
         }
     };
-    if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &media, &state.meta) {
+    if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &media_tokens) {
         return Err(bad_request_json(&format!("{e:#}"), "invalid_request_error"));
     }
     let prompt_token_count = prompt_tokens.len();
@@ -157,9 +161,10 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         sample_params: SampleParams {
             temperature: req.temperature.unwrap_or(0.7),
             top_p: req.top_p.unwrap_or(0.9),
-            top_k: 40,
-            repetition_penalty: 1.1,
+            top_k: req.top_k.unwrap_or(40),
+            repetition_penalty: req.repetition_penalty.unwrap_or(1.1),
             max_new_tokens,
+            ignore_eos: req.ignore_eos,
         },
         max_new_tokens,
         media,

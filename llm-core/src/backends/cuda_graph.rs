@@ -31,6 +31,37 @@ use crate::graph::ops::{ComputeGraph, Operator};
 const MIN_SEGMENT_OPS: usize = 4;
 
 /// Whether CUDA Graphs are enabled via environment (`LLM_CUDA_GRAPH`, default: on).
+/// Held while a CUDA graph is being recorded and while a CUDA device is being
+/// opened or closed. Both synchronize the whole context (closing one does it
+/// inside `cublasDestroy`), which invalidates a recording in progress on any
+/// other thread of the process.
+pub(crate) fn capture_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The lock guards no data, so a panic elsewhere leaves nothing to distrust.
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Opens a CUDA device with its own stream; see [`capture_guard`].
+pub(crate) fn open_cuda(ordinal: usize) -> candle_core::Result<Device> {
+    let _no_recording = capture_guard();
+    if let Ok(mut closed) = CLOSED.lock() {
+        closed.clear();
+    }
+    Device::new_cuda_with_stream(ordinal)
+}
+
+/// Devices whose backend is gone. The last handle must not be dropped at an
+/// arbitrary moment (see [`capture_guard`]), so it waits here for the next
+/// [`open_cuda`]; what is left at process exit goes with the process.
+static CLOSED: std::sync::Mutex<Vec<Device>> = std::sync::Mutex::new(Vec::new());
+
+/// Call when a backend is dropped, with a handle to its device.
+pub(crate) fn close_later(device: &Device) {
+    if let (Device::Cuda(_), Ok(mut closed)) = (device, CLOSED.lock()) {
+        closed.push(device.clone());
+    }
+}
+
 pub(crate) fn is_enabled() -> bool {
     if !cfg!(feature = "cuda") {
         return false;
@@ -342,6 +373,22 @@ mod imp {
     /// made during capture live in that pool; destroying a graph releases its
     /// memory back to the pool, NOT to ordinary allocations, so without a trim
     /// every capture/eviction cycle permanently shrinks usable VRAM.
+    /// Ends a recording. cudarc reports an error left behind by an earlier
+    /// call before it ends the capture; the stream would then stay in capture
+    /// mode and block the whole context, so a failed end is repeated and the
+    /// leftover error cleared.
+    fn finish_capture(
+        stream: &std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
+        flags: sys::CUgraphInstantiate_flags,
+    ) -> std::result::Result<Option<CudaGraph>, candle_core::cuda_backend::cudarc::driver::DriverError> {
+        let res = stream.end_capture(flags);
+        if res.is_err() {
+            let _ = stream.end_capture(flags);
+            let _ = stream.context().check_err();
+        }
+        res
+    }
+
     pub(crate) fn trim_graph_memory(device: &Device) {
         if let Device::Cuda(cd) = device {
             let stream = cd.cuda_stream();
@@ -447,6 +494,7 @@ mod imp {
                     max_k: cap * PAGED_BLOCK_SIZE,
                     max_block: host.max_block,
                     compact: None,
+                    packed_q: Default::default(),
                 },
                 seq_slots,
             })
@@ -622,6 +670,7 @@ mod imp {
                 .map_err(|e| anyhow!("cuda_graph pre-capture sync failed: {e}"))?;
 
             // 2. Capture the exact same decode step into a replayable CUDA graph.
+            let recording = super::capture_guard();
             if let Err(e) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
                 self.disable(format!("begin_capture failed: {e}"));
                 if has_ssm {
@@ -642,9 +691,8 @@ mod imp {
                 &bufs.paged_step,
                 bufs.seq_slots.as_ref(),
             );
-            let end_res = stream.end_capture(
-                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            );
+            let end_res = finish_capture(&stream, sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            drop(recording);
 
             match (cap_res, end_res) {
                 (Ok(logits_out), Ok(Some(graph))) => {
@@ -960,6 +1008,7 @@ mod imp {
                 .map_err(|e| anyhow!("cuda_graph segment #{seg_idx} pre-capture sync failed: {e}"))?;
 
             // 2. Capture pass.
+            let recording = super::capture_guard();
             if let Err(e) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
                 let res = if has_ssm {
                     bufs.upload_from_host(host, false)?;
@@ -984,9 +1033,8 @@ mod imp {
                 &bufs.paged_step,
                 bufs.seq_slots.as_ref(),
             );
-            let end_res = stream.end_capture(
-                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            );
+            let end_res = finish_capture(&stream, sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            drop(recording);
 
             match (cap_res, end_res) {
                 (Ok(out_bufs), Ok(Some(graph))) if out_bufs.len() == live_out_names.len() => {
@@ -1185,6 +1233,7 @@ mod imp {
             }
 
             // 2. Capture pass.
+            let recording = super::capture_guard();
             if let Err(e) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
                 tracing::debug!("IR CUDA graph begin_capture skipped (default stream or unsupported): {e}");
                 self.disabled_reason = Some(format!("begin_capture failed: {e}"));
@@ -1192,9 +1241,8 @@ mod imp {
             }
 
             let cap_res = run_fn(buf_map);
-            let end_res = stream.end_capture(
-                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            );
+            let end_res = finish_capture(&stream, sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            drop(recording);
 
             match (cap_res, end_res) {
                 (Ok(output_bufs), Ok(Some(graph))) => {

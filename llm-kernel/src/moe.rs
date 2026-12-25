@@ -228,9 +228,17 @@ pub fn qmatmul_forward_any(qm: &QMatMul, x: &Tensor) -> Result<Tensor> {
         }
     }
     if w_dev.same_device(x.device()) {
-        return Ok(qm.forward(x)?);
+        return forward_same_device(qm, x);
     }
-    Ok(qm.forward(&x.to_device(&w_dev)?)?.to_device(x.device())?)
+    Ok(forward_same_device(qm, &x.to_device(&w_dev)?)?.to_device(x.device())?)
+}
+
+fn forward_same_device(qm: &QMatMul, x: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let (QMatMul::QTensor(qt), Device::Cuda(_)) = (qm, x.device()) {
+        return crate::cuda_qmatmul::forward(qm, qt, x);
+    }
+    Ok(qm.forward(x)?)
 }
 
 /// Copy of `qm` on `dev` (identity when already there).
@@ -304,7 +312,7 @@ fn resolve_expert<'a>(m: ExpertMats<'a>, e: usize) -> Result<Cow<'a, QMatMul>> {
 fn down_forward(d: &QMatMul, inter: &Tensor) -> Result<Tensor> {
     if inter.device().is_cuda() && matches!(d, QMatMul::QTensor(_)) {
         let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(0)? / 128.0)?.maximum(1.0f64)?;
-        return Ok(d.forward(&inter.broadcast_div(&scale)?)?.broadcast_mul(&scale)?);
+        return Ok(forward_same_device(d, &inter.broadcast_div(&scale)?)?.broadcast_mul(&scale)?);
     }
     qmatmul_forward_any(d, inter)
 }

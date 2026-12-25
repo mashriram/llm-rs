@@ -80,9 +80,14 @@ pub struct ModelMeta {
     /// prompt must carry exactly this many image placeholder tokens per image.
     #[serde(default)]
     pub image_token_count: Option<usize>,
-    /// Same for one audio clip (the mel pipeline pads/crops to a fixed length).
+    /// Same for one audio clip (for the probe's one-second clip where
+    /// `audio_tokens_follow_length`).
     #[serde(default)]
     pub audio_token_count: Option<usize>,
+    /// The number of audio embeddings depends on the clip's length (see
+    /// `media::inspect`) instead of being `audio_token_count` for every clip.
+    #[serde(default)]
+    pub audio_tokens_follow_length: bool,
     pub shared_kv_layers: Option<usize>,
     pub sliding_window_pattern: Option<Vec<bool>>,
     pub sliding_window: Option<usize>,

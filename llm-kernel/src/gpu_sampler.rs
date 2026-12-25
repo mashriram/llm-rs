@@ -196,7 +196,7 @@ mod tests {
     use candle_core::Device;
 
     fn sp(t: f32, k: usize, p: f32, rep: f32) -> SampleParams {
-        SampleParams { temperature: t, top_p: p, top_k: k, repetition_penalty: rep, max_new_tokens: 1 }
+        SampleParams { temperature: t, top_p: p, top_k: k, repetition_penalty: rep, max_new_tokens: 1, ignore_eos: false }
     }
 
     #[test]

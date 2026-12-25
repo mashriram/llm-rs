@@ -272,6 +272,7 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
             top_k: 40,
             repetition_penalty: 1.1,
             max_new_tokens: request.max_tokens,
+            ignore_eos: false,
         },
         max_new_tokens: request.max_tokens,
         media: Default::default(),
