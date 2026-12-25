@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor};
-use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use parking_lot::Mutex;
 
 /// Pack a dense 2D `[out_features, in_features]` F32 weight tensor into a
@@ -28,18 +28,56 @@ pub fn pack_dense_to_qmatmul(
     if in_features == 0 || in_features % 32 != 0 {
         return Ok(None);
     }
-    // Quantize on CPU and upload ONLY the compact quantized blocks directly
-    // onto `device` via `QTensor::quantize_onto` — avoids ever allocating large
-    // transient F32 weight buffers on CUDA (which fragment/exhaust 8 GB VRAM).
-    let f32_cpu = if dense_f32.dtype() == DType::F32 && dense_f32.device().is_cpu() {
-        dense_f32.contiguous()?
-    } else {
-        dense_f32.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.contiguous()?
+    // Quantize on the CPU and upload only the blocks: a large F32 copy on the
+    // device would fragment or exhaust its memory.
+    let Some(host) = quantize_dense(&dense_f32.to_device(&Device::Cpu)?, ggml_dtype)? else { return Ok(None) };
+    let q = to_device(host, device)?;
+    let bytes = q.storage_size_in_bytes() as u64;
+    Ok(Some((QMatMul::from_qtensor(q)?, bytes)))
+}
+
+/// A host tensor's blocks on `device`, unchanged.
+pub fn to_device(q: QTensor, device: &Device) -> Result<QTensor> {
+    if device.is_cpu() {
+        return Ok(q);
+    }
+    Ok(QTensor::new(QStorage::from_data(q.data()?, device, q.dtype())?, q.shape())?)
+}
+
+/// The host half of [`pack_dense_to_qmatmul`]: the blocks on the CPU, or
+/// `None` when the width is not whole blocks.
+pub fn quantize_dense(dense: &Tensor, dt: GgmlDType) -> Result<Option<QTensor>> {
+    if dense.rank() != 2 || dense.dim(1)? == 0 || dense.dim(1)? % dt.block_size() != 0 {
+        return Ok(None);
+    }
+    // Rows are quantized independently: large weights in parts, on several
+    // threads, each widened to F32 only while it is worked on.
+    const PART: usize = 4 << 20;
+    let (rows, cols) = dense.dims2()?;
+    let per = (PART / cols).max(1);
+    let one = |start: usize| -> Result<QTensor> {
+        // `QTensor::quantize` reads from the start of the storage, whatever
+        // the tensor's offset: give it a copy of its own.
+        let part = dense.narrow(0, start, per.min(rows - start))?;
+        Ok(QTensor::quantize(&part.to_dtype(DType::F32)?.force_contiguous()?, dt)?)
     };
-    let qtensor = QTensor::quantize_onto(&f32_cpu, ggml_dtype, device)?;
-    let actual_bytes = qtensor.storage_size_in_bytes() as u64;
-    let qm = QMatMul::from_qtensor(qtensor)?;
-    Ok(Some((qm, actual_bytes)))
+    if rows <= per {
+        return Ok(Some(one(0)?));
+    }
+    let starts: Vec<usize> = (0..rows).step_by(per).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
+    let share = starts.len().div_ceil(threads);
+    let parts: Vec<Result<Vec<QTensor>>> = std::thread::scope(|s| {
+        let work: Vec<_> = starts.chunks(share).map(|c| s.spawn(|| c.iter().map(|&r| one(r)).collect::<Result<Vec<_>>>())).collect();
+        work.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a quantization thread stopped early")))).collect()
+    });
+    let mut bytes = Vec::with_capacity(rows * (cols / dt.block_size()) * dt.type_size());
+    for part in parts {
+        for q in part? {
+            bytes.extend_from_slice(&q.data()?);
+        }
+    }
+    Ok(Some(QTensor::new(QStorage::from_data(bytes.into(), &Device::Cpu, dt)?, (rows, cols))?))
 }
 
 /// Run a single linear projection `x @ weight^T` using either the compact
@@ -96,5 +134,21 @@ pub fn forward_linear(
         } else {
             Ok(x_f32.matmul(&w_final)?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_quantized_in_parts_equal_those_quantized_whole() -> Result<()> {
+        let w = Tensor::randn(0f32, 1.0, (5000, 2048), &Device::Cpu)?;
+        for dt in [GgmlDType::Q4_0, GgmlDType::Q8_0] {
+            let parts = quantize_dense(&w, dt)?.ok_or_else(|| anyhow::anyhow!("not quantized"))?;
+            assert!(parts.data()? == QTensor::quantize(&w, dt)?.data()?, "{dt:?}");
+        }
+        assert!(quantize_dense(&Tensor::zeros((4, 33), DType::F32, &Device::Cpu)?, GgmlDType::Q8_0)?.is_none());
+        Ok(())
     }
 }

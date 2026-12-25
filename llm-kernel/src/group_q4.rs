@@ -111,11 +111,20 @@ pub fn has_kernel(device: &Device) -> bool {
     false
 }
 
-impl GroupQ4 {
-    pub fn pack(w: &GroupCodes, device: &Device) -> Result<Self> {
+/// Weights in the kernel's layout, still on the host.
+pub struct PackedCodes {
+    codes: Vec<u32>,
+    affine: Vec<f32>,
+    tiles: usize,
+    out_features: usize,
+    in_features: usize,
+    group: usize,
+}
+
+impl PackedCodes {
+    pub fn new(w: &GroupCodes) -> Result<Self> {
         let (n, k) = (w.out_features, w.in_features);
-        let group = w.kernel_group().filter(|_| w.fits(device));
-        let Some(group) = group else {
+        let Some(group) = w.kernel_group() else {
             anyhow::bail!("group-quantized weight {n}x{k} (group {}) has no kernel here", w.group)
         };
         let source_groups = w.groups();
@@ -127,7 +136,19 @@ impl GroupQ4 {
         let (tiles, groups) = (n.div_ceil(TILE), padded / group);
         let per_tile = padded / 8 * TILE;
         let mut codes = vec![0u32; tiles * per_tile];
+        // The tile's rows, padded with zeros to whole input blocks.
+        let mut rows = vec![0u8; TILE * padded];
         for (t, out) in codes.chunks_exact_mut(per_tile).enumerate() {
+            for (row, to) in rows.chunks_exact_mut(padded).enumerate() {
+                match t * TILE + row {
+                    o if o < n => to[..k].copy_from_slice(&w.codes[o * k..(o + 1) * k]),
+                    _ => to.fill(0),
+                }
+            }
+            let four = |row: usize, i: usize| {
+                let b = &rows[row * padded + i..row * padded + i + 4];
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x0f0f_0f0f
+            };
             for (c, chunk) in out.chunks_exact_mut(CHUNK * TILE / 8).enumerate() {
                 for (i, word) in chunk.iter_mut().enumerate() {
                     // Thread `lane` holds outputs r and r + 8 and four inputs
@@ -135,13 +156,7 @@ impl GroupQ4 {
                     let (lane, step) = (i / 4, i % 4);
                     let (r, q) = (lane / 4, lane % 4);
                     let first = c * CHUNK + step * 16 + q * 4;
-                    for b in 0..4 {
-                        let code = |row: usize| match t * TILE + row {
-                            o if o < n && first + b < k => (w.codes[o * k + first + b] & 15) as u32,
-                            _ => 0,
-                        };
-                        *word |= (code(r) | code(r + 8) << 4) << (8 * b);
-                    }
+                    *word = four(r, first) | four(r + 8, first) << 4;
                 }
             }
         }
@@ -159,13 +174,30 @@ impl GroupQ4 {
                 }
             }
         }
-        Ok(Self {
-            codes: Tensor::from_vec(codes, (tiles, per_tile), device)?,
-            affine: Tensor::from_vec(affine, (tiles, groups * 32), device)?,
-            out_features: n,
-            in_features: k,
-            group,
+        Ok(Self { codes, affine, tiles, out_features: n, in_features: k, group })
+    }
+
+    pub fn size_in_bytes(&self) -> usize {
+        (self.codes.len() + self.affine.len()) * 4
+    }
+
+    pub fn upload(self, device: &Device) -> Result<GroupQ4> {
+        let t = self.tiles.max(1);
+        let (c, a) = (self.codes.len() / t, self.affine.len() / t);
+        Ok(GroupQ4 {
+            codes: Tensor::from_vec(self.codes, (self.tiles, c), device)?,
+            affine: Tensor::from_vec(self.affine, (self.tiles, a), device)?,
+            out_features: self.out_features,
+            in_features: self.in_features,
+            group: self.group,
         })
+    }
+}
+
+impl GroupQ4 {
+    pub fn pack(w: &GroupCodes, device: &Device) -> Result<Self> {
+        ensure!(w.fits(device), "group-quantized weight {}x{} (group {}) has no kernel here", w.out_features, w.in_features, w.group);
+        PackedCodes::new(w)?.upload(device)
     }
 
     pub fn out_features(&self) -> usize {

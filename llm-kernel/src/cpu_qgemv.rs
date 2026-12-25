@@ -25,9 +25,9 @@ fn f16_at(b: &[u8], o: usize) -> f32 {
 /// Activations quantized per 32-element block: `q` int8, scale `d`, and
 /// `s = d * sum(q)` (for the formats' offset term).
 pub(crate) struct XQ {
-    q: Vec<i8>,
-    d: Vec<f32>,
-    s: Vec<f32>,
+    pub(crate) q: Vec<i8>,
+    pub(crate) d: Vec<f32>,
+    pub(crate) s: Vec<f32>,
 }
 
 pub(crate) fn quantize_x(x: &[f32]) -> XQ {

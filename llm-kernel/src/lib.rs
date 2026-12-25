@@ -81,6 +81,8 @@ pub mod mamba2;
 pub mod cpu_attention;
 pub mod cpu_experts;
 pub mod cpu_qgemv;
+pub mod cpu_qmat;
+pub mod weight_view;
 pub mod moe_indexed;
 #[cfg(feature = "cuda")]
 pub mod moe_route;

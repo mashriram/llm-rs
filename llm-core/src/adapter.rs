@@ -478,8 +478,8 @@ pub fn kron(a: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// `[r, in]` and `<tensor>.lora_b` `[out, r]`, scale `adapter.lora.alpha / r`.
 fn load_gguf(path: &Path) -> Result<Adapter> {
     use candle_core::quantized::gguf_file::Value;
-    let mut f = std::fs::File::open(path).with_context(|| format!("adapter: cannot open {}", path.display()))?;
-    let c = crate::loader::gguf::read_content(&mut f).with_context(|| format!("adapter: {} is not a GGUF file", path.display()))?;
+    let map = crate::loader::gguf_map::GgufMap::open(path).with_context(|| format!("adapter: {} is not a readable GGUF file", path.display()))?;
+    let c = &map.content;
     let s = |k: &str| match c.metadata.get(k) {
         Some(Value::String(s)) => Some(s.clone()),
         _ => None,
@@ -502,8 +502,8 @@ fn load_gguf(path: &Path) -> Result<Adapter> {
         if !c.tensor_infos.contains_key(&bn) {
             bail!("adapter: {n} has no matching {bn}");
         }
-        let a = c.tensor(&mut f, n, &Device::Cpu)?.dequantize(&Device::Cpu)?;
-        let b = c.tensor(&mut f, &bn, &Device::Cpu)?.dequantize(&Device::Cpu)?;
+        let a = map.tensor(n, &Device::Cpu)?.dequantize(&Device::Cpu)?;
+        let b = map.tensor(&bn, &Device::Cpu)?.dequantize(&Device::Cpu)?;
         let r = a.dim(0)? as f64;
         let scale = if alpha > 0.0 { alpha / r } else { 1.0 };
         let hf = crate::graph::scan::map_gguf_name(base);

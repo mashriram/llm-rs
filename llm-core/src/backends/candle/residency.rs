@@ -7,6 +7,9 @@ impl CandleBackend {
     /// Whether `name`'s weights live on the accelerator (no host copy when
     /// used). Names this backend does not hold count as resident.
     pub(super) fn weight_on_device(&self, name: &str) -> bool {
+        if self.host_tables.contains_key(name) {
+            return false;
+        }
         if let Some(qm) = self.qmatmul_cache.lock().get(name) {
             return !crate::backends::moe::qmatmul_device(qm).is_cpu();
         }

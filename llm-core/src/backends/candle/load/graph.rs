@@ -18,7 +18,7 @@ impl CandleBackend {
     ) -> Result<ComputeGraph> {
         // Build graph from ALL known weight names (dense + packed QMatMul + GGUF QTensor)
         let names: Vec<String> = if weights.is_empty() && packed_qmatmuls.is_empty() && self.group_q4.is_empty() {
-            quantized_weights.keys().cloned().collect()
+            quantized_weights.keys().chain(self.host_tables.keys()).cloned().collect()
         } else {
             let mut n: Vec<String> = weights.keys().cloned().collect();
             n.extend(packed_qmatmuls.keys().cloned());
@@ -175,6 +175,7 @@ impl CandleBackend {
                     .get(name)
                     .map(|t| t.elem_count())
                     .or_else(|| quantized_weights.get(name).map(|q| q.shape().elem_count()))
+                    .or_else(|| self.host_tables.get(name).map(|t| t.dims().0 * t.dims().1))
             };
             plan.apply_to_graph(&mut graph, meta.hidden_dim, &weight_len)?;
         }

@@ -24,7 +24,6 @@ impl CandleBackend {
                 output,
             } => {
                 let ids_raw = ctx.get(input_ids)?;
-                let table = self.get_weight(per_layer_token_embd, local_cache)?;
                 let (b_sz, seq_len) = ids_raw.dims2()?;
                 let num_tokens = b_sz * seq_len;
 
@@ -48,18 +47,7 @@ impl CandleBackend {
                 let ple_dim = self.meta.as_ref().and_then(|m| m.ple_dim).unwrap_or(256);
                 let hidden_dim = self.meta.as_ref().map(|m| m.hidden_dim).unwrap_or(1536);
 
-                // Host-side slicing / index selection:
-                let lookup_out = if table.device().is_cpu() {
-                    let ids_cpu = ids.to_device(&Device::Cpu)?;
-                    let ids_flat = ids_cpu.flatten_all()?;
-                    let out_flat = table.index_select(&ids_flat, 0)?;
-                    let out_cpu = out_flat.reshape((num_tokens, n_layers * ple_dim))?;
-                    out_cpu.to_device(&self.device)?
-                } else {
-                    let ids_flat = ids.flatten_all()?;
-                    let out_flat = table.index_select(&ids_flat, 0)?;
-                    out_flat.reshape((num_tokens, n_layers * ple_dim))?
-                };
+                let lookup_out = self.lookup_rows(per_layer_token_embd, &ids, local_cache)?.reshape((num_tokens, n_layers * ple_dim))?;
 
                 let lookup_out = if lookup_out.dtype() != self.compute_dtype {
                     lookup_out.to_dtype(self.compute_dtype)?

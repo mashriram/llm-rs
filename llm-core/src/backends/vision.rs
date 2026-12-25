@@ -269,10 +269,8 @@ impl VisionEncoder {
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
         if is_gguf {
-            let mut file = std::fs::File::open(path)
-                .context(format!("Failed to open mmproj GGUF file: {:?}", path))?;
-            let model = crate::loader::gguf::read_content(&mut file)
-                .context("Failed to read GGUF mmproj content")?;
+            let map = crate::loader::gguf_map::GgufMap::open(path)?;
+            let model = &map.content;
 
             let get_metadata_u32 = |key: &str| -> Option<u32> {
                 match model.metadata.get(key) {
@@ -375,6 +373,7 @@ impl VisionEncoder {
             // F16 on GPU for throughput. The vision encoder always computes on the
             // target device, so we dequantize directly there.
             let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
+            let mut names = Vec::new();
             for name in model.tensor_infos.keys() {
                 // Only load vision/projector tensors (`v.*` and `mm.*`) from combined
                 // multimodal mmproj GGUF files — skipping `a.*` audio tensors avoids
@@ -384,18 +383,18 @@ impl VisionEncoder {
                 }
                 // Limits of a clipped linear layer: part of the forward pass.
                 if let Some((base, slot)) = clamp_slot(name) {
-                    let v = model.tensor(&mut file, name, &cpu)?.dequantize(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    let v = map.tensor(name, &cpu)?.dequantize(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
                     let limit = *v.first().ok_or_else(|| anyhow!("{name} is empty"))?;
                     clamps.entry(base).or_insert([f32::MIN, f32::MAX, f32::MIN, f32::MAX])[slot] = limit;
                     continue;
                 }
-                let qtensor = model.tensor(&mut file, name, &cpu)
-                    .context(format!("Failed to load mmproj tensor {}", name))?;
-                let tensor = qtensor.dequantize(&cpu)
-                    .context(format!("Failed to dequantize mmproj tensor {}", name))?
-                    .to_dtype(vision_dtype)?
-                    .to_device(device)?;
-                raw_weights.insert(name.clone(), tensor);
+                names.push(name);
+            }
+            let host = crate::loader::gguf_map::map_parallel(names.len(), |i| {
+                Ok(map.tensor(names[i], &cpu)?.dequantize(&cpu)?.to_dtype(vision_dtype)?)
+            })?;
+            for (name, t) in names.into_iter().zip(host) {
+                raw_weights.insert(name.clone(), t.to_device(device)?);
             }
         } else {
             // Load from Safetensors onto CPU first, then upload ONLY vision/projector

@@ -3,15 +3,14 @@
 
 use super::super::*;
 use super::{placement, LoadedTensors};
+use crate::loader::gguf_map::{map_parallel, GgufMap, HostTable};
 
 impl CandleBackend {
     /// Model metadata and tensors from the GGUF file at `path`.
     pub(super) fn read_gguf(&mut self, path: &Path, t: &mut LoadedTensors) -> Result<ModelMeta> {
         let quantized_weights = &mut t.quantized_weights;
         let meta = {
-                let mut file = std::fs::File::open(path)
-                    .context(format!("Failed to open GGUF file: {:?}", path))?;
-                let model = crate::loader::gguf::read_content(&mut file).map_err(|e| {
+                let map = GgufMap::open(path).map_err(|e| {
                     // candle-core's GGUF header parser aborts the ENTIRE file scan
                     // (not just the offending tensor) the moment it hits a GGML
                     // tensor dtype id it doesn't recognize - confirmed via a real
@@ -26,7 +25,7 @@ impl CandleBackend {
                     // raw parser error, which just says "unknown dtype for
                     // tensor N" with no indication of what that means or what
                     // to do about it.
-                    let msg = e.to_string();
+                    let msg = format!("{e:#}");
                     if msg.contains("unknown dtype for tensor") {
                         anyhow!(
                             "GGUF file {:?} uses a quantization format this build doesn't support \
@@ -41,9 +40,10 @@ impl CandleBackend {
                             path
                         )
                     } else {
-                        anyhow::Error::new(e).context("Failed to read GGUF content")
+                        e.context("Failed to read GGUF content")
                     }
                 })?;
+                let model = &map.content;
 
                 // Discover and load mmproj metadata if a matching mmproj file exists.
                 // An explicit --mmproj-path always wins over auto-discovery: several
@@ -56,10 +56,8 @@ impl CandleBackend {
                 let mmproj_path = self.custom_mmproj_path.clone().or_else(|| find_mmproj_path(path));
                 if let Some(ref mp_path) = mmproj_path {
                     tracing::info!("Discovered mmproj file at {:?}; loading its metadata...", mp_path);
-                    if let Ok(mut mp_file) = std::fs::File::open(mp_path) {
-                        if let Ok(mp_model) = crate::loader::gguf::read_content(&mut mp_file) {
-                            mmproj_metadata = mp_model.metadata;
-                        }
+                    if let Ok(mp) = GgufMap::open(mp_path) {
+                        mmproj_metadata = mp.content.metadata.clone();
                     }
                 }
 
@@ -259,53 +257,63 @@ impl CandleBackend {
                         );
                     }
                 }
+                self.host_tables.clear();
+                let (mut to_device, mut to_host): (Vec<String>, Vec<String>) = Default::default();
                 for name in model.tensor_infos.keys() {
-                    let is_token_embd = name == "token_embd.weight";
+                    let hf_name = map_gguf_name(name);
+                    let placed = !self.explicit_dequantize && on_device.contains(name);
                     // Tensor parallel: read the full tensor on the host, keep
                     // this rank's rows/columns (still block-quantized), upload.
-                    if let Some(plan) = self.tp_plan.as_ref().filter(|p| p.spec(&map_gguf_name(name)).is_some()) {
-                        let hf_name = map_gguf_name(name);
-                        let load_device = if self.explicit_dequantize || !(on_device.contains(name)) {
-                            Device::Cpu
-                        } else {
-                            self.device.clone()
-                        };
-                        let full = model.tensor(&mut file, name, &Device::Cpu)
-                            .with_context(|| format!("Failed to read tensor {}", name))?;
+                    if let Some(plan) = self.tp_plan.as_ref().filter(|p| p.spec(&hf_name).is_some()) {
+                        let load_device = if placed { self.device.clone() } else { Device::Cpu };
+                        let full = map.tensor(name, &Device::Cpu)?;
                         let shard = plan.shard_quantized(&hf_name, &full, &load_device)?
                             .ok_or_else(|| anyhow!("tensor parallel: no shard for {hf_name}"))?;
                         quantized_weights.insert(hf_name, shard);
                         continue;
                     }
                     let (is_non_matmul, _, _) = tensor_class(name);
-                    let load_device = if self.explicit_dequantize {
-                        Device::Cpu
-                    } else if on_device.contains(name) || (is_non_matmul && self.use_vram_embeddings) {
-                        self.device.clone()
-                    } else {
-                        Device::Cpu
-                    };
-                    let qt = match model.tensor(&mut file, name, &load_device) {
-                        Ok(qt) => qt,
-                        Err(e) if !load_device.is_cpu() => {
-                            tracing::warn!("Failed to load tensor {} on {:?} ({e}); falling back to CPU", name, load_device);
-                            model.tensor(&mut file, name, &Device::Cpu)
-                                .with_context(|| format!("Failed to read tensor {}", name))?
-                        }
-                        Err(e) => return Err(anyhow::Error::new(e).context(format!("Failed to read tensor {}", name))),
-                    };
-                    let hf_name = map_gguf_name(name);
-                    quantized_weights.insert(hf_name, qt);
-
-                    // For tied-embedding architectures (Gemma), also load the token embedding on CUDA
-                    // so the lm_head MatMul can use it as a QMatMul without CPU→GPU copy every decode step.
-                    if is_token_embd && tie_word_embeddings && !self.explicit_dequantize
-                        && (self.device.is_cpu() || on_device.contains(TIED_HEAD_KEY))
+                    if placed || (is_non_matmul && self.use_vram_embeddings && !self.explicit_dequantize) {
+                        to_device.push(name.clone());
+                    } else if let (false, true, Some(table)) =
+                        (self.explicit_dequantize, placement::is_lookup_table(name), HostTable::new(&map, name)?)
                     {
-                        if let Ok(qt_cuda) = model.tensor(&mut file, name, &self.device) {
-                            quantized_weights.insert("lm_head.weight".to_string(), qt_cuda);
-                        }
+                        self.host_tables.insert(hf_name, table);
+                    } else {
+                        to_host.push(name.clone());
                     }
+                }
+                // Uploads leave from this thread, in file order, while others
+                // read the file ahead of them and copy the host's share.
+                to_device.sort_by_key(|n| model.tensor_infos.get(n).map(|i| i.offset));
+                let device = self.device.clone();
+                let (uploaded, copied) = std::thread::scope(|s| {
+                    let ahead = s.spawn(|| map.read_ahead(&to_device));
+                    let host = s.spawn(|| map_parallel(to_host.len(), |i| map.tensor(&to_host[i], &Device::Cpu)));
+                    let uploaded: Result<Vec<_>> = to_device
+                        .iter()
+                        .map(|name| {
+                            map.tensor(name, &device).or_else(|e| {
+                                tracing::warn!("Failed to load tensor {name} on {device:?} ({e:#}); falling back to CPU");
+                                map.tensor(name, &Device::Cpu)
+                            })
+                        })
+                        .collect();
+                    let _ = ahead.join();
+                    (uploaded, host.join().unwrap_or_else(|_| Err(anyhow!("copying weights to host memory failed"))))
+                });
+                for (name, qt) in to_device.iter().zip(uploaded?).chain(to_host.iter().zip(copied?)) {
+                    quantized_weights.insert(map_gguf_name(name), qt);
+                }
+                map.release_pages();
+                // Tied-embedding architectures (Gemma): the head multiplies by
+                // the quantized table on the compute device.
+                if tie_word_embeddings
+                    && !self.explicit_dequantize
+                    && model.tensor_infos.contains_key("token_embd.weight")
+                    && (self.device.is_cpu() || on_device.contains(TIED_HEAD_KEY))
+                {
+                    quantized_weights.insert("lm_head.weight".to_string(), map.tensor("token_embd.weight", &self.device)?);
                 }
 
                 let has_vision_ir = self.custom_mmproj_path.as_ref().is_some_and(|p| {

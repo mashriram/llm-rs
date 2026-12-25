@@ -4,6 +4,21 @@ use super::super::*;
 use super::step::{RangeState, Step};
 
 impl CandleBackend {
+    /// `x [b, m, in]` times the linear weight `name`, in the form it is held.
+    fn project(&self, x: &Tensor, name: &str, local_cache: &mut HashMap<String, Tensor>) -> Result<Tensor> {
+        let quantized = if self.explicit_dequantize { None } else { self.qmatmul_cache.lock().get(name).cloned() };
+        let (b, m, k) = x.dims3()?;
+        let y = if let Some(q) = quantized {
+            crate::backends::moe::qmatmul_forward_any(&q, &x.to_dtype(DType::F32)?.reshape((b * m, k))?)?
+        } else {
+            let w = self.get_weight(name, local_cache)?.to_device(x.device())?;
+            let w_t = if self.pretransposed_matmul_weights.contains(name) { w } else { w.t()? };
+            x.to_dtype(w_t.dtype())?.reshape((b * m, k))?.matmul(&w_t)?
+        };
+        let n = y.dim(1)?;
+        Ok(y.reshape((b, m, n))?)
+    }
+
     pub(super) fn exec_ssm(
         &self,
         st: &Step<'_>,
@@ -54,28 +69,7 @@ impl CandleBackend {
                     },
                     &self.ssm_pool,
                     local_cache,
-                    |x, w_name, lc| {
-                        let qm_opt = if self.explicit_dequantize {
-                            None
-                        } else {
-                            self.qmatmul_cache.lock().get(w_name).cloned()
-                        };
-                        if let Some(qm) = qm_opt {
-                            let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
-                            let (b, m, k) = x_f32.dims3()?;
-                            let y = crate::backends::moe::qmatmul_forward_any(&qm, &x_f32.reshape((b * m, k))?)?;
-                            let n = y.dim(1)?;
-                            Ok(y.reshape((b, m, n))?)
-                        } else {
-                            let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
-                            let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
-                            let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
-                            let (b, m, k) = x_al.dims3()?;
-                            let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
-                            let n = y.dim(1)?;
-                            Ok(y.reshape((b, m, n))?)
-                        }
-                    },
+                    |x, w_name, lc| self.project(x, w_name, lc),
                     |w_name, lc| self.get_weight(w_name, lc),
                 )?;
                 ctx.insert(output.clone(), out);
@@ -166,28 +160,7 @@ impl CandleBackend {
                     },
                     &self.ssm_pool,
                     local_cache,
-                    |x, w_name, lc| {
-                        let qm_opt = if self.explicit_dequantize {
-                            None
-                        } else {
-                            self.qmatmul_cache.lock().get(w_name).cloned()
-                        };
-                        if let Some(qm) = qm_opt {
-                            let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x.clone() };
-                            let (b, m, k) = x_f32.dims3()?;
-                            let y = crate::backends::moe::qmatmul_forward_any(&qm, &x_f32.reshape((b * m, k))?)?;
-                            let n = y.dim(1)?;
-                            Ok(y.reshape((b, m, n))?)
-                        } else {
-                            let w = self.get_weight(w_name, lc)?.to_device(x.device())?;
-                            let x_al = if x.dtype() != w.dtype() { x.to_dtype(w.dtype())? } else { x.clone() };
-                            let w_t = if self.pretransposed_matmul_weights.contains(w_name) { w } else { w.t()? };
-                            let (b, m, k) = x_al.dims3()?;
-                            let y = x_al.reshape((b * m, k))?.matmul(&w_t)?;
-                            let n = y.dim(1)?;
-                            Ok(y.reshape((b, m, n))?)
-                        }
-                    },
+                    |x, w_name, lc| self.project(x, w_name, lc),
                     |w_name, lc| self.get_weight(w_name, lc),
                 )?;
                 ctx.insert(output.clone(), out);

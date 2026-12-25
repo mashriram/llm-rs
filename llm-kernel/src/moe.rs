@@ -240,10 +240,10 @@ pub enum ExpertMats<'a> {
 }
 
 /// Split a stacked `[E, out, in]` quantized tensor into `E` per-expert
-/// matrices on `qt`'s own device. Done once at load for experts the fused
-/// CUDA kernel cannot run (host-resident, Metal, unsupported formats), so the
-/// forward pass never re-slices or re-copies them.
-pub fn split_stacked_experts(qt: &QTensor) -> Result<Vec<QMatMul>> {
+/// matrices on `qt`'s own device, once at load, for experts the fused CUDA
+/// kernel cannot run (host-resident, Metal, unsupported formats). Host experts
+/// are views of `qt`, not copies.
+pub fn split_stacked_experts(qt: QTensor) -> Result<Vec<QMatMul>> {
     let (n_exp, n, k) = qt.shape().dims3()?;
     let dt = qt.dtype();
     let elems = n * k;
@@ -252,6 +252,10 @@ pub fn split_stacked_experts(qt: &QTensor) -> Result<Vec<QMatMul>> {
     }
     let bytes = elems / dt.block_size() * dt.type_size();
     let dev = qt.device();
+    if dev.is_cpu() {
+        let owner: std::sync::Arc<dyn crate::weight_view::Bytes> = std::sync::Arc::new(qt);
+        return (0..n_exp).map(|e| Ok(QMatMul::from_qtensor(crate::weight_view::tensor(&owner, e * bytes, dt, &[n, k])?)?)).collect();
+    }
     let raw = qt.data()?;
     if raw.len() < n_exp * bytes {
         return Err(anyhow!("split_stacked_experts: {} bytes < {n_exp} x {bytes}", raw.len()));
@@ -277,7 +281,7 @@ pub fn qmatmul_device(qm: &QMatMul) -> Device {
 pub fn qmatmul_forward_any(qm: &QMatMul, x: &Tensor) -> Result<Tensor> {
     let w_dev = qmatmul_device(qm);
     if let QMatMul::QTensor(qt) = qm {
-        if w_dev.is_cpu() && qt.rank() == 2 && crate::cpu_qgemv::supports(qt.dtype()) {
+        if w_dev.is_cpu() && qt.rank() == 2 && crate::cpu_qmat::preferred(qt.dtype()) {
             let (n, k) = qt.shape().dims2()?;
             let mut dims = x.dims().to_vec();
             if dims.last() != Some(&k) {
@@ -285,7 +289,7 @@ pub fn qmatmul_forward_any(qm: &QMatMul, x: &Tensor) -> Result<Tensor> {
             }
             let m = x.elem_count() / k;
             let xs: Vec<f32> = x.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-            let y = crate::cpu_qgemv::matmul_t(qt.dtype(), &qt.data()?, n, k, &xs, m)?;
+            let y = crate::cpu_qmat::matmul_t(qt.dtype(), &qt.data()?, n, k, &xs, m)?;
             if let Some(last) = dims.last_mut() {
                 *last = n;
             }
@@ -526,7 +530,7 @@ fn all_on_host(mats: [ExpertMats<'_>; 3]) -> bool {
         ExpertMats::Split(v) => {
             !v.is_empty()
                 && v.iter().all(|q| {
-                    matches!(q, QMatMul::QTensor(q) if q.device().is_cpu() && crate::cpu_experts::supports(q.dtype()))
+                    matches!(q, QMatMul::QTensor(q) if q.device().is_cpu() && crate::cpu_qmat::supports(q.dtype()))
                 })
         }
         ExpertMats::Stacked(_) => false,
@@ -964,6 +968,11 @@ mod tests {
         .unwrap()
     }
 
+    fn split(q: &QTensor) -> Vec<QMatMul> {
+        let copy = QStorage::from_data(q.data().unwrap(), &Device::Cpu, q.dtype()).unwrap();
+        split_stacked_experts(QTensor::new(copy, q.shape().clone()).unwrap()).unwrap()
+    }
+
     fn assert_close(got: &Tensor, want: &Tensor, what: &str) {
         let scale: f32 = want.abs().unwrap().max_all().unwrap().to_scalar().unwrap();
         let diff: f32 = (got - want).unwrap().abs().unwrap().max_all().unwrap().to_scalar().unwrap();
@@ -975,11 +984,7 @@ mod tests {
     fn packed_split_experts_match_reference_on_cpu() {
         for dt in [GgmlDType::Q8_0, GgmlDType::Q5_0, GgmlDType::Q4_1] {
             let c = packed_case(dt, 7);
-            let (gs, us, ds) = (
-                split_stacked_experts(&c.g).unwrap(),
-                split_stacked_experts(&c.u).unwrap(),
-                split_stacked_experts(&c.d).unwrap(),
-            );
+            let (gs, us, ds) = (split(&c.g), split(&c.u), split(&c.d));
             let mats = (ExpertMats::Split(&gs), ExpertMats::Split(&us), ExpertMats::Split(&ds));
             let got = run_case(&c, &Device::Cpu, mats, MoeExecOpts::default());
             assert_close(&got, &c.want, &format!("split {dt:?}"));
@@ -1001,11 +1006,7 @@ mod tests {
             let grouped = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1, host: HostPolicy::Tokens(1) });
             assert_close(&grouped, &c.want, &format!("grouped {dt:?}"));
             // Host-split experts driven from GPU activations (uploaded per use).
-            let (gs, us, ds) = (
-                split_stacked_experts(&c.g).unwrap(),
-                split_stacked_experts(&c.u).unwrap(),
-                split_stacked_experts(&c.d).unwrap(),
-            );
+            let (gs, us, ds) = (split(&c.g), split(&c.u), split(&c.d));
             let host = (ExpertMats::Split(&gs), ExpertMats::Split(&us), ExpertMats::Split(&ds));
             let measured = HostPolicy::Measured { cpu_s: 1.0, upload_s: 1e-9 };
             for host_policy in [HostPolicy::Tokens(1), HostPolicy::Tokens(1000), measured] {

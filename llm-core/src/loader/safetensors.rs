@@ -187,4 +187,5 @@ pub fn is_media_tower_tensor(name: &str) -> bool {
     ];
     PARTS.iter().any(|p| name.starts_with(p) || name.contains(&format!(".{p}")))
         || name.starts_with("visual.")
+        || name.contains(".visual.")
 }

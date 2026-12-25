@@ -2,7 +2,13 @@
 //! safetensors (dense, AWQ/GPTQ/bnb/MLX/FP8/microscaling) -> weight maps.
 
 use super::super::*;
+use super::hf_quant::Format;
 use super::{placement, LoadedTensors};
+use crate::loader::compressed_tensors::CompressedTensorsFormat;
+use crate::loader::gguf_map::{load_threads, map_parallel};
+use crate::loader::st_map::SafetensorsMap;
+use candle_core::quantized::QTensor;
+use llm_kernel::group_q4::{GroupQ4, PackedCodes};
 
 impl CandleBackend {
     /// Model metadata and tensors from the HF model directory (or file) at `path`.
@@ -117,6 +123,7 @@ impl CandleBackend {
                         }
                     }
                 }
+                sf_files.sort();
                 if sf_files.is_empty() {
                     return Err(anyhow!("No safetensors files found in {:?}", path));
                 }
@@ -168,12 +175,6 @@ impl CandleBackend {
                     None
                 };
 
-                // Load all SafeTensors tensors to CPU memory first, at their
-                // native dtype (NOT cast to compute_dtype yet: AWQ/GPTQ pack
-                // weights as I32, and a raw numeric cast of packed integer bit
-                // patterns to F16/F32 would silently produce meaningless values
-                // instead of a dequantization - exactly the kind of silent
-                // wrong-output failure this project's rules forbid).
                 let ct_quant: Option<crate::loader::compressed_tensors::CompressedTensorsFormat> =
                     if packed_quant.is_none() && mlx_quant.is_none() {
                         match &config_value {
@@ -237,476 +238,52 @@ impl CandleBackend {
                     }
                 }
 
-                let mut raw_tensors: HashMap<String, Tensor> = HashMap::new();
-                for sf_file in sf_files {
-                    let loaded = if ct_quant.is_some() || ms_quant.is_some() {
-                        crate::loader::compressed_tensors::load_safetensors_supporting_fp8(&sf_file)?
-                    } else {
-                        // Text model only: multimodal towers are loaded by their
-                        // own encoders, so never materialize them here.
-                        crate::loader::safetensors::load_filtered(&sf_file, &Device::Cpu, |n| {
-                            !crate::loader::safetensors::is_media_tower_tensor(n)
-                        })?
-                    };
-                    for (name, tensor) in loaded {
-                        raw_tensors.insert(name, tensor);
-                    }
-                }
-
                 let will_use_aten_ir = model_dir.join("graph.ir.json").exists()
                     || matches!(
                         std::env::var("LLM_USE_ATEN_IR").as_deref(),
                         Ok("1") | Ok("true") | Ok("yes")
                     );
-
-                if !will_use_aten_ir && raw_tensors.keys().any(|k| k.starts_with("model.language_model.")) {
-                    let renamed: Vec<(String, String)> = raw_tensors.keys()
-                        .filter(|k| k.starts_with("model.language_model."))
-                        .map(|k| (k.clone(), format!("model.{}", k.strip_prefix("model.language_model.").unwrap())))
-                        .collect();
-                    for (old_name, new_name) in renamed {
-                        if let Some(t) = raw_tensors.remove(&old_name) {
-                            raw_tensors.insert(new_name, t);
-                        }
-                    }
-                }
-
-                // Some real multimodal-wrapped checkpoints (confirmed against
-                // `mlx-community/gemma-4-e2b-it-4bit`'s own safetensors header)
-                // nest the ENTIRE text decoder under a `language_model.` prefix
-                // (`language_model.model.embed_tokens.weight`,
-                // `language_model.model.layers.0...`, `language_model.lm_head.
-                // weight`) alongside sibling `vision_tower.*`/`audio_tower.*`
-                // trees for the multimodal encoders - a different convention
-                // from the flat `model.layers.N...` layout the rest of this
-                // loading path (and `scan_tensors`/`build_graph`) expect. Without
-                // stripping it, every LLM tensor lookup fails with "Weight
-                // 'model.embed_tokens.weight' not found" even though the data is
-              // right there under a different name. `vision_tower.`/
-                // `audio_tower.` tensors are untouched here - `VisionEncoder`/
-                // `AudioEncoder` already load and filter them independently by
-                // their own prefix conventions (confirmed working against this
-                // same checkpoint).
-                if !will_use_aten_ir && raw_tensors.keys().any(|k| k.starts_with("language_model.")) {
-                    let renamed: Vec<(String, String)> = raw_tensors.keys()
-                        .filter(|k| k.starts_with("language_model."))
-                        .map(|k| (k.clone(), k.strip_prefix("language_model.").unwrap().to_string()))
-                        .collect();
-                    for (old_name, new_name) in renamed {
-                        if let Some(t) = raw_tensors.remove(&old_name) {
-                            raw_tensors.insert(new_name, t);
-                        }
-                    }
+                // Text model only: multimodal towers are loaded by their own
+                // encoders, and multi-token-prediction heads are not run.
+                let mut map = SafetensorsMap::open(&sf_files, |n| {
+                    !crate::loader::safetensors::is_media_tower_tensor(n) && (will_use_aten_ir || !n.starts_with("mtp."))
+                })?;
+                if !will_use_aten_ir {
+                    // Multimodal checkpoints nest the text decoder one level
+                    // down, in one of two places.
+                    map.replace_prefix("model.language_model.", "model.");
+                    map.replace_prefix("language_model.", "");
                 }
 
                 // Tensor parallel: decide this rank's weight split from the
                 // checkpoint's tensor roles before anything is placed.
-                self.tp_plan = self.make_tp_plan(raw_tensors.keys().cloned().collect(), meta.n_heads, meta.n_kv_heads)?;
+                self.tp_plan = self.make_tp_plan(map.names().cloned().collect(), meta.n_heads, meta.n_kv_heads)?;
 
-                let mut cpu_tensors = HashMap::new();
-                let mut packed_qmatmul_bytes = 0u64;
-                // Reserve 35% of gpu_cache_budget for non-quantized weights (e.g.
-                // linear_attn, tied lm_head), multimodal encoders, KV cache, and
-                // forward-pass activations so hybrid GPU+CPU offload never OOMs.
-                let gpu_budget = (self.gpu_cache_budget * 65) / 100;
-                // Helper: pack a single dequantized linear layer straight into compact
-                // `QMatMul` (`Q4_0` for 4-bit formats, `Q8_0` for FP8/8-bit), placing it
-                // on `self.device` while within `gpu_budget` and spilling cleanly to CPU
-                // `QMatMul` once VRAM budget is reached so loading NEVER OOMs.
-                let pack_or_dense = |key: String,
-                                     deq: Tensor,
-                                     ggml_dtype: candle_core::quantized::GgmlDType,
-                                     packed_qmatmuls: &mut HashMap<String, candle_core::quantized::QMatMul>,
-                                     packed_bytes: &mut u64,
-                                     cpu_tensors: &mut HashMap<String, Tensor>,
-                                     dev: &Device,
-                                     compute_dtype: DType|
-                 -> Result<()> {
-                    if !self.explicit_dequantize {
-                        // Packed here, so shard here; the dense fallback below
-                        // is sharded with the other host tensors.
-                        let deq_full = deq.clone();
-                        let deq = match self.tp_plan.as_ref() {
-                            Some(p) => p.shard_dense(&key, &deq)?.unwrap_or(deq),
-                            None => deq,
-                        };
-                        let est = match ggml_dtype {
-                            candle_core::quantized::GgmlDType::Q4_0 => (deq.elem_count() as u64 * 18) / 32,
-                            candle_core::quantized::GgmlDType::Q8_0 => (deq.elem_count() as u64 * 34) / 32,
-                            _ => deq.elem_count() as u64,
-                        };
-                        if dev.is_cpu() || (*packed_bytes + est <= gpu_budget) {
-                            if let Some((qm, actual_bytes)) = crate::backends::linear::pack_dense_to_qmatmul(&deq, ggml_dtype, dev)? {
-                                if !dev.is_cpu() {
-                                    *packed_bytes += actual_bytes;
-                                }
-                                packed_qmatmuls.insert(key, qm);
-                                return Ok(());
-                            }
-                        }
-                        cpu_tensors.insert(key, deq_full.to_dtype(compute_dtype)?);
-                        return Ok(());
-                    }
-                    cpu_tensors.insert(key, deq.to_dtype(compute_dtype)?);
-                    Ok(())
-                };
-
-                // Keeps a 4-bit layer's own codes and scales where a kernel
-                // takes them. Everything else is repacked by `pack_or_dense`.
-                let group_kernel = !self.explicit_dequantize
-                    && self.tp_plan.is_none()
-                    && llm_kernel::group_q4::has_kernel(&self.device);
-                let mut keep_codes = |base: &str, w: llm_kernel::group_q4::GroupCodes, bytes: &mut u64| -> Result<bool> {
-                    if !w.fits(&self.device) || *bytes + w.packed_bytes() as u64 > gpu_budget {
-                        return Ok(false);
-                    }
-                    *bytes += w.packed_bytes() as u64;
-                    group_q4.insert(format!("{base}.weight"), llm_kernel::group_q4::GroupQ4::pack(&w, &self.device)?);
-                    Ok(true)
-                };
-
-                if let Some((method, group_size)) = packed_quant {
-                    let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
-                    for name in raw_tensors.keys() {
-                        let comp = if method == "awq" {
-                            crate::loader::awq::awq_component(name)
-                        } else {
-                            crate::loader::gptq::gptq_component(name)
-                        };
-                        if let Some((base, _)) = comp {
-                            bases.insert(base.to_string());
-                        }
-                    }
-                    for base in &bases {
-                        let qweight = raw_tensors.get(&format!("{base}.qweight"))
-                            .ok_or_else(|| anyhow!("{method}: missing {base}.qweight"))?;
-                        let qzeros = raw_tensors.get(&format!("{base}.qzeros"))
-                            .ok_or_else(|| anyhow!("{method}: missing {base}.qzeros"))?;
-                        let scales = raw_tensors.get(&format!("{base}.scales"))
-                            .ok_or_else(|| anyhow!("{method}: missing {base}.scales"))?;
-                        let g_idx = raw_tensors.get(&format!("{base}.g_idx"));
-                        if group_kernel {
-                            let codes = if method == "awq" {
-                                Some(crate::loader::awq::awq_group_codes(qweight, qzeros, scales, group_size)?)
-                            } else {
-                                crate::loader::gptq::gptq_group_codes(qweight, qzeros, scales, g_idx, group_size)?
-                            };
-                            if let Some(c) = codes {
-                                if keep_codes(base, c, &mut packed_qmatmul_bytes)? {
-                                    continue;
-                                }
-                            }
-                        }
-                        let dequantized = if method == "awq" {
-                            crate::loader::awq::dequantize_awq_linear(qweight, qzeros, scales, group_size, &Device::Cpu)?
-                        } else {
-                            crate::loader::gptq::dequantize_gptq_linear(qweight, qzeros, scales, g_idx, group_size, &Device::Cpu)?
-                        };
-                        pack_or_dense(
-                            format!("{base}.weight"),
-                            dequantized,
-                            candle_core::quantized::GgmlDType::Q4_0,
-                            packed_qmatmuls,
-                            &mut packed_qmatmul_bytes,
-                            &mut cpu_tensors,
-                            &self.device,
-                            self.compute_dtype,
-                        )?;
-                    }
-                    for (name, tensor) in raw_tensors {
-                        let comp = if method == "awq" {
-                            crate::loader::awq::awq_component(&name)
-                        } else {
-                            crate::loader::gptq::gptq_component(&name)
-                        };
-                        if comp.is_none() {
-                            cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                        }
-                    }
-                    tracing::info!(
-                        "Loaded {} {method} linear layer(s) into compact Q4_0 QMatMul on {:?}.",
-                        bases.len(), self.device
-                    );
-                } else if let Some(mlx_cfg) = mlx_quant {
-                    let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
-                    for name in raw_tensors.keys() {
-                        if let Some((base, "weight")) = crate::loader::mlx::mlx_component(name) {
-                            let is_packed = raw_tensors.get(name).map(|t| t.dtype() == DType::U32).unwrap_or(false);
-                            let has_scales = raw_tensors.contains_key(&format!("{base}.scales"));
-                            let has_biases = raw_tensors.contains_key(&format!("{base}.biases"));
-                            if is_packed && has_scales && has_biases {
-                                bases.insert(base.to_string());
-                            }
-                        }
-                    }
-                    let target_ggml = if mlx_cfg.bits >= 8 {
-                        candle_core::quantized::GgmlDType::Q8_0
-                    } else {
-                        candle_core::quantized::GgmlDType::Q4_0
-                    };
-                    for base in &bases {
-                        let weight = raw_tensors.get(&format!("{base}.weight"))
-                            .ok_or_else(|| anyhow!("mlx: missing {base}.weight"))?;
-                        let scales = raw_tensors.get(&format!("{base}.scales"))
-                            .ok_or_else(|| anyhow!("mlx: missing {base}.scales"))?;
-                        let biases = raw_tensors.get(&format!("{base}.biases"))
-                            .ok_or_else(|| anyhow!("mlx: missing {base}.biases"))?;
-                        if group_kernel && mlx_cfg.bits == 4 {
-                            let codes = crate::loader::mlx::mlx_group_codes(weight, scales, biases, mlx_cfg.group_size)?;
-                            if keep_codes(base, codes, &mut packed_qmatmul_bytes)? {
-                                continue;
-                            }
-                        }
-                        let dequantized = crate::loader::mlx::dequantize_mlx_linear(
-                            weight, scales, biases, mlx_cfg.group_size, mlx_cfg.bits, &Device::Cpu,
-                        )?;
-                        pack_or_dense(
-                            format!("{base}.weight"),
-                            dequantized,
-                            target_ggml,
-                            packed_qmatmuls,
-                            &mut packed_qmatmul_bytes,
-                            &mut cpu_tensors,
-                            &self.device,
-                            self.compute_dtype,
-                        )?;
-                    }
-                    for (name, tensor) in raw_tensors {
-                        let belongs_to_dequantized_base = crate::loader::mlx::mlx_component(&name)
-                            .map(|(base, _kind)| bases.contains(base))
-                            .unwrap_or(false);
-                        if !belongs_to_dequantized_base {
-                            cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                        }
-                    }
-                    tracing::info!(
-                        "Loaded {} MLX {}-bit linear layer(s) (group_size={}) into compact {:?} QMatMul on {:?}.",
-                        bases.len(), mlx_cfg.bits, mlx_cfg.group_size, target_ggml, self.device
-                    );
-                } else if let Some(ct_fmt) = ct_quant {
-                    use crate::loader::compressed_tensors::{
-                        CompressedTensorsFormat, dequantize_fp8_linear, dequantize_pack_quantized_linear,
-                        pack_quantized_group_codes,
-                    };
-                    match ct_fmt {
-                        CompressedTensorsFormat::Fp8 => {
-                            let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
-                            for name in raw_tensors.keys() {
-                                if let Some(base) = name.strip_suffix(".weight_scale") {
-                                    if raw_tensors.contains_key(&format!("{base}.weight")) {
-                                        bases.insert(base.to_string());
-                                    }
-                                }
-                            }
-                            for base in &bases {
-                                let w = raw_tensors.get(&format!("{base}.weight"))
-                                    .ok_or_else(|| anyhow!("compressed-tensors fp8: missing {base}.weight"))?;
-                                let s = raw_tensors.get(&format!("{base}.weight_scale"))
-                                    .ok_or_else(|| anyhow!("compressed-tensors fp8: missing {base}.weight_scale"))?;
-                                let deq = dequantize_fp8_linear(w, s, &Device::Cpu)?;
-                                pack_or_dense(
-                                    format!("{base}.weight"),
-                                    deq,
-                                    candle_core::quantized::GgmlDType::Q8_0,
-                                    packed_qmatmuls,
-                                    &mut packed_qmatmul_bytes,
-                                    &mut cpu_tensors,
-                                    &self.device,
-                                    self.compute_dtype,
-                                )?;
-                            }
-                            for (name, tensor) in raw_tensors {
-                                let handled = name.strip_suffix(".weight").map(|b| bases.contains(b)).unwrap_or(false)
-                                    || name.strip_suffix(".weight_scale").map(|b| bases.contains(b)).unwrap_or(false)
-                                    || name.starts_with("model.visual.")
-                                    || name.starts_with("mtp.");
-                                if !handled {
-                                    cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                                }
-                            }
-                            tracing::info!(
-                                "Loaded {} compressed-tensors FP8 linear layer(s) into compact Q8_0 QMatMul on {:?}.",
-                                bases.len(), self.device
-                            );
-                        }
+                let format = if let Some((method, group)) = packed_quant {
+                    Some(if method == "awq" { Format::Awq { group } } else { Format::Gptq { group } })
+                } else if let Some(c) = mlx_quant {
+                    Some(Format::Mlx(c))
+                } else if let Some(f) = ct_quant {
+                    Some(match f {
+                        CompressedTensorsFormat::Fp8 => Format::Fp8,
                         CompressedTensorsFormat::PackQuantized { bits, group_size, symmetric } => {
-                            let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
-                            for name in raw_tensors.keys() {
-                                if let Some(base) = name.strip_suffix(".weight_packed") {
-                                    if raw_tensors.contains_key(&format!("{base}.weight_scale")) {
-                                        bases.insert(base.to_string());
-                                    }
-                                }
-                            }
-                            let target_ggml = if bits >= 8 {
-                                candle_core::quantized::GgmlDType::Q8_0
-                            } else {
-                                candle_core::quantized::GgmlDType::Q4_0
-                            };
-                            for base in &bases {
-                                let wp = raw_tensors.get(&format!("{base}.weight_packed"))
-                                    .ok_or_else(|| anyhow!("compressed-tensors w4a16: missing {base}.weight_packed"))?;
-                                let ws = raw_tensors.get(&format!("{base}.weight_scale"))
-                                    .ok_or_else(|| anyhow!("compressed-tensors w4a16: missing {base}.weight_scale"))?;
-                                let wzp = raw_tensors.get(&format!("{base}.weight_zero_point"));
-                                let wsh = raw_tensors.get(&format!("{base}.weight_shape"));
-                                if group_kernel && bits == 4 {
-                                    let codes = pack_quantized_group_codes(wp, ws, wzp, wsh, group_size, symmetric)?;
-                                    if let Some(c) = codes {
-                                        if keep_codes(base, c, &mut packed_qmatmul_bytes)? {
-                                            continue;
-                                        }
-                                    }
-                                }
-                                let deq = dequantize_pack_quantized_linear(
-                                    wp, ws, wzp, wsh, bits, group_size, symmetric, &Device::Cpu,
-                                )?;
-                                pack_or_dense(
-                                    format!("{base}.weight"),
-                                    deq,
-                                    target_ggml,
-                                    packed_qmatmuls,
-                                    &mut packed_qmatmul_bytes,
-                                    &mut cpu_tensors,
-                                    &self.device,
-                                    self.compute_dtype,
-                                )?;
-                            }
-                            for (name, tensor) in raw_tensors {
-                                let handled = name.strip_suffix(".weight_packed").map(|b| bases.contains(b)).unwrap_or(false)
-                                    || name.strip_suffix(".weight_scale").map(|b| bases.contains(b)).unwrap_or(false)
-                                    || name.strip_suffix(".weight_zero_point").map(|b| bases.contains(b)).unwrap_or(false)
-                                    || name.strip_suffix(".weight_shape").map(|b| bases.contains(b)).unwrap_or(false)
-                                    || name.starts_with("model.visual.")
-                                    || name.starts_with("mtp.");
-                                if !handled {
-                                    cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                                }
-                            }
-                            tracing::info!(
-                                "Loaded {} compressed-tensors W{}A16 (group_size={}) linear layer(s) into compact {:?} QMatMul on {:?}.",
-                                bases.len(), bits, group_size, target_ggml, self.device
-                            );
+                            Format::Packed { bits, group: group_size, symmetric }
                         }
-                    }
-                } else if let Some(bnb_cfg) = bnb_quant {
-                    let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
-                    for name in raw_tensors.keys() {
-                        if let Some(base) = name.strip_suffix(".weight.absmax") {
-                            if raw_tensors.contains_key(&format!("{base}.weight")) {
-                                bases.insert(base.to_string());
-                            }
-                        }
-                    }
-                    for base in &bases {
-                        let w_u8 = raw_tensors.get(&format!("{base}.weight"))
-                            .ok_or_else(|| anyhow!("bnb: missing {base}.weight"))?;
-                        let absmax = raw_tensors.get(&format!("{base}.weight.absmax"))
-                            .ok_or_else(|| anyhow!("bnb: missing {base}.weight.absmax"))?;
-                        let qmap = raw_tensors.get(&format!("{base}.weight.quant_map"));
-                        let qs = raw_tensors.get(&format!("{base}.weight.quant_state.bitsandbytes__nf4"))
-                            .or_else(|| raw_tensors.get(&format!("{base}.weight.quant_state.bitsandbytes__fp4")));
-                        let n_abs = raw_tensors.get(&format!("{base}.weight.nested_absmax"));
-                        let n_map = raw_tensors.get(&format!("{base}.weight.nested_quant_map"));
-                        let deq = crate::loader::bnb::dequantize_bnb_4bit_linear(
-                            w_u8, absmax, qmap, qs, n_abs, n_map, bnb_cfg.is_nf4, bnb_cfg.default_blocksize, &Device::Cpu,
-                        )?;
-                        pack_or_dense(
-                            format!("{base}.weight"),
-                            deq,
-                            candle_core::quantized::GgmlDType::Q4_0,
-                            packed_qmatmuls,
-                            &mut packed_qmatmul_bytes,
-                            &mut cpu_tensors,
-                            &self.device,
-                            self.compute_dtype,
-                        )?;
-                    }
-                    for (name, tensor) in raw_tensors {
-                        let is_bnb_meta = bases.iter().any(|b| {
-                            name == format!("{b}.weight") || name.starts_with(&format!("{b}.weight."))
-                        });
-                        if !is_bnb_meta {
-                            cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                        }
-                    }
-                    tracing::info!(
-                        "Loaded {} bitsandbytes 4-bit linear layer(s) into compact Q4_0 QMatMul on {:?}.",
-                        bases.len(), self.device
-                    );
-                } else if let Some(ms_fmt) = ms_quant {
-                    use crate::loader::microscaling::{
-                        MicroscalingFormat, dequantize_nvfp4_linear, dequantize_mxfp4_linear,
-                        dequantize_mxfp8_linear, dequantize_ternary_linear,
-                    };
-                    let target_ggml = match ms_fmt {
-                        MicroscalingFormat::MxFp8 { .. } => candle_core::quantized::GgmlDType::Q8_0,
-                        _ => candle_core::quantized::GgmlDType::Q4_0,
-                    };
-                    let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
-                    for name in raw_tensors.keys() {
-                        if let Some(base) = name.strip_suffix(".weight_scale") {
-                            if raw_tensors.contains_key(&format!("{base}.weight")) {
-                                bases.insert(base.to_string());
-                            }
-                        } else if matches!(ms_fmt, MicroscalingFormat::Ternary) {
-                            if let Some(base) = name.strip_suffix(".weight") {
-                                if raw_tensors.get(name).map(|t| t.dtype() == DType::U8 && t.rank() == 2).unwrap_or(false) {
-                                    bases.insert(base.to_string());
-                                }
-                            }
-                        }
-                    }
-                    for base in &bases {
-                        let w = raw_tensors.get(&format!("{base}.weight"))
-                            .ok_or_else(|| anyhow!("microscaling: missing {base}.weight"))?;
-                        let ws = raw_tensors.get(&format!("{base}.weight_scale"));
-                        let ws2 = raw_tensors.get(&format!("{base}.weight_scale_2"));
-                        let deq = match ms_fmt {
-                            MicroscalingFormat::NvFp4 { block_size } => {
-                                let s = ws.ok_or_else(|| anyhow!("nvfp4: missing {base}.weight_scale"))?;
-                                dequantize_nvfp4_linear(w, s, ws2, block_size, &Device::Cpu)?
-                            }
-                            MicroscalingFormat::MxFp4 { block_size } => {
-                                let s = ws.ok_or_else(|| anyhow!("mxfp4: missing {base}.weight_scale"))?;
-                                dequantize_mxfp4_linear(w, s, block_size, &Device::Cpu)?
-                            }
-                            MicroscalingFormat::MxFp8 { block_size } => {
-                                let s = ws.ok_or_else(|| anyhow!("mxfp8: missing {base}.weight_scale"))?;
-                                dequantize_mxfp8_linear(w, s, block_size, &Device::Cpu)?
-                            }
-                            MicroscalingFormat::Ternary => {
-                                dequantize_ternary_linear(w, ws, &Device::Cpu)?
-                            }
-                        };
-                        pack_or_dense(
-                            format!("{base}.weight"),
-                            deq,
-                            target_ggml,
-                            packed_qmatmuls,
-                            &mut packed_qmatmul_bytes,
-                            &mut cpu_tensors,
-                            &self.device,
-                            self.compute_dtype,
-                        )?;
-                    }
-                    for (name, tensor) in raw_tensors {
-                        let handled = name.strip_suffix(".weight").map(|b| bases.contains(b)).unwrap_or(false)
-                            || name.strip_suffix(".weight_scale").map(|b| bases.contains(b)).unwrap_or(false)
-                            || name.strip_suffix(".weight_scale_2").map(|b| bases.contains(b)).unwrap_or(false);
-                        if !handled {
-                            cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                        }
-                    }
-                    tracing::info!(
-                        "Loaded {} {:?} linear layer(s) into compact {:?} QMatMul on {:?}.",
-                        bases.len(), ms_fmt, target_ggml, self.device
-                    );
+                    })
+                } else if let Some(c) = bnb_quant {
+                    Some(Format::Bnb(c))
                 } else {
-                    for (name, tensor) in raw_tensors {
-                        cpu_tensors.insert(name, tensor.to_dtype(self.compute_dtype)?);
-                    }
-                }
+                    ms_quant.map(Format::Micro)
+                };
+                let (layers, plain) = match &format {
+                    Some(f) => f.split(&map),
+                    None => (Vec::new(), map.names().cloned().collect()),
+                };
+                let mut cpu_tensors: HashMap<String, Tensor> = HashMap::new();
+                let packed_bytes = match &format {
+                    Some(f) => self.load_quantized_layers(f, &map, &layers, packed_qmatmuls, group_q4, &mut cpu_tensors)?,
+                    None => 0,
+                };
 
                 // Weight-driven zero-centered RMSNorm detection (model-agnostic: works
                 // for Gemma 2/3, Qwen 3.5, and any future HF architecture that stores
@@ -736,55 +313,9 @@ impl CandleBackend {
                         .iter()
                         .any(|t| crate::model::norm_conventions::ONE_PLUS_WEIGHT_NORM_MODEL_TYPES.contains(&t.as_str()));
                 if zero_centered_norms {
-                    tracing::info!("Detected zero-centered RMSNorm weights from layer 0 stats; baking +1.0 offset once at load time.");
-                    for (name, tensor) in cpu_tensors.iter_mut() {
-                        if name.contains("norm")
-                            && !name.contains("linear_attn.norm")
-                            && name.ends_with(".weight")
-                            && tensor.rank() == 1
-                        {
-                            *tensor = tensor.affine(1.0, 1.0)?;
-                        }
-                    }
+                    tracing::info!("This model type stores RMSNorm weights minus one; adding it back at load.");
                 }
-
-                if let Some(plan) = self.tp_plan.as_ref() {
-                    for (name, tensor) in cpu_tensors.iter_mut() {
-                        if let Some(shard) = plan.shard_dense(name, tensor)? {
-                            *tensor = shard;
-                        }
-                    }
-                }
-
-                // Budgeted placement (see `placement.rs`): ranked, deterministic.
-                let candidates: Vec<placement::Candidate> = cpu_tensors
-                    .iter()
-                    .map(|(name, t)| placement::Candidate {
-                        rank: placement::hf_rank(name, t.rank()),
-                        name: name.clone(),
-                        bytes: (t.elem_count() * t.dtype().size_in_bytes()) as u64,
-                    })
-                    .collect();
-                let plan = placement::plan(candidates, self.gpu_cache_budget.saturating_sub(packed_qmatmul_bytes));
-                for (name, t) in cpu_tensors.drain() {
-                    if !plan.on_device.contains(&name) {
-                        weights.insert(name, t);
-                        continue;
-                    }
-                    let bytes = (t.elem_count() * t.dtype().size_in_bytes()) as u64;
-                    match t.to_device(&self.device) {
-                        Ok(gpu_t) => {
-                            weights.insert(name, gpu_t);
-                            self.gpu_cache_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            // Not silent: a failed upload (usually VRAM exhaustion)
-                            // leaves this tensor host-resident, correct but slow.
-                            tracing::warn!("weight {name}: GPU upload failed ({e}); keeping it in host RAM (slow path)");
-                            weights.insert(name, t);
-                        }
-                    }
-                }
+                self.load_plain_tensors(&map, plain, cpu_tensors, zero_centered_norms, packed_bytes, weights)?;
 
                 meta.weight_dtype = WeightDtype::F16;
                 // Defaults for safetensors path - try to read tokenizer_config.json for chat_template
@@ -821,5 +352,165 @@ impl CandleBackend {
                 meta
         };
         Ok(meta)
+    }
+
+    /// Loads the layers of a pre-quantized checkpoint a few at a time: decoded
+    /// on several threads, uploaded in layer order, then dropped, so host
+    /// memory holds one batch and never the whole model. Layers that end up
+    /// dense go to `dense`. Returns the bytes placed on the device.
+    fn load_quantized_layers(
+        &self,
+        format: &Format,
+        map: &SafetensorsMap,
+        layers: &[String],
+        packed: &mut HashMap<String, QMatMul>,
+        group_q4: &mut HashMap<String, GroupQ4>,
+        dense: &mut HashMap<String, Tensor>,
+    ) -> Result<u64> {
+        enum Host {
+            Codes(PackedCodes),
+            Blocks(QTensor),
+            Dense(Tensor),
+        }
+        // Dense weights, media encoders, the KV cache and activations need the
+        // other 35%.
+        let budget = self.gpu_cache_budget / 100 * 65;
+        let on_device = !self.device.is_cpu();
+        let blocks = format.blocks();
+        let own_codes = !self.explicit_dequantize && self.tp_plan.is_none() && llm_kernel::group_q4::has_kernel(&self.device);
+        let decode = |base: &str, own_codes: bool| -> Result<Host> {
+            if own_codes {
+                if let Some(c) = format.codes(map, base)?.filter(|c| c.fits(&self.device)) {
+                    return Ok(Host::Codes(PackedCodes::new(&c)?));
+                }
+            }
+            let w = format.dense(map, base)?;
+            if !self.explicit_dequantize {
+                let shard = match &self.tp_plan {
+                    Some(p) => p.shard_dense(&format!("{base}.weight"), &w)?,
+                    None => None,
+                };
+                if let Some(q) = llm_kernel::linear::quantize_dense(shard.as_ref().unwrap_or(&w), blocks)? {
+                    return Ok(Host::Blocks(q));
+                }
+            }
+            Ok(Host::Dense(w.to_dtype(self.compute_dtype)?))
+        };
+
+        let (mut used, mut kept, mut in_blocks) = (0u64, 0, 0);
+        // Layers whose own codes do not fit any more, for a second pass.
+        let mut later: Vec<&String> = Vec::new();
+        let batch = 2 * load_threads();
+        for (own_codes, layers) in [(own_codes, layers.iter().collect::<Vec<_>>()), (false, Vec::new())] {
+            let layers = if layers.is_empty() { std::mem::take(&mut later) } else { layers };
+            for chunk in layers.chunks(batch) {
+                let decoded = map_parallel(chunk.len(), |i| decode(chunk[i], own_codes).with_context(|| format!("layer {}", chunk[i])))?;
+                for (base, host) in chunk.iter().zip(decoded) {
+                    let name = format!("{base}.weight");
+                    match host {
+                        Host::Codes(c) if used + c.size_in_bytes() as u64 > budget => later.push(base),
+                        Host::Codes(c) => {
+                            used += c.size_in_bytes() as u64;
+                            kept += 1;
+                            group_q4.insert(name, c.upload(&self.device)?);
+                        }
+                        Host::Blocks(q) if on_device && used + q.storage_size_in_bytes() as u64 > budget => {
+                            // The dense path shards it with the other host tensors.
+                            dense.insert(name, format.dense(map, base)?.to_dtype(self.compute_dtype)?);
+                        }
+                        Host::Blocks(q) => {
+                            if on_device {
+                                used += q.storage_size_in_bytes() as u64;
+                            }
+                            let q = llm_kernel::linear::to_device(q, &self.device)?;
+                            in_blocks += 1;
+                            packed.insert(name, QMatMul::from_qtensor(q)?);
+                        }
+                        Host::Dense(t) => {
+                            dense.insert(name, t);
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "  [weights] {}: {kept} layers run as stored, {in_blocks} as {blocks:?}, {} dense",
+            format.label(),
+            layers.len() - kept - in_blocks
+        );
+        Ok(used)
+    }
+
+    /// Places the dense tensors under the budget that is left (see
+    /// `placement.rs`), decided from their shapes before any is read.
+    fn load_plain_tensors(
+        &self,
+        map: &SafetensorsMap,
+        names: Vec<String>,
+        mut decoded: HashMap<String, Tensor>,
+        zero_centered_norms: bool,
+        used: u64,
+        weights: &mut HashMap<String, Tensor>,
+    ) -> Result<()> {
+        let all: Vec<String> = names.into_iter().filter(|n| !decoded.contains_key(n)).chain(decoded.keys().cloned()).collect();
+        let mut candidates = Vec::with_capacity(all.len());
+        for name in &all {
+            let shape = decoded.get(name).map(|t| t.dims()).or_else(|| map.shape(name)).unwrap_or(&[]);
+            let elems = match &self.tp_plan {
+                Some(p) => p.shard_elems(name, shape)?,
+                None => shape.iter().product(),
+            };
+            candidates.push(placement::Candidate {
+                rank: placement::hf_rank(name, shape.len()),
+                name: name.clone(),
+                bytes: (elems * self.compute_dtype.size_in_bytes()) as u64,
+            });
+        }
+        let plan = placement::plan(candidates, self.gpu_cache_budget.saturating_sub(used));
+        let finish = |name: &str, t: Tensor| -> Result<Tensor> {
+            let mut t = t.to_dtype(self.compute_dtype)?;
+            if zero_centered_norms
+                && name.contains("norm")
+                && !name.contains("linear_attn.norm")
+                && name.ends_with(".weight")
+                && t.rank() == 1
+            {
+                t = t.affine(1.0, 1.0)?;
+            }
+            match &self.tp_plan {
+                Some(p) => Ok(p.shard_dense(name, &t)?.unwrap_or(t)),
+                None => Ok(t),
+            }
+        };
+        for chunk in all.chunks(2 * load_threads()) {
+            let given: Vec<Option<Tensor>> = chunk.iter().map(|n| decoded.remove(n)).collect();
+            let host = map_parallel(chunk.len(), |i| {
+                let t = match &given[i] {
+                    Some(t) => t.clone(),
+                    None => map.tensor(&chunk[i])?,
+                };
+                finish(&chunk[i], t)
+            })?;
+            for (name, t) in chunk.iter().zip(host) {
+                if !plan.on_device.contains(name) {
+                    weights.insert(name.clone(), t);
+                    continue;
+                }
+                match t.to_device(&self.device) {
+                    Ok(d) => {
+                        let bytes = (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+                        weights.insert(name.clone(), d);
+                        self.gpu_cache_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        // Not silent: a failed upload (usually VRAM exhaustion)
+                        // leaves this tensor host-resident, correct but slow.
+                        tracing::warn!("weight {name}: GPU upload failed ({e}); keeping it in host RAM (slow path)");
+                        weights.insert(name.clone(), t);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

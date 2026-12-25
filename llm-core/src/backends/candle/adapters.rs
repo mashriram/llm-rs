@@ -157,6 +157,9 @@ impl CandleBackend {
         if let Some(q) = self.quantized_weights.get(name) {
             return Ok(q.shape().dims2()?);
         }
+        if let Some(t) = self.host_tables.get(name) {
+            return Ok(t.dims());
+        }
         if let Some(t) = self.weights.get(name) {
             let (a, b) = t.dims2()?;
             return Ok(if self.pretransposed_matmul_weights.contains(name) { (b, a) } else { (a, b) });
@@ -180,6 +183,8 @@ impl CandleBackend {
     fn base_weight_f32(&self, name: &str) -> Result<Tensor> {
         let t = if let Some(q) = self.quantized_weights.get(name) {
             q.dequantize(&Device::Cpu)?
+        } else if let Some(t) = self.host_tables.get(name) {
+            t.to_qtensor()?.dequantize(&Device::Cpu)?
         } else if let Some(t) = self.weights.get(name) {
             if self.pretransposed_matmul_weights.contains(name) { t.t()?.contiguous()? } else { t.clone() }
         } else if let Some(w) = self.group_q4.get(name) {

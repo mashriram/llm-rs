@@ -4,6 +4,17 @@ use super::super::*;
 use super::step::{RangeState, Step};
 
 impl CandleBackend {
+    /// Rows `ids` (any shape) of an embedding table as `[ids, dim]` on the
+    /// compute device, read where the table lives.
+    pub(super) fn lookup_rows(&self, table: &str, ids: &Tensor, local_cache: &mut HashMap<String, Tensor>) -> Result<Tensor> {
+        let ids = ids.flatten_all()?;
+        if let Some(t) = self.host_tables.get(table) {
+            return Ok(t.rows(&ids.to_vec1::<u32>()?)?.to_device(&self.device)?);
+        }
+        let t = self.get_weight(table, local_cache)?;
+        Ok(t.index_select(&ids.to_device(t.device())?, 0)?.to_device(&self.device)?)
+    }
+
     pub(super) fn exec_embed(
         &self,
         st: &Step<'_>,
@@ -17,19 +28,9 @@ impl CandleBackend {
         match op {
             Operator::Embed { input_ids, weight, output } => {
                 let ids = ctx.get(input_ids)?;
-                let table = self.get_weight(weight, local_cache)?;
                 let (b_sz, seq_len) = ids.dims2()?;
-                let out = if table.device().is_cpu() {
-                    let ids_cpu = ids.to_device(&Device::Cpu)?;
-                    let ids_flat = ids_cpu.flatten_all()?;
-                    let out_flat = table.index_select(&ids_flat, 0)?;
-                    let out_cpu = out_flat.reshape((b_sz, seq_len, table.dim(1)?))?;
-                    out_cpu.to_device(&self.device)?
-                } else {
-                    let ids_flat = ids.flatten_all()?;
-                    let out_flat = table.index_select(&ids_flat, 0)?;
-                    out_flat.reshape((b_sz, seq_len, table.dim(1)?))?
-                };
+                let rows = self.lookup_rows(weight, &ids, local_cache)?;
+                let out = rows.reshape((b_sz, seq_len, rows.dim(1)?))?;
                 let out = if st.adapters.is_empty() { out } else { self.adapter_embed(st.adapters, weight, &ids, out)? };
                 // Normalize to compute_dtype at the embedding stage so all downstream
                 // activations flow in a consistent dtype (avoids F32/F16 mix from GGUF dequant)

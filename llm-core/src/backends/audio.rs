@@ -111,10 +111,8 @@ impl AudioEncoder {
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
         if is_gguf {
-            let mut file = std::fs::File::open(path)
-                .context(format!("Failed to open audio GGUF file: {:?}", path))?;
-            let model = crate::loader::gguf::read_content(&mut file)
-                .context("Failed to read GGUF audio content")?;
+            let map = crate::loader::gguf_map::GgufMap::open(path)?;
+            let model = &map.content;
 
             let get_metadata_u32 = |key: &str| -> Option<u32> {
                 match model.metadata.get(key) {
@@ -132,6 +130,7 @@ impl AudioEncoder {
 
             let cpu = Device::Cpu;
             let audio_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
+            let mut names = Vec::new();
             for name in model.tensor_infos.keys() {
                 // Only load audio tensors (`a.*`, `audio*`) from combined multimodal
                 // mmproj GGUF files — skipping `v.*`/`mm.*` vision tensors avoids
@@ -140,13 +139,13 @@ impl AudioEncoder {
                 if !name.starts_with("a.") && !name.starts_with("mm.a.") && !name.contains("audio") {
                     continue;
                 }
-                let qtensor = model.tensor(&mut file, name, &cpu)
-                    .context(format!("Failed to load audio tensor {}", name))?;
-                let tensor = qtensor.dequantize(&cpu)
-                    .context(format!("Failed to dequantize audio tensor {}", name))?
-                    .to_dtype(audio_dtype)?
-                    .to_device(device)?;
-                raw_weights.insert(name.clone(), tensor);
+                names.push(name);
+            }
+            let host = crate::loader::gguf_map::map_parallel(names.len(), |i| {
+                Ok(map.tensor(names[i], &cpu)?.dequantize(&cpu)?.to_dtype(audio_dtype)?)
+            })?;
+            for (name, t) in names.into_iter().zip(host) {
+                raw_weights.insert(name.clone(), t.to_device(device)?);
             }
         } else {
             // Safetensors: load on CPU first and upload ONLY audio tensors to `device`

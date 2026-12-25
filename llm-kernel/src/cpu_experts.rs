@@ -6,21 +6,13 @@
 //! `[tokens, hidden]` result goes back to the accelerator. Running the experts
 //! as separate matmuls costs several thread-pool barriers and copies each.
 //!
-//! Any two block formats may be mixed (`supports`); dot products are candle's
-//! or, for the formats it only has scalar code for, `cpu_qgemv`'s.
+//! Any two block formats may be mixed; the dot products are `cpu_qmat`'s.
 
-use crate::cpu_qgemv;
-use anyhow::{anyhow, bail, ensure, Result};
-use candle_core::quantized::k_quants::{BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0};
-use candle_core::quantized::{GgmlDType, GgmlType, QTensor};
+use crate::cpu_qmat::{self, supports, Rows};
+use anyhow::{anyhow, ensure, Result};
+use candle_core::quantized::{GgmlDType, QTensor};
 use std::borrow::Cow;
 use std::ops::Range;
-
-/// Formats these kernels multiply by.
-pub fn supports(dt: GgmlDType) -> bool {
-    use GgmlDType::*;
-    cpu_qgemv::supports(dt) || matches!(dt, Q2K | Q3K | Q4K | Q5K | Q6K | Q4_0 | Q8_0)
-}
 
 /// Elementwise activation of the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,30 +32,6 @@ fn gate(act: Act, g: &mut [f32], u: &[f32]) {
             *g = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh()) * u
         }),
         Act::Relu2 => g.iter_mut().zip(u).for_each(|(g, u)| *g = g.max(0.0) * g.max(0.0) * u),
-    }
-}
-
-/// Rows of activations in the form a weight format multiplies with.
-enum Rows {
-    K(Vec<BlockQ8K>),
-    Q8(Vec<BlockQ8_0>),
-    Own(cpu_qgemv::XQ),
-}
-
-impl Rows {
-    fn quantize(dt: GgmlDType, x: &[f32]) -> Self {
-        fn all<T: GgmlType>(x: &[f32]) -> Vec<T> {
-            let mut v = vec![T::zeros(); x.len() / T::BLCK_SIZE];
-            T::from_float(x, &mut v);
-            v
-        }
-        if cpu_qgemv::supports(dt) {
-            Rows::Own(cpu_qgemv::quantize_x(x))
-        } else if dt.block_size() == 256 {
-            Rows::K(all(x))
-        } else {
-            Rows::Q8(all(x))
-        }
     }
 }
 
@@ -89,37 +57,7 @@ impl<'a> Mat<'a> {
 
     /// `out[r - rows.start][i] = row r . x[pick[i]]`.
     fn dots(&self, rows: Range<usize>, x: &Rows, pick: &[u32], out: &mut [f32]) -> Result<()> {
-        fn run<T: GgmlType>(data: &[u8], k: usize, rows: Range<usize>, x: &[T::VecDotType], pick: &[u32], out: &mut [f32]) -> Result<()> {
-            let nb = k / T::BLCK_SIZE;
-            let xb = k / T::VecDotType::BLCK_SIZE;
-            // SAFETY: GGML blocks are plain integers and floats, valid for any
-            // bytes; `align_to` returns a non-empty prefix if misaligned.
-            let (pre, w, _) = unsafe { data.align_to::<T>() };
-            ensure!(pre.is_empty(), "host experts: weight bytes are not aligned for their format");
-            for (r, o) in rows.zip(out.chunks_mut(pick.len())) {
-                let row = &w[r * nb..(r + 1) * nb];
-                for (v, &p) in o.iter_mut().zip(pick) {
-                    let p = p as usize;
-                    *v = T::vec_dot(k, row, &x[p * xb..(p + 1) * xb]);
-                }
-            }
-            Ok(())
-        }
-        let (d, k) = (&self.data[..], self.k);
-        match (self.dt, x) {
-            (GgmlDType::Q2K, Rows::K(x)) => run::<BlockQ2K>(d, k, rows, x, pick, out),
-            (GgmlDType::Q3K, Rows::K(x)) => run::<BlockQ3K>(d, k, rows, x, pick, out),
-            (GgmlDType::Q4K, Rows::K(x)) => run::<BlockQ4K>(d, k, rows, x, pick, out),
-            (GgmlDType::Q5K, Rows::K(x)) => run::<BlockQ5K>(d, k, rows, x, pick, out),
-            (GgmlDType::Q6K, Rows::K(x)) => run::<BlockQ6K>(d, k, rows, x, pick, out),
-            (GgmlDType::Q4_0, Rows::Q8(x)) => run::<BlockQ4_0>(d, k, rows, x, pick, out),
-            (GgmlDType::Q8_0, Rows::Q8(x)) => run::<BlockQ8_0>(d, k, rows, x, pick, out),
-            (dt, Rows::Own(x)) if cpu_qgemv::supports(dt) => {
-                cpu_qgemv::rows(dt, d, dt.type_size(), k / 32, x, pick, rows.start, out);
-                Ok(())
-            }
-            (dt, _) => bail!("host experts: activations are not quantized for {dt:?}"),
-        }
+        cpu_qmat::dots(self.dt, &self.data, self.k, rows, x, pick, out)
     }
 }
 
@@ -194,7 +132,7 @@ pub fn run(jobs: &[Job<'_>], x: &[f32], hidden: usize, act: Act) -> Result<Vec<f
     // Tokens, once per activation format.
     let quantize = |dt: GgmlDType, x: &[f32]| Rows::quantize(dt, x);
     let xg = quantize(g0, x);
-    let same = cpu_qgemv::supports(g0) == cpu_qgemv::supports(u0) && g0.block_size() == u0.block_size();
+    let same = cpu_qmat::kind(g0) == cpu_qmat::kind(u0);
     let xu = if same { None } else { Some(quantize(u0, x)) };
 
     // act(gate) * up, pairs of (token, expert) in job order.

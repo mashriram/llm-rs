@@ -10,6 +10,7 @@ mod device;
 mod gguf;
 mod graph;
 mod hf;
+mod hf_quant;
 mod kv;
 mod media;
 pub(super) mod merge;
@@ -82,6 +83,7 @@ impl CandleBackend {
         self.plan_execution()?;
         self.attach_media_encoders(path, &mut meta)?;
         self.meta = Some(meta.clone());
+        llm_kernel::weight_view::release_freed_memory();
 
         Ok(meta)
     }

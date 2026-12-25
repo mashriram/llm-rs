@@ -59,6 +59,8 @@ pub struct CandleBackend {
     group_q4: HashMap<String, llm_kernel::group_q4::GroupQ4>,
     /// Quantized GGUF weights kept on CPU; dequantized lazily
     quantized_weights: HashMap<String, candle_core::quantized::QTensor>,
+    /// Embedding tables read in place from the mapped GGUF file.
+    host_tables: HashMap<String, crate::loader::gguf_map::HostTable>,
     /// Dequantization cache: embed/norm weights stored as f32 to avoid f16 overflow
     deq_cache: Mutex<HashMap<String, Tensor>>,
     /// Running GPU bytes used by deq_cache
@@ -245,6 +247,7 @@ impl CandleBackend {
             merged_matmuls: HashMap::new(),
             group_q4: HashMap::new(),
             quantized_weights: HashMap::new(),
+            host_tables: HashMap::new(),
             deq_cache: Mutex::new(HashMap::new()),
             gpu_cache_bytes: std::sync::atomic::AtomicU64::new(0),
             gpu_cache_budget: 0,
@@ -353,6 +356,7 @@ impl CandleBackend {
             weights: &self.weights,
             deq_cache: &self.deq_cache,
             quantized_weights: &self.quantized_weights,
+            host_tables: &self.host_tables,
             gpu_cache_bytes: &self.gpu_cache_bytes,
             gpu_cache_budget: self.gpu_cache_budget,
             explicit_dequantize: self.explicit_dequantize,

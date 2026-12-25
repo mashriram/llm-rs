@@ -135,10 +135,16 @@ pub fn awq_group_codes(qweight: &Tensor, qzeros: &Tensor, scales: &Tensor, group
     let zeros: Vec<u32> = qzeros.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
     let s: Vec<f32> = scales.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
     let mut w = GroupCodes::zeros(n, k, group);
-    for (i, row) in words.chunks_exact(packed).enumerate() {
-        for (c, &word) in row.iter().enumerate() {
+    // Inputs are stored by row and wanted by column: turn 64 at a time, so
+    // both sides stay in the cache.
+    for i0 in (0..k).step_by(64) {
+        let len = (k - i0).min(64);
+        for c in 0..packed {
             for b in 0..8 {
-                w.codes[(c * 8 + b) * k + i] = nibble(word, b) as u8;
+                let at = (c * 8 + b) * k + i0;
+                for (i, code) in w.codes[at..at + len].iter_mut().enumerate() {
+                    *code = nibble(words[(i0 + i) * packed + c], b) as u8;
+                }
             }
         }
     }

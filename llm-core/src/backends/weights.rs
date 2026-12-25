@@ -70,6 +70,8 @@ pub(crate) struct WeightStore<'a> {
     pub deq_cache: &'a parking_lot::Mutex<HashMap<String, Tensor>>,
     /// Still-quantized GGUF projection weights; lazily dequantized via qmatmul.
     pub quantized_weights: &'a HashMap<String, candle_core::quantized::QTensor>,
+    /// Embedding tables still in their mapped file.
+    pub host_tables: &'a HashMap<String, crate::loader::gguf_map::HostTable>,
     /// Running byte count of GPU-cached tensors.
     pub gpu_cache_bytes: &'a std::sync::atomic::AtomicU64,
     /// Maximum bytes to keep in GPU dequant cache.
@@ -109,6 +111,18 @@ impl<'a> WeightStore<'a> {
                 local_cache.insert(name.to_string(), t.clone());
                 return Ok(t.clone());
             }
+        }
+        // A lookup reads single rows of a mapped table; anything else needs
+        // all of it.
+        let whole_table = |n: &str| -> Result<Option<Tensor>> {
+            let Some(table) = self.host_tables.get(n) else { return Ok(None) };
+            let t = table.to_qtensor()?.dequantize(&Device::Cpu)?;
+            self.deq_cache.lock().insert(n.to_string(), t.clone());
+            Ok(Some(t))
+        };
+        if let Some(t) = whole_table(name)? {
+            local_cache.insert(name.to_string(), t.clone());
+            return Ok(t);
         }
         // 4. On-demand dequantization of remaining QTensors
         if let Some(qt) = self.quantized_weights.get(name) {
@@ -154,8 +168,11 @@ impl<'a> WeightStore<'a> {
                     local_cache.insert(name.to_string(), t.clone());
                     return Ok(t);
                 }
-                let cache = self.deq_cache.lock();
-                if let Some(t) = cache.get(*candidate) {
+                let cached = self.deq_cache.lock().get(*candidate).cloned();
+                if let Some(t) = match cached {
+                    Some(t) => Some(t),
+                    None => whole_table(candidate)?,
+                } {
                     let t = t.to_device(self.device)?;
                     local_cache.insert(name.to_string(), t.clone());
                     return Ok(t);

@@ -26,8 +26,27 @@ fn tmp(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("llm_adapter_test_{name}_{}", std::process::id()))
 }
 
+/// Normal values from a fixed sequence per thread, so every run tests the same
+/// weights. GPU builds round to BF16, and on untrained weights the logits can
+/// amplify that by an amount that depends on the draw; the CPU build computes
+/// in F32 and is the exact check.
 fn rnd(shape: &[usize], scale: f64) -> Result<Tensor> {
-    Ok((Tensor::randn(0f32, 1.0, shape, &Device::Cpu)? * scale)?)
+    thread_local!(static STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0x9E37_79B9_7F4A_7C15) });
+    let uniform = || {
+        STATE.with(|s| {
+            // xorshift64*
+            let mut x = s.get();
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            s.set(x);
+            ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 + 1.0) / (1u64 << 53) as f64
+        })
+    };
+    let v: Vec<f32> = (0..shape.iter().product())
+        .map(|_| ((-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos() * scale) as f32)
+        .collect();
+    Ok(Tensor::from_vec(v, shape, &Device::Cpu)?)
 }
 
 const PFX: &str = "base_model.model.";

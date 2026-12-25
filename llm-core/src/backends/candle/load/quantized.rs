@@ -14,14 +14,20 @@ impl CandleBackend {
                 plain.insert(weight);
             }
         }
-        let others: Vec<String> = self.group_q4.keys().filter(|n| !plain.contains(n.as_str())).cloned().collect();
-        for name in others {
-            let Some(w) = self.group_q4.remove(&name) else { continue };
-            let dense = w.dequantize()?;
-            let q4 = candle_core::quantized::GgmlDType::Q4_0;
-            let (qm, _) = crate::backends::linear::pack_dense_to_qmatmul(&dense, q4, &self.device)?
-                .ok_or_else(|| anyhow!("{name}: cannot repack a {:?} weight", dense.dims()))?;
-            self.qmatmul_cache.lock().insert(name, qm);
+        let mut others: Vec<String> = self.group_q4.keys().filter(|n| !plain.contains(n.as_str())).cloned().collect();
+        others.sort_unstable();
+        for names in others.chunks(2 * crate::loader::gguf_map::load_threads()) {
+            let codes: Vec<_> = names.iter().map(|n| self.group_q4.remove(n)).collect();
+            let blocks = crate::loader::gguf_map::map_parallel(names.len(), |i| {
+                let Some(w) = &codes[i] else { bail!("{}: weight vanished", names[i]) };
+                let dense = w.dequantize()?;
+                llm_kernel::linear::quantize_dense(&dense, candle_core::quantized::GgmlDType::Q4_0)?
+                    .ok_or_else(|| anyhow!("{}: cannot repack a {:?} weight", names[i], dense.dims()))
+            })?;
+            for (name, q) in names.iter().zip(blocks) {
+                let q = llm_kernel::linear::to_device(q, &self.device)?;
+                self.qmatmul_cache.lock().insert(name.clone(), QMatMul::from_qtensor(q)?);
+            }
         }
         if !self.group_q4.is_empty() {
             println!("  [matmul] {} 4-bit layers in their checkpoint's own groups", self.group_q4.len());
@@ -31,6 +37,20 @@ impl CandleBackend {
 
     /// Caches every quantized weight in the form the forward pass uses.
     pub(super) fn prepare_quantized_weights(&mut self) -> Result<()> {
+        // A matmul needs its whole weight in memory, also when it shares it
+        // with a lookup.
+        let multiplied: Vec<String> = self.graph.iter().flat_map(|g| &g.ops).filter_map(|op| match op {
+            Operator::MatMul { weight, .. } if self.host_tables.contains_key(weight) => Some(weight.clone()),
+            _ => None,
+        }).collect();
+        for name in multiplied {
+            if let Some(table) = self.host_tables.remove(&name) {
+                self.quantized_weights.insert(name, table.to_qtensor()?);
+            }
+        }
+        if !self.host_tables.is_empty() {
+            println!("  [weights] {} embedding table(s) read in place from the model file", self.host_tables.len());
+        }
         // Eagerly pre-dequantize all weights in parallel/sequence into deq_cache to eliminate TTFT latency
         if !self.quantized_weights.is_empty() {
             if self.explicit_dequantize {

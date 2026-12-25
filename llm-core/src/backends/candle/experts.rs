@@ -51,10 +51,10 @@ impl CandleBackend {
             let mut any = false;
             for n in &names {
                 if let Some(qt) = self.quantized_weights.remove(n) {
-                    let parts = crate::backends::moe::split_stacked_experts(&qt)
-                        .with_context(|| format!("splitting MoE experts {n}"))?;
                     any = true;
                     if qt.device().is_cpu() { split_host += 1 } else { split_dev += 1 }
+                    let parts = crate::backends::moe::split_stacked_experts(qt)
+                        .with_context(|| format!("splitting MoE experts {n}"))?;
                     self.moe_split_experts.insert(n.clone(), parts);
                 }
             }

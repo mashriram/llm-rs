@@ -146,10 +146,16 @@ pub fn gptq_group_codes(
     let zeros: Vec<u32> = qzeros.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
     let s: Vec<f32> = scales.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
     let mut w = GroupCodes::zeros(n, k, group);
-    for (c, row) in words.chunks_exact(n).enumerate() {
-        for (o, &word) in row.iter().enumerate() {
-            for b in 0..8 {
-                w.codes[o * k + c * 8 + b] = (word >> (4 * b) & 15) as u8;
+    // Eight words, one cache line of codes, per output at a time.
+    for c0 in (0..packed).step_by(8) {
+        let len = (packed - c0).min(8);
+        for o in 0..n {
+            let at = o * k + c0 * 8;
+            for (c, codes) in w.codes[at..at + len * 8].chunks_exact_mut(8).enumerate() {
+                let word = words[(c0 + c) * n + o];
+                for (b, code) in codes.iter_mut().enumerate() {
+                    *code = (word >> (4 * b) & 15) as u8;
+                }
             }
         }
     }

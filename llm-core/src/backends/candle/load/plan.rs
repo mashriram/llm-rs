@@ -33,9 +33,9 @@ impl CandleBackend {
                 _ => None,
             });
             let main_ok = !emb_names.is_empty()
-                && emb_names.iter().all(|n| self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false));
+                && emb_names.iter().all(|n| !self.host_tables.contains_key(*n) && self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false));
             let ple_ok = match ple_name {
-                Some(n) => self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false),
+                Some(n) => !self.host_tables.contains_key(n) && self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false),
                 None => true,
             };
             (main_ok, ple_ok)

@@ -282,6 +282,15 @@ impl ShardPlan {
         Ok(())
     }
 
+    /// Elements of this rank's part of a tensor of shape `dims`.
+    pub fn shard_elems(&self, name: &str, dims: &[usize]) -> Result<usize> {
+        let all: usize = dims.iter().product();
+        let Some(spec) = self.specs.get(name) else { return Ok(all) };
+        let dim = axis_dim(spec.axis, dims.len(), name)?;
+        let kept: usize = spec.ranges(dims[dim], name)?.iter().map(|r| r.len()).sum();
+        Ok(all / dims[dim].max(1) * kept)
+    }
+
     /// Slices a dense weight laid out `[.., out, in]` (or a 1-D bias).
     pub fn shard_dense(&self, name: &str, t: &Tensor) -> Result<Option<Tensor>> {
         let Some(spec) = self.specs.get(name) else { return Ok(None) };

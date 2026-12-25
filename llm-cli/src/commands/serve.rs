@@ -141,6 +141,24 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         (None, Control::Single)
     };
 
+    // Read next to the weights: a large vocabulary takes over half a second.
+    let (given, model) = (args.tokenizer_path.map(std::path::PathBuf::from), path.to_path_buf());
+    let tokenizer = std::thread::spawn(move || -> anyhow::Result<_> {
+        let file = match given {
+            Some(p) => p,
+            None => resolve_tokenizer_path(&model)?,
+        };
+        if !file.exists() {
+            anyhow::bail!(
+                "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
+                file.display()
+            );
+        }
+        let t = llm_core::tokenizer::LlmTokenizer::from_file(&file)
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", file.display(), e))?;
+        Ok((t, file))
+    });
+
     info!("Loading weights from {} (gpu_id={})...", args.model_path, gpu_id);
     let loaded = load_candle_backend_on_device_tp(
         path,
@@ -192,26 +210,10 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         .unwrap_or("llama-model")
         .to_string();
 
-    info!("Loading tokenizer...");
-    let tokenizer_path = match args.tokenizer_path {
-        Some(p) => std::path::PathBuf::from(p),
-        None => resolve_tokenizer_path(path)?,
-    };
-    if !tokenizer_path.exists() {
-        anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
-            tokenizer_path.display()
-        );
-    }
-    let tokenizer = Arc::new(
-        llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path).map_err(|e| {
-            anyhow::anyhow!(
-                "failed to load tokenizer from {}: {}",
-                tokenizer_path.display(),
-                e
-            )
-        })?,
-    );
+    let (tokenizer, tokenizer_path) = tokenizer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the tokenizer loader stopped unexpectedly"))??;
+    let tokenizer = Arc::new(tokenizer);
     info!("Tokenizer loaded successfully from {}.", tokenizer_path.display());
 
     let engine_for_shutdown = Arc::clone(&engine);

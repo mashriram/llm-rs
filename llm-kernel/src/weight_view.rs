@@ -1,0 +1,179 @@
+//! Quantized CPU weights that are a view of memory owned elsewhere: a mapped
+//! model file, or a larger tensor. Pages of a mapped file belong to the
+//! system's file cache, so such weights cost no private memory and the system
+//! can take the pages back when it runs short.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use anyhow::{ensure, Result};
+use candle_core::quantized::{GgmlDType, QStorage, QTensor, QuantizedType};
+use candle_core::{CpuStorage, Device};
+use half::f16;
+
+/// Owner of bytes that stay at one address, unchanged, while it lives.
+pub trait Bytes: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+
+impl Bytes for QTensor {
+    fn bytes(&self) -> &[u8] {
+        match self.data() {
+            Ok(Cow::Borrowed(b)) => b,
+            // Device tensors have no host bytes to lend.
+            _ => &[],
+        }
+    }
+}
+
+struct View {
+    owner: Arc<dyn Bytes>,
+    start: usize,
+    len: usize,
+    dt: GgmlDType,
+}
+
+impl View {
+    fn bytes(&self) -> &[u8] {
+        // `tensor` checked the range, and an owner's bytes do not change.
+        self.owner.bytes().get(self.start..self.start + self.len).unwrap_or(&[])
+    }
+}
+
+/// A tensor of `dims` over `owner`'s bytes from `start`, on the CPU. Copies
+/// them only when their address does not suit the format.
+pub fn tensor(owner: &Arc<dyn Bytes>, start: usize, dt: GgmlDType, dims: &[usize]) -> Result<QTensor> {
+    let elems: usize = dims.iter().product();
+    ensure!(elems % dt.block_size() == 0, "{elems} elements are not whole blocks of {dt:?}");
+    let len = elems / dt.block_size() * dt.type_size();
+    let bytes = start.checked_add(len).and_then(|end| owner.bytes().get(start..end));
+    let Some(bytes) = bytes else {
+        anyhow::bail!("weight view: {len} bytes at {start} lie outside the {} there are", owner.bytes().len());
+    };
+    // Blocks hold 16- and 32-bit fields; plain floats are read as such.
+    let storage = if bytes.as_ptr() as usize % 8 == 0 {
+        QStorage::Cpu(Box::new(View { owner: owner.clone(), start, len, dt }))
+    } else {
+        QStorage::from_data(Cow::Owned(bytes.to_vec()), &Device::Cpu, dt)?
+    };
+    Ok(QTensor::new(storage, dims)?)
+}
+
+fn wrap(e: anyhow::Error) -> candle_core::Error {
+    candle_core::Error::Msg(format!("{e:#}"))
+}
+
+impl QuantizedType for View {
+    fn dtype(&self) -> GgmlDType {
+        self.dt
+    }
+
+    fn matmul_t(&self, (m, k, n): (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> candle_core::Result<()> {
+        if crate::cpu_qmat::supports(self.dt) {
+            return crate::cpu_qmat::matmul_into(self.dt, self.bytes(), n, k, lhs, m, dst).map_err(wrap);
+        }
+        // Formats without a kernel here (plain floats, Q8K, Q8_1).
+        self.dt.from_data(Cow::Borrowed(self.bytes())).matmul_t((m, k, n), lhs, dst)
+    }
+
+    fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> candle_core::Result<()> {
+        let lhs: Vec<f32> = lhs.iter().map(|v| v.to_f32()).collect();
+        let mut out = vec![0f32; dst.len()];
+        self.matmul_t(mkn, &lhs, &mut out)?;
+        dst.iter_mut().zip(out).for_each(|(d, v)| *d = f16::from_f32(v));
+        Ok(())
+    }
+
+    fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> candle_core::Result<CpuStorage> {
+        if hidden % self.dt.block_size() != 0 {
+            candle_core::bail!("embedding width {hidden} is not whole blocks of {:?}", self.dt);
+        }
+        let row = hidden / self.dt.block_size() * self.dt.type_size();
+        let mut picked = Vec::with_capacity(ids.len() * row);
+        for &id in ids {
+            let at = id as usize * row;
+            match self.bytes().get(at..at + row) {
+                Some(b) if (id as usize) < rows => picked.extend_from_slice(b),
+                _ => candle_core::bail!("embedding id {id} is out of range for {rows} rows"),
+            }
+        }
+        self.dt.from_data(Cow::Owned(picked)).dequantize(ids.len() * hidden)
+    }
+
+    fn dequantize(&self, elem_count: usize) -> candle_core::Result<CpuStorage> {
+        self.dt.from_data(Cow::Borrowed(self.bytes())).dequantize(elem_count)
+    }
+
+    fn storage_size_in_bytes(&self) -> usize {
+        self.len
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.bytes().as_ptr()
+    }
+
+    fn block_size(&self) -> usize {
+        self.dt.block_size()
+    }
+
+    // candle writes only into storage it has just allocated itself. A view is
+    // read-only and this interface cannot report an error.
+    fn from_float(&mut self, _: &[f32]) {
+        panic!("weight views are read-only");
+    }
+
+    fn from_float_imatrix(&mut self, _: &[f32], _: &[f32], _: usize) {
+        panic!("weight views are read-only");
+    }
+
+    fn size(&self) -> usize {
+        self.len
+    }
+}
+
+/// Gives memory the allocator keeps after large frees back to the system.
+/// Loading and probing free gigabytes in pieces glibc would otherwise hold.
+pub fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's `malloc_trim` takes any padding, may be called from
+        // any thread and only returns unused pages.
+        unsafe { malloc_trim(0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::quantized::QMatMul;
+    use candle_core::{Module, Tensor};
+
+    #[test]
+    fn a_view_behaves_like_its_owner() -> Result<()> {
+        let dev = Device::Cpu;
+        let w = Tensor::randn(0f32, 1.0, (3, 40, 256), &dev)?;
+        let x = Tensor::randn(0f32, 1.0, (9, 256), &dev)?;
+        for dt in [GgmlDType::Q4K, GgmlDType::Q5_1, GgmlDType::F16, GgmlDType::F32] {
+            let whole = QTensor::quantize(&w, dt)?;
+            let dense = whole.dequantize(&dev)?;
+            let part = whole.data()?.len() / 3;
+            let owner: Arc<dyn Bytes> = Arc::new(whole);
+            for e in 0..3 {
+                let v = tensor(&owner, e * part, dt, &[40, 256])?;
+                let want = dense.get(e)?;
+                assert_eq!(v.dequantize(&dev)?.to_vec2::<f32>()?, want.to_vec2::<f32>()?);
+                assert_eq!(v.data()?.as_ptr(), owner.bytes()[e * part..].as_ptr(), "{dt:?} was copied");
+                let y = QMatMul::from_qtensor(v)?.forward(&x)?;
+                let want = x.matmul(&want.t()?)?;
+                let diff = (y - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(diff < 0.02 * want.abs()?.max_all()?.to_scalar::<f32>()?, "{dt:?}: {diff}");
+            }
+            assert!(tensor(&owner, 2 * part + 8, dt, &[40, 256]).is_err());
+            assert!(tensor(&owner, usize::MAX - 8, dt, &[40, 256]).is_err());
+        }
+        Ok(())
+    }
+}
