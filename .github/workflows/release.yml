@@ -49,11 +49,18 @@ jobs:
           key: ${{ matrix.arch }}${{ matrix.suffix }}
       - name: Build
         env:
+          # Machine code for the RTX 30 and 40 generations, and PTX, which the
+          # driver compiles for any newer GPU.
+          CUDA_COMPUTE_CAP: "80"
+          NVCC_APPEND_FLAGS: "-gencode=arch=compute_80,code=compute_80"
           # Libraries next to the program are used first, by it and by each other.
           RUSTFLAGS: ${{ matrix.suffix == '-cuda' && '-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib' || '' }}
         run: cargo build --release --locked -p llm-cli --bin llm ${{ matrix.features }}
       - name: Archive
         run: |
+          if [ -n "${{ matrix.suffix }}" ]; then
+            cuobjdump --list-ptx target/release/llm | grep -q ptx || { echo "::error::no portable GPU code"; exit 1; }
+          fi
           name=llm-rs-linux-${{ matrix.arch }}${{ matrix.suffix }}
           mkdir -p out "$name"
           cp target/release/llm LICENSE README.md "$name"
@@ -74,6 +81,8 @@ jobs:
   linux-packages:
     name: Packages and install tests (${{ matrix.arch }})
     needs: linux
+    # Each package needs only its own build; `publish` needs all of them.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:

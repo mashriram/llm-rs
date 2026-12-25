@@ -16,7 +16,7 @@ Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the addre
 
 ## GPUs
 
-- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU. It contains the CUDA 12.4 libraries and needs driver 550 or newer. The .deb, .rpm and Arch packages run on the CPU.
+- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU. It contains the CUDA 12.4 libraries and needs an RTX 30 series (Ampere) or newer GPU and driver 550 or newer. The .deb, .rpm and Arch packages run on the CPU.
 - **Apple Silicon:** Metal is built in.
 - **Windows:** this release runs on the CPU. For an NVIDIA GPU, build from source with `--features cuda`.
 

@@ -62,3 +62,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Core, kernel, scheduler and CLI tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -p llm-cli -j 4
+
+  build-cuda:
+    name: CUDA Build
+    # Compiles every CUDA kernel and test. Running them needs an NVIDIA GPU,
+    # which these machines do not have.
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-rockylinux8
+    defaults:
+      run:
+        shell: bash
+    env:
+      CUDA_COMPUTE_CAP: "80"
+    steps:
+      - name: Build tools
+        run: |
+          dnf install -y -q git gcc-toolset-12-gcc-c++ cmake make pkgconf-pkg-config
+          echo /opt/rh/gcc-toolset-12/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo check --tests -p llm-kernel -p llm-core -p llm-scheduler -p llm-cli --features cuda
