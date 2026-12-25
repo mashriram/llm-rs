@@ -1,5 +1,25 @@
 # Progress
 
+## Page and command line on par, 2026-12-26 (branch `tools-and-reasoning`)
+
+For the version after v2026.12.25.
+
+- Page: try again, copy, edit, delete and versions of an answer; settings for
+  instructions, sampling, answer length and adapter; load settings for context
+  precision, port, key and network; delete a model; measure its speed.
+- Command line: `llm list`, `rm`, `search`, `chats`, `tools`; model names
+  instead of paths; `serve --kv-cache --cpu` and several `--lora-dir`.
+- `usage.tokens_per_second` in chat answers. The page used to time from the
+  first visible text and showed far too much for short answers.
+- **Changed defaults:** the repetition penalty is the model's own, or 1.0
+  (was 1.1). `llm pull` saves to the user's data folder unless there is a
+  `models` folder here.
+
+Checked: CPU 425 tests and CUDA 227 tests pass; the page in a real browser,
+with tools, with adapters and at phone width.
+
+Next: publish v2026.12.25, then adapter blending (`docs/adapters-plan.md`).
+
 ## Release fixes from an outside audit, and the download site, 2026-12-26
 
 Each finding was checked against the code first. Fixed for v2026.12.25:
@@ -18,8 +38,8 @@ Each finding was checked against the code first. Fixed for v2026.12.25:
 - README: llama.cpp does have CUDA graphs; ours cover dense layers only.
 
 Not problems: FlashAttention has kernels up to `head_dim` 512; group size 0 is
-refused when a model loads. The MCP and tool-parser findings are not in this
-version, as that code is not; they are to be fixed on `tools-and-reasoning`.
+refused when a model loads. The MCP and tool-parser findings are not in that
+version, as that code is not; they are fixed on `tools-and-reasoning`.
 
 Adapters over HTTP (Qwen2-0.5B, 2 LoRA + 1 DoRA + base, 16 at once): loading
 while serving took 0.05 s. On the CPU all answers equal the ones given alone.

@@ -10,6 +10,7 @@ while the server runs, on any model and any supported device.
   `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`.
 - LoRA, rsLoRA, DoRA, AdaLoRA, VeRA, LoHa, LoKr, IA3, embedding LoRA, saved
   modules, and llama.cpp GGUF LoRA. Checked against PEFT 0.22.
+- The web page lists the adapters in its model folders, loads one and uses it.
 - One batch mixes requests that use different adapters or none. The prefix
   cache keeps them apart, and tensor-parallel ranks each hold their share.
 
@@ -22,7 +23,8 @@ while the server runs, on any model and any supported device.
 | Each adapter in a batch runs its own kernels, layer by layer | Cost grows with the number of different adapters in the batch |
 | Every loaded adapter stays in device memory, in F32 | No way to keep hundreds ready |
 | A name cannot be replaced, only unloaded and loaded again | A gap in service on every new fine-tune |
-| The web page (`llm ui`) cannot add or choose an adapter | Only the command line and the API can |
+| An adapter must be loaded by a call before a request can name it | SLMAAS has to call `/v1/load_lora_adapter` first |
+| OFT, BOFT and other orthogonal methods, and prompt, prefix and P-tuning are not supported | Refused with the reason |
 | Adapters are not counted in the memory budget or reported | They can exhaust memory; no visibility |
 
 ## The idea: one gated bank per layer
@@ -72,6 +74,14 @@ Each step is useful on its own and ends with a commit.
   blend equals a checkpoint merged with the same weights; and it matches PEFT's
   own result for several active LoRAs.
 
+### 1b. The remaining PEFT methods, and loading on demand
+
+- OFT, BOFT and other orthogonal methods as changes to the output; prompt,
+  prefix and P-tuning as learned rows in the prompt or KV cache. Each is
+  checked against PEFT before it is accepted.
+- A request that names an adapter in a `--lora-dir` which is not loaded yet
+  loads it, when the server was started with that allowed.
+
 ### 2. The bank, at full speed
 
 - Bank and gate for low-rank adapters, on CPU, CUDA, Metal and under tensor
@@ -109,6 +119,8 @@ Each step is useful on its own and ends with a commit.
   and admin endpoints get their own key.
 
 ### 5. Routing: a real mixture of adapters
+
+Weights per request come first; mixing per token is the last part of this plan.
 
 1. **By rule:** the request, API key or system prompt picks a blend.
 2. **By prompt:** a small classifier over the base model's own hidden state picks

@@ -274,9 +274,13 @@ async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
     }
     // With an adapter folder the server is strict about model names, which
     // other programs often leave at some default. So only if it is of use.
+    // The server follows no link out of these, so a linked adapter is named.
     for (_, path) in models::adapters(&ui.dirs) {
-        if let Some(dir) = path.parent().filter(|d| !args.iter().any(|a| a == d.as_os_str())) {
-            args.extend(["--lora-dir".into(), dir.into()]);
+        let linked = path.is_symlink().then(|| path.canonicalize().ok()).flatten();
+        for dir in path.parent().into_iter().chain(linked.as_deref()) {
+            if !args.iter().any(|a| a == dir.as_os_str()) {
+                args.extend(["--lora-dir".into(), dir.into()]);
+            }
         }
     }
     args.extend(["--".into(), model.path.clone().into()]);

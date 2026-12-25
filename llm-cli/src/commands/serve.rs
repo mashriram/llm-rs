@@ -15,7 +15,7 @@ use llm_cli::{
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// Path to the model file (GGUF) or model directory (safetensors).
+    /// Name of a model, as `llm list` shows it, or the path of a GGUF file or safetensors folder.
     #[arg(value_name = "MODEL")]
     pub model_path: String,
 

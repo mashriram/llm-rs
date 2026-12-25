@@ -301,6 +301,20 @@ Download a model (public HF repos; picks a quant matching your detected hardware
 llm pull Qwen/Qwen2.5-0.5B-Instruct-GGUF
 ```
 
+Find, list and delete models. Every command below takes a name from `llm list` or a path:
+
+```bash
+llm search "qwen3 4b gguf"
+llm list
+llm rm Qwen3-4B-Q4_K_M.gguf
+```
+
+Do all of it in the browser instead. `llm ui` prints an address that contains the key to your page:
+
+```bash
+llm ui
+```
+
 Chat interactively (supports inline `/image <path>` and `/audio <path>` for multimodal models; `tokenizer.json` is auto-discovered next to the model):
 
 ```bash
@@ -338,6 +352,27 @@ llm graph <path/to/model-dir>
 ```
 
 Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to the model), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
+
+### The page and the command line do the same
+
+| On the page | In a terminal |
+|---|---|
+| Search and download a model | `llm search`, `llm pull` |
+| Load with device, context, context precision, port, API key, network sharing | `llm serve --cpu --context --kv-cache --port --api-key --host` |
+| Delete a model, measure its speed | `llm rm`, `llm bench` |
+| Instructions, temperature, top-p, top-k, repetition penalty, answer length | `llm chat` options, or the same fields of an API request |
+| Choose a fine-tuning adapter | `llm serve --lora-dir`, then its name as `model` in a request |
+| Saved chats | `llm chats list`, `show`, `rm` |
+| Tools for models (MCP) | `llm tools list`, `add`, `on`, `off`, `rm` |
+| Metrics, this computer | `llm dashboard`, `llm devices` |
+
+Under each answer: try again, copy, edit, and the earlier versions. Sampling
+starts from the model's own `generation_config.json` where it has one.
+
+Tools are not installed until you add one. A tool is an MCP server, either a
+local program or a Streamable HTTP address, and the page asks before a model
+uses it. Servers that need an OAuth sign-in are not supported yet. Local ones
+run as programs with your rights, so add only those you trust.
 
 ### Watching a server
 

@@ -42,7 +42,7 @@ pub struct PullArgs {
     #[arg(long)]
     pub list: bool,
 
-    /// Directory to download into. Defaults to `./models/<repo-name>`.
+    /// Directory to download into. Default: a folder named after the repo, in `models` here if that exists, else in the user's data folder.
     #[arg(short, long)]
     pub output_dir: Option<PathBuf>,
 
