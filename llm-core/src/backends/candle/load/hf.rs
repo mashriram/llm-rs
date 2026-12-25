@@ -7,7 +7,7 @@ use super::{placement, LoadedTensors};
 impl CandleBackend {
     /// Model metadata and tensors from the HF model directory (or file) at `path`.
     pub(super) fn read_hf(&mut self, path: &Path, t: &mut LoadedTensors) -> Result<ModelMeta> {
-        let LoadedTensors { weights, packed_qmatmuls, config_rope_freqs, .. } = t;
+        let LoadedTensors { weights, packed_qmatmuls, group_q4, config_rope_freqs, .. } = t;
         let meta = {
                 let model_dir = if path.is_file() {
                     path.parent().unwrap_or(Path::new("."))
@@ -134,12 +134,20 @@ impl CandleBackend {
                     let qc = v.get("quantization_config")?;
                     let method = qc.get("quant_method")?.as_str()?.to_lowercase();
                     if method == "awq" || method == "gptq" {
-                        let group_size = qc.get("group_size").and_then(|g| g.as_u64()).unwrap_or(128) as usize;
-                        Some((method, group_size))
+                        // A group size of -1 means one group per output.
+                        let group_size = qc.get("group_size").and_then(|g| g.as_i64()).unwrap_or(128);
+                        Some((method, usize::try_from(group_size).ok().filter(|&g| g > 0).unwrap_or(usize::MAX)))
                     } else {
                         None
                     }
                 });
+                if let Some((method, _)) = &packed_quant {
+                    let qc = config_value.as_ref().and_then(|v| v.get("quantization_config"));
+                    let bits = qc.and_then(|q| q.get("bits").or_else(|| q.get("w_bit"))).and_then(|b| b.as_u64());
+                    if let Some(bits) = bits.filter(|&b| b != 4) {
+                        return Err(anyhow!("{method} checkpoints with {bits}-bit weights are not supported (only 4-bit)"));
+                    }
+                }
                 // Detect MLX affine-quantized pre-quantization (see
                 // `loader/mlx.rs`'s module doc for the format, verified against
                 // a real `mlx-community/*` checkpoint's own bytes) - independent
@@ -343,6 +351,20 @@ impl CandleBackend {
                     Ok(())
                 };
 
+                // Keeps a 4-bit layer's own codes and scales where a kernel
+                // takes them. Everything else is repacked by `pack_or_dense`.
+                let group_kernel = !self.explicit_dequantize
+                    && self.tp_plan.is_none()
+                    && llm_kernel::group_q4::has_kernel(&self.device);
+                let mut keep_codes = |base: &str, w: llm_kernel::group_q4::GroupCodes, bytes: &mut u64| -> Result<bool> {
+                    if !w.fits(&self.device) || *bytes + w.packed_bytes() as u64 > gpu_budget {
+                        return Ok(false);
+                    }
+                    *bytes += w.packed_bytes() as u64;
+                    group_q4.insert(format!("{base}.weight"), llm_kernel::group_q4::GroupQ4::pack(&w, &self.device)?);
+                    Ok(true)
+                };
+
                 if let Some((method, group_size)) = packed_quant {
                     let mut bases: std::collections::HashSet<String> = std::collections::HashSet::new();
                     for name in raw_tensors.keys() {
@@ -362,10 +384,22 @@ impl CandleBackend {
                             .ok_or_else(|| anyhow!("{method}: missing {base}.qzeros"))?;
                         let scales = raw_tensors.get(&format!("{base}.scales"))
                             .ok_or_else(|| anyhow!("{method}: missing {base}.scales"))?;
+                        let g_idx = raw_tensors.get(&format!("{base}.g_idx"));
+                        if group_kernel {
+                            let codes = if method == "awq" {
+                                Some(crate::loader::awq::awq_group_codes(qweight, qzeros, scales, group_size)?)
+                            } else {
+                                crate::loader::gptq::gptq_group_codes(qweight, qzeros, scales, g_idx, group_size)?
+                            };
+                            if let Some(c) = codes {
+                                if keep_codes(base, c, &mut packed_qmatmul_bytes)? {
+                                    continue;
+                                }
+                            }
+                        }
                         let dequantized = if method == "awq" {
                             crate::loader::awq::dequantize_awq_linear(qweight, qzeros, scales, group_size, &Device::Cpu)?
                         } else {
-                            let g_idx = raw_tensors.get(&format!("{base}.g_idx"));
                             crate::loader::gptq::dequantize_gptq_linear(qweight, qzeros, scales, g_idx, group_size, &Device::Cpu)?
                         };
                         pack_or_dense(
@@ -417,6 +451,12 @@ impl CandleBackend {
                             .ok_or_else(|| anyhow!("mlx: missing {base}.scales"))?;
                         let biases = raw_tensors.get(&format!("{base}.biases"))
                             .ok_or_else(|| anyhow!("mlx: missing {base}.biases"))?;
+                        if group_kernel && mlx_cfg.bits == 4 {
+                            let codes = crate::loader::mlx::mlx_group_codes(weight, scales, biases, mlx_cfg.group_size)?;
+                            if keep_codes(base, codes, &mut packed_qmatmul_bytes)? {
+                                continue;
+                            }
+                        }
                         let dequantized = crate::loader::mlx::dequantize_mlx_linear(
                             weight, scales, biases, mlx_cfg.group_size, mlx_cfg.bits, &Device::Cpu,
                         )?;
@@ -446,6 +486,7 @@ impl CandleBackend {
                 } else if let Some(ct_fmt) = ct_quant {
                     use crate::loader::compressed_tensors::{
                         CompressedTensorsFormat, dequantize_fp8_linear, dequantize_pack_quantized_linear,
+                        pack_quantized_group_codes,
                     };
                     match ct_fmt {
                         CompressedTensorsFormat::Fp8 => {
@@ -509,6 +550,14 @@ impl CandleBackend {
                                     .ok_or_else(|| anyhow!("compressed-tensors w4a16: missing {base}.weight_scale"))?;
                                 let wzp = raw_tensors.get(&format!("{base}.weight_zero_point"));
                                 let wsh = raw_tensors.get(&format!("{base}.weight_shape"));
+                                if group_kernel && bits == 4 {
+                                    let codes = pack_quantized_group_codes(wp, ws, wzp, wsh, group_size, symmetric)?;
+                                    if let Some(c) = codes {
+                                        if keep_codes(base, c, &mut packed_qmatmul_bytes)? {
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let deq = dequantize_pack_quantized_linear(
                                     wp, ws, wzp, wsh, bits, group_size, symmetric, &Device::Cpu,
                                 )?;

@@ -75,7 +75,9 @@ impl CandleBackend {
                     } else {
                         self.qmatmul_cache.lock().get(weight).cloned()
                     };
-                    let mut y = if let Some(qm) = qm_opt {
+                    let mut y = if let Some(w) = self.group_q4.get(weight) {
+                        w.forward(&x.to_dtype(DType::F32)?)?
+                    } else if let Some(qm) = qm_opt {
                         let x_f32 = if x.dtype() != DType::F32 { x.to_dtype(DType::F32)? } else { x };
                         crate::backends::moe::qmatmul_forward_any(&qm, &x_f32)?
                     } else {

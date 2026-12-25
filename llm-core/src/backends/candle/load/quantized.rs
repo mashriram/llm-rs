@@ -5,6 +5,30 @@
 use super::super::*;
 
 impl CandleBackend {
+    /// `GroupQ4` layers serve plain `MatMul`s. Weights another operator reads
+    /// too (experts, state-space mixers) go to the `QMatMul` cache instead.
+    pub(super) fn repack_shared_group_q4(&mut self, graph: &ComputeGraph) -> Result<()> {
+        let mut plain: std::collections::HashSet<&str> = Default::default();
+        for op in &graph.ops {
+            if let Operator::MatMul { weight, .. } = op {
+                plain.insert(weight);
+            }
+        }
+        let others: Vec<String> = self.group_q4.keys().filter(|n| !plain.contains(n.as_str())).cloned().collect();
+        for name in others {
+            let Some(w) = self.group_q4.remove(&name) else { continue };
+            let dense = w.dequantize()?;
+            let q4 = candle_core::quantized::GgmlDType::Q4_0;
+            let (qm, _) = crate::backends::linear::pack_dense_to_qmatmul(&dense, q4, &self.device)?
+                .ok_or_else(|| anyhow!("{name}: cannot repack a {:?} weight", dense.dims()))?;
+            self.qmatmul_cache.lock().insert(name, qm);
+        }
+        if !self.group_q4.is_empty() {
+            println!("  [matmul] {} 4-bit layers in their checkpoint's own groups", self.group_q4.len());
+        }
+        Ok(())
+    }
+
     /// Caches every quantized weight in the form the forward pass uses.
     pub(super) fn prepare_quantized_weights(&mut self) -> Result<()> {
         // Eagerly pre-dequantize all weights in parallel/sequence into deq_cache to eliminate TTFT latency

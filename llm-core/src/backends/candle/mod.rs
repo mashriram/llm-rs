@@ -56,6 +56,8 @@ pub struct CandleBackend {
     pretransposed_matmul_weights: std::collections::HashSet<String>,
     /// Sibling matmuls that run as one GEMM, by leader op index.
     merged_matmuls: HashMap<usize, load::merge::MergedMatmul>,
+    /// 4-bit linear layers in their checkpoint's own groups (AWQ, GPTQ, MLX).
+    group_q4: HashMap<String, llm_kernel::group_q4::GroupQ4>,
     /// Quantized GGUF weights kept on CPU; dequantized lazily
     quantized_weights: HashMap<String, candle_core::quantized::QTensor>,
     /// Dequantization cache: embed/norm weights stored as f32 to avoid f16 overflow
@@ -240,6 +242,7 @@ impl CandleBackend {
             weights: HashMap::new(),
             pretransposed_matmul_weights: std::collections::HashSet::new(),
             merged_matmuls: HashMap::new(),
+            group_q4: HashMap::new(),
             quantized_weights: HashMap::new(),
             deq_cache: Mutex::new(HashMap::new()),
             gpu_cache_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -367,7 +370,31 @@ impl LlmBackend for CandleBackend {
     }
 
     fn forward_pass(&self, batch: &BatchInput) -> Result<BatchOutput> {
-        self.run_step(batch)
+        // The Vulkan device program keeps its own KV pages and has only base
+        // weights. A sequence must stay on one side for life, so a batch that
+        // mixes base and adapted sequences runs as one step for each.
+        let adapted = |i: &usize| batch.adapters.get(*i).is_some_and(Option::is_some);
+        let n = batch.seq_ids.len();
+        let mixed = (0..n).any(|i| adapted(&i)) && !(0..n).all(|i| adapted(&i));
+        if self.vk_resident.is_none() || !mixed || batch.cu_seqlens.len() != n + 1 {
+            return self.run_step(batch);
+        }
+        let (with, without): (Vec<usize>, Vec<usize>) = (0..n).partition(adapted);
+        let mut next_tokens = vec![0; n];
+        let mut logits: Option<Vec<Vec<f32>>> = None;
+        for rows in [with, without] {
+            let out = self.run_step(&batch.select(&rows))?;
+            for (&i, t) in rows.iter().zip(out.next_tokens) {
+                next_tokens[i] = t;
+            }
+            if let Some(l) = out.logits {
+                let all = logits.get_or_insert_with(|| vec![Vec::new(); n]);
+                for (&i, row) in rows.iter().zip(l) {
+                    all[i] = row;
+                }
+            }
+        }
+        Ok(BatchOutput { seq_ids: batch.seq_ids.clone(), next_tokens, logits })
     }
 
     fn name(&self) -> &str {

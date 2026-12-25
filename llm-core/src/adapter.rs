@@ -107,7 +107,8 @@ impl LinearAdapter {
         }
         let mut full = w.to_dtype(DType::F32)?;
         if let Some(lr) = &self.low_rank {
-            full = (full + (lr.b.matmul(&lr.a)? * lr.scale)?)?;
+            let (a, b) = (lr.a.to_dtype(DType::F32)?, lr.b.to_dtype(DType::F32)?);
+            full = (full + (b.matmul(&a)? * lr.scale)?)?;
         }
         Ok(Some(full.sqr()?.sum(D::Minus1)?))
     }

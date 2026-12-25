@@ -75,6 +75,7 @@ mod launch_checks;
 #[cfg(feature = "metal")]
 pub mod fused_metal;
 pub mod gpu_sampler;
+pub mod group_q4;
 pub mod linear;
 pub mod mamba2;
 pub mod cpu_attention;

@@ -118,9 +118,19 @@ __device__ __forceinline__ float act_fn(float g, int act) {{
     if (act == 1) {{ float c = 0.7978845608f * (g + 0.044715f * g * g * g); return 0.5f * g * (1.f + tanhf(c)); }}
     float r = g > 0.f ? g : 0.f; return r * r;
 }}
+// Four values per thread, moved together when the buffers are aligned for it.
+struct __align__(4 * sizeof(T)) T4 {{ T v[4]; }};
 extern "C" __global__ void gated_act(const T* __restrict__ g, const T* __restrict__ u, T* __restrict__ o, long long n, int act) {{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) o[i] = st(act_fn(ld(g[i]), act) * ld(u[i]));
+    const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 4 <= n && (((size_t)g | (size_t)u | (size_t)o) & (sizeof(T4) - 1)) == 0) {{
+        const T4 a = *(const T4*)(g + i), b = *(const T4*)(u + i);
+        T4 r;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) r.v[j] = st(act_fn(ld(a.v[j]), act) * ld(b.v[j]));
+        *(T4*)(o + i) = r;
+        return;
+    }}
+    for (long long j = i; j < i + 4 && j < n; ++j) o[j] = st(act_fn(ld(g[j]), act) * ld(u[j]));
 }}
 extern "C" __global__ void add_rms(const T* __restrict__ x, const T* __restrict__ y, const T* __restrict__ w,
                                    T* __restrict__ sum, T* __restrict__ out, int D, float eps) {{
@@ -267,7 +277,7 @@ mod cuda {
         let func = cd.get_or_load_custom_func("gated_act", &module, &p)?;
         let n = g.elem_count() as i64;
         let a = act.id();
-        let cfg = LaunchConfig { grid_dim: (((n + 255) / 256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: (((n + 1023) / 1024) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let (gg, uu, oo) = (g, u, o);
         with_views!(bf16, [gg, uu, oo], {
             let mut b = func.builder();
@@ -412,6 +422,11 @@ mod tests {
                 let got = gated_act(&g.to_device(&dev)?, &u.to_device(&dev)?, act)?.to_device(&Device::Cpu)?;
                 let err = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
                 assert!(err < 1e-4, "{dev:?} {act:?} err {err}");
+                // Buffers that do not start at a multiple of four values.
+                let cut = |t: &Tensor| t.flatten_all()?.to_device(&dev)?.narrow(0, 1, 110);
+                let got = gated_act(&cut(&g)?, &cut(&u)?, act)?.to_device(&Device::Cpu)?;
+                let err = (got - want.flatten_all()?.narrow(0, 1, 110)?)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(err < 1e-4, "{dev:?} {act:?} unaligned err {err}");
             }
         }
         Ok(())

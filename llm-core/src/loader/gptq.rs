@@ -27,6 +27,7 @@
 
 use anyhow::{anyhow, Result};
 use candle_core::{DType, Device, Tensor};
+use llm_kernel::group_q4::GroupCodes;
 
 /// Returns `Some((base_name, kind))` if `name` is one of GPTQ's per-linear
 /// tensor suffixes, so the safetensors-loading pass can group them.
@@ -116,6 +117,52 @@ pub fn dequantize_gptq_linear(
     Ok(t.to_dtype(scales.dtype())?)
 }
 
+/// The layer's 4-bit codes with their scales, unrounded. `None` when `g_idx`
+/// assigns inputs to groups out of order (`desc_act`): groups are then not
+/// runs of consecutive inputs.
+pub fn gptq_group_codes(
+    qweight: &Tensor,
+    qzeros: &Tensor,
+    scales: &Tensor,
+    g_idx: Option<&Tensor>,
+    group: usize,
+) -> Result<Option<GroupCodes>> {
+    let (packed, n) = qweight.dims2()?;
+    let k = packed * 8;
+    let (groups, _) = scales.dims2()?;
+    if group == 0 || groups != k.div_ceil(group) || n % 8 != 0 || qzeros.dims2()? != (groups, n / 8) || scales.dims2()? != (groups, n) {
+        return Err(anyhow!(
+            "GPTQ shapes disagree: qweight {:?}, qzeros {:?}, scales {:?}, group size {group}",
+            qweight.dims(), qzeros.dims(), scales.dims()
+        ));
+    }
+    if let Some(g) = g_idx {
+        let g: Vec<u32> = g.to_dtype(DType::U32)?.to_vec1()?;
+        if g.len() != k || g.iter().enumerate().any(|(i, &g)| g as usize != i / group) {
+            return Ok(None);
+        }
+    }
+    let words: Vec<u32> = qweight.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
+    let zeros: Vec<u32> = qzeros.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
+    let s: Vec<f32> = scales.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let mut w = GroupCodes::zeros(n, k, group);
+    for (c, row) in words.chunks_exact(n).enumerate() {
+        for (o, &word) in row.iter().enumerate() {
+            for b in 0..8 {
+                w.codes[o * k + c * 8 + b] = (word >> (4 * b) & 15) as u8;
+            }
+        }
+    }
+    for g in 0..groups {
+        for o in 0..n {
+            let zero = (zeros[g * (n / 8) + o / 8] >> (4 * (o % 8)) & 15) + 1;
+            w.scales[o * groups + g] = s[g * n + o];
+            w.offsets[o * groups + g] = -(zero as f32) * s[g * n + o];
+        }
+    }
+    Ok(Some(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +209,26 @@ mod tests {
         assert_eq!(gptq_component("model.layers.0.mlp.down_proj.scales"), Some(("model.layers.0.mlp.down_proj", "scales")));
         assert_eq!(gptq_component("model.layers.0.mlp.down_proj.g_idx"), Some(("model.layers.0.mlp.down_proj", "g_idx")));
         assert_eq!(gptq_component("model.layers.0.input_layernorm.weight"), None);
+    }
+
+    /// A last group shorter than the rest, and one group per output.
+    #[test]
+    fn group_codes_match_the_dense_weight() -> Result<()> {
+        let dev = Device::Cpu;
+        let (n, k) = (16usize, 40usize);
+        for group in [16usize, 32, usize::MAX] {
+            let groups = k.div_ceil(group);
+            let word = |i: usize| (i as u32 + 1).wrapping_mul(0x9E37_79B9);
+            let qweight = Tensor::from_vec((0..k * n / 8).map(word).collect::<Vec<_>>(), (k / 8, n), &dev)?;
+            let qzeros = Tensor::from_vec((0..groups * n / 8).map(word).collect::<Vec<_>>(), (groups, n / 8), &dev)?;
+            let scales = Tensor::from_vec((0..groups * n).map(|i| 0.01 + i as f32 * 1e-3).collect::<Vec<_>>(), (groups, n), &dev)?;
+            let codes = gptq_group_codes(&qweight, &qzeros, &scales, None, group)?.ok_or_else(|| anyhow!("in order"))?;
+            let dense = dequantize_gptq_linear(&qweight, &qzeros, &scales, None, group, &dev)?;
+            let (a, b) = (codes.dequantize()?.to_vec2::<f32>()?, dense.to_dtype(DType::F32)?.to_vec2::<f32>()?);
+            for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+                assert!((x - y).abs() < 1e-4, "group {group}: {x} vs {y}");
+            }
+        }
+        Ok(())
     }
 }

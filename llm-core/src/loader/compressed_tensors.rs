@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use anyhow::{anyhow, Result};
 use candle_core::{DType, Device, Tensor};
+use llm_kernel::group_q4::GroupCodes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressedTensorsFormat {
@@ -238,6 +239,50 @@ pub fn dequantize_pack_quantized_linear(
     Ok(Tensor::from_vec(out, (out_features, in_features), device)?)
 }
 
+/// The layer's 4-bit codes with their scales, unrounded. `None` when the row
+/// length is not a whole number of groups.
+pub fn pack_quantized_group_codes(
+    packed: &Tensor,
+    scale: &Tensor,
+    zero_point: Option<&Tensor>,
+    shape: Option<&Tensor>,
+    group: usize,
+    symmetric: bool,
+) -> Result<Option<GroupCodes>> {
+    let (n, words_per_row) = packed.dims2()?;
+    // Rows are padded to whole words; the stored shape has the real width.
+    let k = match shape {
+        Some(s) => match s.to_dtype(DType::I64)?.to_vec1::<i64>()?[..] {
+            [rows, cols] if rows == n as i64 && cols > 0 && (cols as usize).div_ceil(8) == words_per_row => cols as usize,
+            _ => return Ok(None),
+        },
+        None => words_per_row * 8,
+    };
+    if group == 0 || words_per_row == 0 || scale.dims2()? != (n, k.div_ceil(group)) {
+        return Ok(None);
+    }
+    let words: Vec<u32> = packed.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
+    let scales: Vec<f32> = scale.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
+    let zeros: Vec<f32> = match zero_point {
+        Some(z) => z.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?,
+        None => vec![if symmetric { 8.0 } else { 0.0 }; scales.len()],
+    };
+    if zeros.len() != scales.len() {
+        return Ok(None);
+    }
+    Ok(Some(GroupCodes {
+        codes: words
+            .chunks_exact(words_per_row)
+            .flat_map(|row| (0..k).map(|i| (row[i / 8] >> (4 * (i % 8)) & 15) as u8))
+            .collect(),
+        offsets: scales.iter().zip(&zeros).map(|(s, z)| -z * s).collect(),
+        scales,
+        out_features: n,
+        in_features: k,
+        group,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +312,27 @@ mod tests {
             .to_vec2::<f32>()
             .unwrap();
         assert_eq!(out[0], vec![0.0, 0.5, -0.5, 1.0, -1.0, 0.0, 2.0, -2.0]);
+    }
+
+    /// A last group shorter than the rest, and one group per output.
+    #[test]
+    fn group_codes_match_the_dense_weight() -> Result<()> {
+        let dev = Device::Cpu;
+        let (n, k) = (16usize, 40usize);
+        for group in [16usize, 32, usize::MAX] {
+            let groups = k.div_ceil(group);
+            let word = |i: usize| (i as u32 + 1).wrapping_mul(0x9E37_79B9);
+            let real = k - 3; // rows padded to whole words
+            let packed = Tensor::from_vec((0..k * n / 8).map(word).collect::<Vec<_>>(), (n, k / 8), &dev)?;
+            let shape = Tensor::from_vec(vec![n as i64, real as i64], 2, &dev)?;
+            let scales = Tensor::from_vec((0..groups * n).map(|i| 0.01 + i as f32 * 1e-3).collect::<Vec<_>>(), (n, groups), &dev)?;
+            let codes = pack_quantized_group_codes(&packed, &scales, None, Some(&shape), group, true)?.ok_or_else(|| anyhow!("kept"))?;
+            let dense = dequantize_pack_quantized_linear(&packed, &scales, None, Some(&shape), 4, group, true, &dev)?;
+            let (a, b) = (codes.dequantize()?.to_vec2::<f32>()?, dense.to_dtype(DType::F32)?.to_vec2::<f32>()?);
+            for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+                assert!((x - y).abs() < 1e-4, "group {group}: {x} vs {y}");
+            }
+        }
+        Ok(())
     }
 }

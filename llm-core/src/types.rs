@@ -301,6 +301,34 @@ pub struct BatchInput {
     pub adapters: Vec<Option<crate::adapter::AdapterId>>,
 }
 
+impl BatchInput {
+    /// The batch reduced to the sequences at `rows`, in that order.
+    pub fn select(&self, rows: &[usize]) -> Self {
+        fn pick<T: Clone>(v: &[T], rows: &[usize]) -> Vec<T> {
+            // Optional per-sequence lists are empty when unused.
+            rows.iter().filter_map(|&i| v.get(i).cloned()).collect()
+        }
+        let (mut token_ids, mut cu_seqlens) = (Vec::new(), vec![0]);
+        for &i in rows {
+            let (a, b) = (self.cu_seqlens[i] as usize, self.cu_seqlens[i + 1] as usize);
+            token_ids.extend_from_slice(&self.token_ids[a..b]);
+            cu_seqlens.push(token_ids.len() as u32);
+        }
+        Self {
+            seq_ids: pick(&self.seq_ids, rows),
+            token_ids,
+            cu_seqlens,
+            block_tables: pick(&self.block_tables, rows),
+            is_prefill: pick(&self.is_prefill, rows),
+            media: pick(&self.media, rows),
+            need_logits: pick(&self.need_logits, rows),
+            sampling: pick(&self.sampling, rows),
+            penalty_tokens: pick(&self.penalty_tokens, rows),
+            adapters: pick(&self.adapters, rows),
+        }
+    }
+}
+
 /// Output from a single forward pass.
 #[derive(Debug, Clone)]
 pub struct BatchOutput {

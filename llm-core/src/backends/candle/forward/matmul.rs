@@ -1,6 +1,7 @@
 //! Linear layers: Vulkan-resident, quantized (QMatMul) and dense weights.
 
 use super::super::*;
+use super::super::load::merge::MergedWeight;
 use super::step::{RangeState, Step};
 
 impl CandleBackend {
@@ -24,10 +25,17 @@ impl CandleBackend {
                     let x = ctx.get(input)?;
                     let mut dims = x.dims().to_vec();
                     let k = dims.pop().ok_or_else(|| anyhow!("matmul {weight}: scalar input"))?;
-                    let y = x.reshape(((), k))?.to_dtype(m.weight.dtype())?.matmul(&m.weight.t()?)?;
-                    let parts = llm_kernel::fused_step::split_columns(&y, m.bias.as_ref(), &m.sizes)?;
+                    let y = x.reshape(((), k))?;
+                    let act = x.dtype();
+                    let parts = match &m.weight {
+                        MergedWeight::Dense(w) => {
+                            let y = y.to_dtype(w.dtype())?.matmul(&w.t()?)?;
+                            llm_kernel::fused_step::split_columns(&y, m.bias.as_ref(), &m.sizes)?
+                        }
+                        MergedWeight::GroupQ4(w) => w.forward_split(&y.to_dtype(DType::BF16)?, m.bias.as_ref(), &m.sizes)?,
+                    };
                     for ((&j, &n), t) in m.ops.iter().zip(&m.sizes).zip(parts) {
-                        let t = t.reshape([dims.as_slice(), &[n]].concat())?;
+                        let t = t.reshape([dims.as_slice(), &[n]].concat())?.to_dtype(act)?;
                         if j == idx {
                             ctx.insert(output.clone(), t);
                         } else {
@@ -94,6 +102,8 @@ impl CandleBackend {
                         }
                     }
                     lead.ok_or_else(|| anyhow!("vulkan matmul group lost its leader {weight}"))?
+                } else if let Some(w) = self.group_q4.get(weight) {
+                    w.forward(&in_t)?
                 } else if let Some(qmatmul) = qmatmul_opt {
                     // On CUDA, candle-core's MMQ/MMVQ kernels quantize activations into
                     // Q8_1 blocks whose block sum `s` is stored as `f16` (max 65504).

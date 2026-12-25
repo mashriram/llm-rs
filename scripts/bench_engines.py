@@ -25,7 +25,7 @@ def body(model, prompt_words, max_tokens, stream):
     return json.dumps({
         "model": model, "messages": [{"role": "system", "content": f"Session {_uid}."},
                                      {"role": "user", "content": text + " Write a long story about it."}],
-        "max_tokens": max_tokens, "temperature": 0, "top_p": 1, "top_k": 0 if model != "vllm" else -1,
+        "max_tokens": max_tokens, "temperature": 0, "top_p": 1, "top_k": 0,
         "repetition_penalty": 1.0, "repeat_penalty": 1.0, "ignore_eos": True, "stream": stream,
     }).encode()
 
@@ -72,7 +72,7 @@ async def request(host, port, data, stream):
 
 
 async def level(a, u, n, stream):
-    reqs = [request(u.hostname, u.port, body(a.model, a.prompt_words, a.max_tokens, stream), stream) for _ in range(n)]
+    reqs = [request(u.hostname, u.port or 80, body(a.model, a.prompt_words, a.max_tokens, stream), stream) for _ in range(n)]
     t0 = time.perf_counter()
     res = await asyncio.gather(*reqs)
     return time.perf_counter() - t0, res

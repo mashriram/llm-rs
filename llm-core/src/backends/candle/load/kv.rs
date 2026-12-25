@@ -31,19 +31,22 @@ impl CandleBackend {
         if let Some(tp) = &self.tp {
             tp.all_reduce_sum(&mut [0.0])?;
         }
+        // Ranks measure free memory separately but must store KV alike: one
+        // that needs int8 pages decides for all.
+        let q8_ok = half_ok && flash_paged::paged_eligible(KvDtype::Q8, &self.device, head_dims.iter().copied());
+        let mut wants_q8 = q8_ok && auto_kv_wants_q8(&self.device, &meta, &kv_layers, self.device_share);
+        if let Some(tp) = &self.tp {
+            let mut votes = [wants_q8 as u8 as f32];
+            tp.all_reduce_sum(&mut votes)?;
+            wants_q8 = votes[0] > 0.0;
+        }
         let kv_dtype = match std::env::var("LLM_KV_DTYPE").as_deref() {
             Ok("q8") | Ok("Q8") => KvDtype::Q8,
             Ok("q4") | Ok("Q4") => KvDtype::Q4,
             Ok("f16") | Ok("F16") | Ok("bf16") | Ok("BF16") => KvDtype::F16,
             // Default `auto`: int8 pages when the F16 cache would not fit.
-            _ => {
-                let q8_ok = half_ok && flash_paged::paged_eligible(KvDtype::Q8, &self.device, head_dims.iter().copied());
-                if q8_ok && auto_kv_wants_q8(&self.device, &meta, &kv_layers, self.device_share) {
-                    KvDtype::Q8
-                } else {
-                    KvDtype::F16
-                }
-            }
+            _ if wants_q8 => KvDtype::Q8,
+            _ => KvDtype::F16,
         };
         self.use_paged_kv = half_ok && flash_paged::paged_eligible(kv_dtype, &self.device, head_dims.iter().copied());
         if kv_dtype == KvDtype::Q8 && !self.use_paged_kv && !self.device.is_cpu() {

@@ -211,12 +211,15 @@ extern "C" __global__ void split_columns(const T* __restrict__ x, const T* __res
     const int c1 = c < e0 ? e0 : c < e1 ? e1 : c < e2 ? e2 : n;
     o[m * c0 + r * (c1 - c0) + (c - c0)] = has_bias ? st(ld(x[i]) + ld(b[c])) : x[i];
 }
-extern "C" __global__ void swap_heads(const T* __restrict__ s, T* __restrict__ o, long long n, int x, int y, int d) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+struct __align__(4 * sizeof(T)) T4 { T v[4]; };
+extern "C" __global__ void swap_heads(const T* __restrict__ s, T* __restrict__ o, long long n, int x, int y, int d, int w) {
+    // A thread moves `w` (1 or 4) neighbours of a row.
+    const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * w;
     if (i >= n) return;
     const long long row = i / d, b = row / ((long long)x * y);
     const int k = (int)(i - row * d), xy = (int)(row - b * x * y), xi = xy / y, yi = xy - xi * y;
-    o[((b * y + yi) * x + xi) * d + k] = s[i];
+    T* to = o + ((b * y + yi) * x + xi) * d + k;
+    if (w == 4) *(T4*)to = *(const T4*)(s + i); else *to = s[i];
 }
 extern "C" __global__ void row_guard(const T* __restrict__ x, float* __restrict__ o, float* __restrict__ s, int d, float limit) {
     __shared__ float red[256];
@@ -400,13 +403,17 @@ extern "C" __global__ void argmax_rows(const T* __restrict__ x, unsigned long lo
         let (ni, xi, yi, di) = (n as i64, x as i32, y as i32, d as i32);
         {
             let (ts, os) = (t.storage_and_layout(), o.storage_and_layout());
+            // Four at once needs rows and buffers aligned to four values.
+            let w = if d % 4 == 0 && ts.1.start_offset() % 4 == 0 && os.1.start_offset() % 4 == 0 { 4 } else { 1 };
+            let wi = w as i32;
             macro_rules! go {
                 ($t:ty) => {{
                     let (tv, ov) = (v::<$t>(&ts.0, ts.1)?, v::<$t>(&os.0, os.1)?);
                     let mut l = f.builder();
-                    l.arg(&tv).arg(&ov).arg(&ni).arg(&xi).arg(&yi).arg(&di);
-                    // SAFETY: args match `swap_heads`; both tensors hold n values.
-                    unsafe { l.launch(blocks(n)) }.map_err(|e| anyhow!("swap_heads launch: {e:?}"))?;
+                    l.arg(&tv).arg(&ov).arg(&ni).arg(&xi).arg(&yi).arg(&di).arg(&wi);
+                    // SAFETY: args match `swap_heads`; both tensors hold n
+                    // values, and w divides n and both start offsets.
+                    unsafe { l.launch(blocks(n / w)) }.map_err(|e| anyhow!("swap_heads launch: {e:?}"))?;
                 }};
             }
             if t.dtype() == DType::BF16 {
@@ -548,9 +555,13 @@ mod tests {
     #[test]
     fn swap_heads_matches_transpose() -> Result<()> {
         for dev in devices() {
-            let t = Tensor::arange(0f32, 3.0 * 2.0 * 7.0 * 4.0, &dev)?.reshape((3, 2, 7, 4))?.to_dtype(DType::BF16)?;
             let vals = |t: &Tensor| -> Result<Vec<f32>> { Ok(t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?) };
-            assert_eq!(vals(&swap_heads(&t)?)?, vals(&t.transpose(1, 2)?.contiguous()?)?, "{dev:?}");
+            for (d, skip) in [(4, 0), (4, 1), (5, 0), (64, 0)] {
+                let n = 3 * 2 * 7 * d;
+                let t = (Tensor::arange(0u32, (n + skip) as u32, &dev)?.to_dtype(DType::F32)? * 0.5)?.to_dtype(DType::BF16)?;
+                let t = t.narrow(0, skip, n)?.reshape((3, 2, 7, d))?;
+                assert_eq!(vals(&swap_heads(&t)?)?, vals(&t.transpose(1, 2)?.contiguous()?)?, "{dev:?} {d} {skip}");
+            }
         }
         Ok(())
     }

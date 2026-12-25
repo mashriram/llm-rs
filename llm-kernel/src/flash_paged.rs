@@ -481,7 +481,7 @@ pub fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<
         let hd = q.dim(3)?;
         let dt = q.dtype();
         let half = matches!(dt, candle_core::DType::F16 | candle_core::DType::BF16);
-        if matches!(q.device(), Device::Cuda(_)) && half && hd <= 512 && hd % 8 == 0 {
+        if matches!(q.device(), Device::Cuda(_)) && half && hd > 0 && hd <= 512 && hd % 8 == 0 {
             let rows = |t: &Tensor| t.transpose(1, 2)?.contiguous();
             let out = candle_flash_attn::flash_attn(&rows(q)?, &rows(k)?, &rows(v)?, scale as f32, false)?;
             return Ok(out.transpose(1, 2)?);

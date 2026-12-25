@@ -26,6 +26,8 @@ pub(super) struct LoadedTensors {
     pub quantized_weights: HashMap<String, candle_core::quantized::QTensor>,
     /// Dense weights re-packed into quantized matmuls at load.
     pub packed_qmatmuls: HashMap<String, QMatMul>,
+    /// 4-bit layers kept in their checkpoint's own codes and scales.
+    pub group_q4: HashMap<String, llm_kernel::group_q4::GroupQ4>,
     /// Precomputed RoPE frequencies shipped with the checkpoint.
     pub config_rope_freqs: Option<Tensor>,
 }
@@ -57,9 +59,12 @@ impl CandleBackend {
         if let Some(plan) = &self.tp_plan {
             plan.localize_meta(&mut meta)?;
         }
-        let LoadedTensors { mut weights, quantized_weights, packed_qmatmuls, config_rope_freqs } = loaded;
+        let LoadedTensors { mut weights, quantized_weights, packed_qmatmuls, group_q4, config_rope_freqs } = loaded;
+        self.group_q4 = group_q4;
 
-        let graph = self.build_model_graph(path, is_gguf, &mut meta, &mut weights, &quantized_weights, packed_qmatmuls)?;
+        let mut graph = self.build_model_graph(path, is_gguf, &mut meta, &mut weights, &quantized_weights, packed_qmatmuls)?;
+        drop_zero_biases(&mut graph, &weights)?;
+        self.repack_shared_group_q4(&graph)?;
         self.prepare_dense_weights(&mut weights, &graph, config_rope_freqs)?;
         let kv_cache = self.configure_kv(&graph, &meta)?;
 
@@ -80,4 +85,22 @@ impl CandleBackend {
 
         Ok(meta)
     }
+}
+
+/// Some exporters (GPTQ tools) write an all-zero bias for layers that have
+/// none. Adding it would cost a kernel per layer and step.
+fn drop_zero_biases(graph: &mut ComputeGraph, weights: &HashMap<String, Tensor>) -> Result<()> {
+    let mut dropped = 0;
+    for op in &mut graph.ops {
+        let Operator::MatMul { bias, .. } = op else { continue };
+        let Some(b) = bias.as_ref().and_then(|b| weights.get(b)) else { continue };
+        if b.elem_count() > 0 && b.to_dtype(DType::F32)?.abs()?.max_all()?.to_scalar::<f32>()? == 0.0 {
+            *bias = None;
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        println!("  [matmul] {dropped} all-zero biases dropped");
+    }
+    Ok(())
 }

@@ -167,6 +167,9 @@ impl CandleBackend {
                 QMatMul::Tensor(t) | QMatMul::TensorF16(t) => t.dims2()?,
             });
         }
+        if let Some(w) = self.group_q4.get(name) {
+            return Ok((w.out_features(), w.in_features()));
+        }
         if let Some((n, k)) = self.vulkan.as_ref().and_then(|vk| vk.weight_shape(name)) {
             return Ok((n, k));
         }
@@ -179,6 +182,8 @@ impl CandleBackend {
             q.dequantize(&Device::Cpu)?
         } else if let Some(t) = self.weights.get(name) {
             if self.pretransposed_matmul_weights.contains(name) { t.t()?.contiguous()? } else { t.clone() }
+        } else if let Some(w) = self.group_q4.get(name) {
+            w.dequantize()?
         } else if let Some(q) = self.qmatmul_cache.lock().get(name) {
             match q {
                 QMatMul::QTensor(q) => q.dequantize(&Device::Cpu)?,

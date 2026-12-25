@@ -361,6 +361,76 @@ fn every_adapter_method_matches_its_merged_weights() -> Result<()> {
     Ok(())
 }
 
+/// A base sequence prefills alone, then decodes next to an adapted one: its
+/// history must be there whichever way each step is executed.
+#[test]
+fn a_base_sequence_keeps_its_history_when_an_adapted_one_joins() -> Result<()> {
+    let _turn = gpu_turn();
+    let base_dir = tmp("join");
+    write_model(&base_dir, &shape())?;
+    let base_w = candle_core::safetensors::load(base_dir.join("model.safetensors"), &Device::Cpu)?;
+    let (cfg, ad, _) = m_lora(&base_w)?;
+    let ad_dir = tmp("ad_join");
+    write_adapter(&ad_dir, cfg, &ad)?;
+    let mut b = CandleBackend::new();
+    b.load_weights(&base_dir)?;
+    b.load_adapter(1, &ad_dir)?;
+    let per = 16 / b.kv_cache_config().block_size.max(1) as u32 + 1;
+    // (sequence, tokens, adapter) per row; returns the first row's logits.
+    let step = |rows: &[(u64, &[u32], Option<u32>)], prefill: &[bool]| -> Result<Vec<f32>> {
+        let mut cu = vec![0u32];
+        for r in rows {
+            cu.push(cu[cu.len() - 1] + r.1.len() as u32);
+        }
+        let o = b.forward_pass(&BatchInput {
+            seq_ids: rows.iter().map(|r| r.0).collect(),
+            token_ids: rows.iter().flat_map(|r| r.1.to_vec()).collect(),
+            cu_seqlens: cu,
+            block_tables: rows.iter().map(|r| ((r.0 as u32 - 1) * per..r.0 as u32 * per).collect()).collect(),
+            is_prefill: prefill.to_vec(),
+            media: vec![],
+            need_logits: vec![true; rows.len()],
+            sampling: vec![],
+            penalty_tokens: vec![],
+            adapters: rows.iter().map(|r| r.2).collect(),
+        })?;
+        Ok(o.logits.ok_or_else(|| anyhow!("no logits"))?.swap_remove(0))
+    };
+    let prompt = [3u32, 14, 15, 92, 65];
+    step(&[(1, &prompt, None)], &[true])?;
+    let alone = step(&[(1, &[35], None)], &[false])?;
+    b.clear_sequence(1);
+    step(&[(1, &prompt, None)], &[true])?;
+    let joined = step(&[(1, &[35], None), (2, &[8, 9, 7], Some(1))], &[false, true])?;
+    close(&[joined], &[alone], "base row of a mixed step")?;
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&ad_dir);
+    Ok(())
+}
+
+/// Half-precision adapter files, as PEFT writes for half-precision models.
+#[test]
+fn a_half_precision_dora_adapter_loads() -> Result<()> {
+    let _turn = gpu_turn();
+    let base_dir = tmp("dora16");
+    write_model(&base_dir, &shape())?;
+    let base_w = candle_core::safetensors::load(base_dir.join("model.safetensors"), &Device::Cpu)?;
+    let (cfg, ad, _) = m_dora(&base_w)?;
+    let mut b = CandleBackend::new();
+    b.load_weights(&base_dir)?;
+    let plain = run(&b, &[None])?;
+    for (id, dt) in [(1, DType::F16), (2, DType::BF16)] {
+        let half = ad.iter().map(|(k, t)| Ok((k.clone(), t.to_dtype(dt)?))).collect::<Result<HashMap<_, _>>>()?;
+        let dir = tmp(&format!("ad_{dt:?}"));
+        write_adapter(&dir, cfg.clone(), &half)?;
+        b.load_adapter(id, &dir)?;
+        assert!(differs(&run(&b, &[Some(id)])?[0], &plain[0]), "{dt:?}: adapter had no effect");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&base_dir);
+    Ok(())
+}
+
 #[test]
 fn adapters_for_missing_layers_and_unsupported_methods_are_refused() -> Result<()> {
     let _turn = gpu_turn();

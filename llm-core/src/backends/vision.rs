@@ -207,8 +207,8 @@ impl VisionEncoder {
         //   default when metadata absent: 1 (safe: produces MORE tokens than needed, never fewer)
         let mut spatial_merge_size = 1;
         let mut is_deepstack_layers = vec![false; 24];
-        let mut image_mean = [0.5f32; 3];
-        let mut image_std = [0.5f32; 3];
+        let mut image_mean = None;
+        let mut image_std = None;
         let mut ffn_act = VisionAct::Gelu;
         let mut has_gguf_norm = false;
         let mut feature_layers: Option<Vec<usize>> = None;
@@ -264,11 +264,11 @@ impl VisionEncoder {
                 }
             };
             if let Some(m) = get_metadata_f32_3("clip.vision.image_mean") {
-                image_mean = m;
+                image_mean = Some(m);
                 has_gguf_norm = true;
             }
             if let Some(s) = get_metadata_f32_3("clip.vision.image_std") {
-                image_std = s;
+                image_std = Some(s);
                 has_gguf_norm = true;
             }
             let get_bool = |key: &str| match model.metadata.get(key) {
@@ -407,8 +407,8 @@ impl VisionEncoder {
                     ])
                 };
                 if !has_gguf_norm {
-                    if let Some(m) = parse_f32_3("image_mean") { image_mean = m; }
-                    if let Some(s) = parse_f32_3("image_std") { image_std = s; }
+                    if let Some(m) = parse_f32_3("image_mean") { image_mean = Some(m); }
+                    if let Some(s) = parse_f32_3("image_std") { image_std = Some(s); }
                 }
                 if !is_gguf {
                     if let Some(sz) = cfg.get("size") {
@@ -634,8 +634,9 @@ impl VisionEncoder {
             projection_dim,
             spatial_merge_size,
             is_deepstack_layers,
-            image_mean,
-            image_std,
+            // `encode` maps [0, 1] to [-1, 1] itself for a pooled tower.
+            image_mean: image_mean.unwrap_or(if pool > 1 { [0.0; 3] } else { [0.5; 3] }),
+            image_std: image_std.unwrap_or(if pool > 1 { [1.0; 3] } else { [0.5; 3] }),
             transpose_square_weights,
             feature_layers,
             ffn_act,

@@ -56,6 +56,7 @@
 
 use anyhow::{anyhow, Result};
 use candle_core::{DType, Device, Tensor};
+use llm_kernel::group_q4::GroupCodes;
 
 /// This codebase's only implemented MLX quantization mode/bit-widths.
 /// `mode` values other than `"affine"`, or `bits` values other than 4/8,
@@ -185,6 +186,27 @@ pub fn dequantize_mlx_linear(
 
     let t = Tensor::from_vec(dequant, (out_features, in_features), device)?;
     Ok(t.to_dtype(scales.dtype())?)
+}
+
+/// The layer's 4-bit codes with their scales and biases, unrounded.
+pub fn mlx_group_codes(weight: &Tensor, scales: &Tensor, biases: &Tensor, group: usize) -> Result<GroupCodes> {
+    let (n, packed) = weight.dims2()?;
+    let k = packed * 8;
+    if group == 0 || scales.dims2()? != (n, k.div_ceil(group)) || biases.dims2()? != (n, k.div_ceil(group)) {
+        return Err(anyhow!(
+            "MLX shapes disagree: weight {:?}, scales {:?}, biases {:?}, group size {group}",
+            weight.dims(), scales.dims(), biases.dims()
+        ));
+    }
+    let words: Vec<u32> = weight.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
+    Ok(GroupCodes {
+        codes: words.iter().flat_map(|w| (0..8).map(move |b| (w >> (4 * b) & 15) as u8)).collect(),
+        scales: scales.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?,
+        offsets: biases.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?,
+        out_features: n,
+        in_features: k,
+        group,
+    })
 }
 
 #[cfg(test)]
@@ -319,5 +341,26 @@ mod tests {
         for (g, e) in got.iter().zip(expected.iter()) {
             assert!((g - e).abs() < 1e-6, "got {g}, expected {e}");
         }
+    }
+
+    /// A last group shorter than the rest, and one group per output.
+    #[test]
+    fn group_codes_match_the_dense_weight() -> Result<()> {
+        let dev = Device::Cpu;
+        let (n, k) = (16usize, 40usize);
+        for group in [16usize, 32, usize::MAX] {
+            let groups = k.div_ceil(group);
+            let word = |i: usize| (i as u32 + 1).wrapping_mul(0x9E37_79B9);
+            let weight = Tensor::from_vec((0..k * n / 8).map(word).collect::<Vec<_>>(), (n, k / 8), &dev)?;
+            let scales = Tensor::from_vec((0..groups * n).map(|i| 0.01 + i as f32 * 1e-3).collect::<Vec<_>>(), (n, groups), &dev)?;
+            let biases = (&scales * -7.5)?;
+            let codes = mlx_group_codes(&weight, &scales, &biases, group)?;
+            let dense = dequantize_mlx_linear(&weight, &scales, &biases, group, 4, &dev)?;
+            let (a, b) = (codes.dequantize()?.to_vec2::<f32>()?, dense.to_dtype(DType::F32)?.to_vec2::<f32>()?);
+            for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+                assert!((x - y).abs() < 1e-4, "group {group}: {x} vs {y}");
+            }
+        }
+        Ok(())
     }
 }

@@ -83,7 +83,11 @@ impl CandleBackend {
                             }
                             Ok(crate::backends::attention::ImageGrid { start: offset + start - lo, rows: side, cols: side })
                         });
-                        grids.insert(batch.seq_ids[*si], of_seq.collect::<Result<_>>()?);
+                        let new: Vec<_> = of_seq.collect::<Result<_>>()?;
+                        // Keep images of earlier steps of this sequence.
+                        let all = grids.entry(batch.seq_ids[*si]).or_default();
+                        all.retain(|g| g.start < offset);
+                        all.extend(new);
                     }
                 }
                 media_spans.extend(spans);

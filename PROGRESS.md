@@ -1,5 +1,61 @@
 # Progress
 
+## 4-bit group-quantized weights run as stored on CUDA, 2026-12-25
+
+AWQ, GPTQ, MLX and compressed-tensors 4-bit layers used to be converted to
+Q4_0 at load, which rounds the weights a second time. `llm-kernel/src/group_q4.rs`
+now multiplies by the stored codes: every one of these formats is
+`scale[group] * code + offset[group]`.
+
+- One kernel for any layer shape and any group length that is a multiple of
+  32, or one group per output. int8 activations, one scale per 32 inputs.
+  Needs compute capability 8.0 or newer.
+- Still converted to Q4_0: finer groups, GPTQ with reordered columns,
+  tensor-parallel runs, layers beyond the VRAM budget, every non-CUDA device.
+- Sibling layers (q/k/v, gate/up of any graph) are merged, quantize their
+  shared input once and write their outputs separately, bias included.
+- `group_size: -1` was read as 128, and `bits` other than 4 was not
+  rejected for AWQ/GPTQ. Both fixed.
+
+Qwen2.5-1.5B AWQ over HTTP, tok/s at 1/8/32/64 requests: 121/703/1773/2574
+before, 138/1012/2538/3310 now, vLLM 143/1039/2943/3896. First token at one
+request: 13 ms, vLLM 24 ms. Greedy text equals vLLM's on 3 of 6 prompts
+(before: 0 of 6).
+
+**What still separates us from vLLM at 32/64 requests (about 14%).** Both
+engines sit at this laptop's 35 W limit, and our matmul takes the same time
+per step as vLLM's (8.1 ms). The rest is kernels and idle gaps around it:
+vLLM replays a recorded CUDA graph at every batch size, we do up to 8.
+Recording larger batches was tried and lost, because batch size and context
+length change too often. Kernel choices must be measured for seconds, not
+milliseconds: short runs end before the power limit applies, and favoured
+two changes that made the server slower.
+
+**Fixes from an external review of the previous commit:**
+
+- With Vulkan, a base sequence lost its history when an adapted one joined
+  its batch; such batches are now split.
+- DoRA adapters stored in half precision failed to load.
+- Tensor-parallel ranks could disagree on int8 KV.
+- Smaller: NVRTC check before the quantized matmul, dtype of merged
+  outputs, image grids overwritten by a later image, pixel normalization
+  default, benchmark script sampling settings.
+- Not changed: closed devices keep only a handle, not VRAM; `kv_write` slots
+  come from the block allocator, which bounds them.
+
+**Tests:** CPU 376 passed, CUDA (`llm-kernel`, `llm-core`) 146 passed.
+Greedy output of six other models is unchanged.
+
+**Later (format support):**
+
+- One weight type `scale[group] * table[code] + offset[group]` with a
+  16-entry table would also cover NVFP4, MXFP4 and NF4 without conversion;
+  an 8-bit variant would cover FP8 and MXFP8. All are converted today.
+- The same operation on Metal, Vulkan and CPU, and under tensor parallelism.
+- Checkpoints saved in Marlin layout.
+- Native FP8 (Hopper) and FP4 (Blackwell) instructions.
+- The documented limits of ATen IR export.
+
 ## Throughput and multimodal correctness, measured against llama.cpp and vLLM, 2026-12-25
 
 **Quantized matmul on CUDA (`llm-kernel/src/cuda_qmatmul.rs`).** candle
@@ -43,7 +99,8 @@ llama.cpp at 32 requests on all six models (1.12-2.03x), behind it for a
 single request on four of six; behind vLLM in throughput (BF16 up to 17%, AWQ
 18-66%); image requests slower than llama.cpp on two of three models.
 
-**Tests:** CPU 500 passed, CUDA (`llm-kernel`, `llm-core`) 138 passed.
+**Tests:** all CPU suites passed, CUDA (`llm-kernel`, `llm-core`) 138 passed.
+(This entry first said 500 CPU tests; the repo had 383 in total.)
 
 **Open:** single-request quantized decode; AWQ throughput; native image
 sizes; audio past 30 s; bidirectional image attention; no gain on

@@ -17,11 +17,12 @@ impl CandleBackend {
         packed_qmatmuls: HashMap<String, QMatMul>,
     ) -> Result<ComputeGraph> {
         // Build graph from ALL known weight names (dense + packed QMatMul + GGUF QTensor)
-        let names: Vec<String> = if weights.is_empty() && packed_qmatmuls.is_empty() {
+        let names: Vec<String> = if weights.is_empty() && packed_qmatmuls.is_empty() && self.group_q4.is_empty() {
             quantized_weights.keys().cloned().collect()
         } else {
             let mut n: Vec<String> = weights.keys().cloned().collect();
             n.extend(packed_qmatmuls.keys().cloned());
+            n.extend(self.group_q4.keys().cloned());
             n
         };
         if !packed_qmatmuls.is_empty() {

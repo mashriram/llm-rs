@@ -195,7 +195,9 @@ pub(crate) fn forward(qm: &QMatMul, qt: &QTensor, x: &Tensor) -> Result<Tensor> 
     let k = x.dim(D::Minus1)?;
     let rows = x.elem_count() / k.max(1);
     match kernels(qt.dtype()) {
-        Some(kn) if rows > 0 && qt.rank() == 2 && k % qt.dtype().block_size() == 0 => {
+        // Without NVRTC there is no quantizer (reported once by the probe);
+        // candle's own kernels still work, less accurately.
+        Some(kn) if crate::fused_delta::nvrtc_available() && rows > 0 && qt.rank() == 2 && k % qt.dtype().block_size() == 0 => {
             let matrix = rows >= kn.matrix_from;
             run(&kn, matrix, qt, x)
         }
