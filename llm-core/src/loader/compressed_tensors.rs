@@ -86,6 +86,11 @@ pub fn detect_compressed_tensors(config: &serde_json::Value) -> Result<Option<Co
     ))
 }
 
+/// The value of every E4M3FN byte.
+pub fn fp8_e4m3_values() -> [f32; 256] {
+    std::array::from_fn(|b| fp8_e4m3fn_to_f32(b as u8))
+}
+
 /// Convert a single IEEE-754 E4M3FN byte to `f32`.
 #[inline]
 pub fn fp8_e4m3fn_to_f32(b: u8) -> f32 {

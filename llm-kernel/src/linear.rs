@@ -50,34 +50,49 @@ pub fn quantize_dense(dense: &Tensor, dt: GgmlDType) -> Result<Option<QTensor>> 
     if dense.rank() != 2 || dense.dim(1)? == 0 || dense.dim(1)? % dt.block_size() != 0 {
         return Ok(None);
     }
-    // Rows are quantized independently: large weights in parts, on several
-    // threads, each widened to F32 only while it is worked on.
-    const PART: usize = 4 << 20;
     let (rows, cols) = dense.dims2()?;
-    let per = (PART / cols).max(1);
-    let one = |start: usize| -> Result<QTensor> {
-        // `QTensor::quantize` reads from the start of the storage, whatever
-        // the tensor's offset: give it a copy of its own.
-        let part = dense.narrow(0, start, per.min(rows - start))?;
-        Ok(QTensor::quantize(&part.to_dtype(DType::F32)?.force_contiguous()?, dt)?)
-    };
-    if rows <= per {
-        return Ok(Some(one(0)?));
-    }
-    let starts: Vec<usize> = (0..rows).step_by(per).collect();
-    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8));
-    let share = starts.len().div_ceil(threads);
-    let parts: Vec<Result<Vec<QTensor>>> = std::thread::scope(|s| {
-        let work: Vec<_> = starts.chunks(share).map(|c| s.spawn(|| c.iter().map(|&r| one(r)).collect::<Result<Vec<_>>>())).collect();
-        work.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a quantization thread stopped early")))).collect()
-    });
-    let mut bytes = Vec::with_capacity(rows * (cols / dt.block_size()) * dt.type_size());
-    for part in parts {
-        for q in part? {
-            bytes.extend_from_slice(&q.data()?);
+    // `QTensor::quantize` reads from the start of the storage, whatever the
+    // tensor's offset: each part gets a copy of its own.
+    quantize_rows(rows, cols, dt, |start, n| Ok(dense.narrow(0, start, n)?.to_dtype(DType::F32)?.force_contiguous()?)).map(Some)
+}
+
+/// Quantizes a `[rows, cols]` weight that `part(start, n)` supplies as F32,
+/// `n` rows at a time. Rows are quantized independently: large weights in
+/// parts, on several threads, each widened only while it is worked on.
+pub fn quantize_rows(
+    rows: usize,
+    cols: usize,
+    dt: GgmlDType,
+    part: impl Fn(usize, usize) -> Result<Tensor> + Sync,
+) -> Result<QTensor> {
+    // A part's buffers stay in a core's cache, and small enough that the
+    // allocator reuses them instead of asking the system for zeroed pages.
+    const PART: usize = 1 << 16;
+    /// Values worth a thread of their own.
+    const SHARE: usize = 4 << 20;
+    let per = (PART / cols.max(1)).max(1);
+    let row = cols / dt.block_size() * dt.type_size();
+    let one = |start: usize, out: &mut [u8]| -> Result<()> {
+        let xs = part(start, per.min(rows - start))?;
+        if crate::quantize::supports(dt) {
+            return crate::quantize::blocks(dt, &xs.flatten_all()?.to_vec1::<f32>()?, out);
         }
+        out.copy_from_slice(&QTensor::quantize(&xs, dt)?.data()?);
+        Ok(())
+    };
+    let mut bytes = vec![0u8; rows * row];
+    let mut parts: Vec<(usize, &mut [u8])> = bytes.chunks_mut((per * row).max(1)).enumerate().map(|(i, out)| (i * per, out)).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8)).min((rows * cols).div_ceil(SHARE).max(1));
+    let share = parts.len().div_ceil(threads).max(1);
+    if threads == 1 {
+        parts.into_iter().try_for_each(|(start, out)| one(start, out))?;
+    } else {
+        std::thread::scope(|s| -> Result<()> {
+            let work: Vec<_> = parts.chunks_mut(share).map(|c| s.spawn(|| c.iter_mut().try_for_each(|(start, out)| one(*start, out)))).collect();
+            work.into_iter().try_for_each(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a quantization thread stopped early"))))
+        })?;
     }
-    Ok(Some(QTensor::new(QStorage::from_data(bytes.into(), &Device::Cpu, dt)?, (rows, cols))?))
+    Ok(QTensor::new(QStorage::from_data(bytes.into(), &Device::Cpu, dt)?, (rows, cols))?)
 }
 
 /// Run a single linear projection `x @ weight^T` using either the compact

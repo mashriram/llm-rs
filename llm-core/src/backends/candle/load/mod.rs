@@ -48,6 +48,8 @@ impl CandleBackend {
             && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
         self.weights_from_gguf = is_gguf;
         self.tp_plan = None;
+        self.host_tables.clear();
+        self.vision_probe = None;
 
         self.select_device(path)?;
 
@@ -91,6 +93,14 @@ impl CandleBackend {
 
         Ok(meta)
     }
+}
+
+/// Weights the graph's plain matmuls read.
+pub(super) fn matmul_weights(graph: &ComputeGraph) -> impl Iterator<Item = &str> {
+    graph.ops.iter().filter_map(|op| match op {
+        Operator::MatMul { weight, .. } => Some(weight.as_str()),
+        _ => None,
+    })
 }
 
 /// Some exporters (GPTQ tools) write an all-zero bias for layers that have

@@ -67,17 +67,25 @@ impl GroupCodes {
 
     /// `[out, in]` F32 on the host.
     pub fn dequantize(&self) -> Result<Tensor> {
+        self.dequantize_rows(0, self.out_features)
+    }
+
+    /// Outputs `start..start + n` of [`Self::dequantize`].
+    pub fn dequantize_rows(&self, start: usize, n: usize) -> Result<Tensor> {
         let (k, g) = (self.in_features, self.groups());
-        let w: Vec<f32> = self
-            .codes
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                let at = i / k * g + i % k / self.group;
-                self.scales[at] * c as f32 + self.offsets[at]
-            })
-            .collect();
-        Ok(Tensor::from_vec(w, (self.out_features, k), &Device::Cpu)?)
+        ensure!(
+            self.codes.len() == self.out_features * k && self.scales.len() == self.out_features * g && self.offsets.len() == self.scales.len(),
+            "group-quantized weight {}x{k} (group {}): wrong number of codes or scales", self.out_features, self.group
+        );
+        ensure!(start + n <= self.out_features, "outputs {start}+{n} of {}", self.out_features);
+        let mut w = Vec::with_capacity(n * k);
+        for (o, row) in self.codes.chunks_exact(k.max(1)).enumerate().skip(start).take(n) {
+            for (i, codes) in row.chunks(self.group.max(1)).enumerate() {
+                let (scale, offset) = (self.scales[o * g + i], self.offsets[o * g + i]);
+                w.extend(codes.iter().map(|&c| scale * c as f32 + offset));
+            }
+        }
+        Ok(Tensor::from_vec(w, (n, k), &Device::Cpu)?)
     }
 
     /// Whether the kernel takes this layer on `device`.

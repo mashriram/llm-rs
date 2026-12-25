@@ -399,7 +399,6 @@ impl VisionEncoder {
         } else {
             // Load from Safetensors onto CPU first, then upload ONLY vision/projector
             // tensors to `device` so we never duplicate the entire LLM in GPU VRAM.
-            let cpu = Device::Cpu;
             let is_vision_key = |k: &str| {
                 k.contains("vision")
                     || k.contains("visual")
@@ -407,12 +406,21 @@ impl VisionEncoder {
                     || k.contains("position_embedding")
                     || k.contains("multi_modal_projector")
             };
-            let loaded = crate::loader::safetensors::load_filtered(path, &cpu, is_vision_key)?;
+            let files = crate::loader::safetensors::files(path)?;
+            let map = crate::loader::st_map::SafetensorsMap::open(&files, is_vision_key)?;
+            let mut names: Vec<&String> = map.names().collect();
+            names.sort_unstable();
 
             let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
-            for (k, v) in loaded {
-                raw_weights.insert(k, v.to_dtype(vision_dtype)?.to_device(device)?);
-            }
+            crate::loader::gguf_map::map_in_order(
+                names.len(),
+                2 * crate::loader::gguf_map::load_threads(),
+                |i| Ok(map.tensor(names[i])?.to_dtype(vision_dtype)?),
+                |i, t| {
+                    raw_weights.insert(names[i].clone(), t.to_device(device)?);
+                    Ok(())
+                },
+            )?;
 
             // If config.json is present in the parent or same folder, parse it
             let config_json = if path.is_dir() {

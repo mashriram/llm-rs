@@ -95,6 +95,8 @@ pub struct CandleBackend {
     audio_encoder: Mutex<Option<std::sync::Arc<AudioEncoder>>>,
     /// Where to load each encoder from (set when its load-time probe passed).
     vision_src: Option<std::path::PathBuf>,
+    /// The vision encoder's load-time check, when it runs beside the load.
+    vision_probe: Option<std::thread::JoinHandle<Result<ImageSizing>>>,
     audio_src: Option<std::path::PathBuf>,
     gpu_kv_cache: Mutex<HashMap<(usize, BlockId), BlockData>>,
     /// Per-(sequence, source-layer) cache of the already-repeated/transposed/
@@ -282,6 +284,7 @@ impl CandleBackend {
             vision_encoder: Mutex::new(None),
             audio_encoder: Mutex::new(None),
             vision_src: None,
+            vision_probe: None,
             audio_src: None,
             gpu_kv_cache: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),

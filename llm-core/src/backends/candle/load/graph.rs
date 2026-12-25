@@ -23,6 +23,7 @@ impl CandleBackend {
             let mut n: Vec<String> = weights.keys().cloned().collect();
             n.extend(packed_qmatmuls.keys().cloned());
             n.extend(self.group_q4.keys().cloned());
+            n.extend(self.host_tables.keys().cloned());
             n
         };
         if !packed_qmatmuls.is_empty() {

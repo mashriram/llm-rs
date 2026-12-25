@@ -44,6 +44,35 @@ F16 would need 17.7 GiB for 129k tokens; 4-bit takes 4.71 GiB.
 Planned next to this: run-time mixing of fine-tuned adapters,
 `docs/adapters-plan.md`.
 
+## Quantized safetensors: start-up under 5 s, less memory (2026-12-25)
+
+Qwen3.5-4B, time from launch until `/health` answers, RTX 2000 Ada 8 GB:
+
+| Format | Before | Now | Now, files not cached | Decode @1 / @8 before | now | Peak VRAM before | now | Peak private RAM before | now |
+|---|---|---|---|---|---|---|---|---|---|
+| FP8 | 7.9 s | 3.4 s | 4.3 s | 7.4 / 54 tok/s | 28.2 / 179 | 7678 MB | 6142 | 5427 MB | 1828 |
+| AWQ | 9.2 s | 3.4 s | 3.6 s | 41.8 / 250 | 41.8 / 249 | 5678 MB | 4382 | 3475 MB | 2429 |
+| GPTQ | 7.5 s | 2.9 s | 3.1 s | 47.1 / 274 | 47.1 / 273 | 4990 MB | 3870 | 3285 MB | 2225 |
+
+- Word tables of safetensors models are read in place from the file, as GGUF's
+  already were. A tied output layer beside quantized layers is quantized
+  straight from the file (`HostTable`, `keep_tables_in_file`).
+- An `lm_head` that only repeats the tied word table is loaded once. FP8 ran
+  that copy from host RAM, which is why it decoded at 7 tok/s.
+- Layers that experts or state-space mixers read become blocks while they are
+  decoded, not after a trip to the device and back.
+- Workers decode ahead of the uploads (`map_in_order`) instead of stopping
+  after each batch, and the vision encoder's check runs beside the load when
+  the device holds both.
+- `Q8_0`/`Q4_0` quantization is vectorized (`llm-kernel/src/quantize.rs`),
+  byte for byte equal to candle's, and expands a few rows at a time.
+
+Checked: greedy output of eight model families unchanged; text and image
+answers on all three formats; 201 CUDA and 399 CPU tests.
+
+Open: models that run through an exported ATen graph still copy their lookup
+tables to host RAM (Gemma-4 HF: 4.4 GiB).
+
 ## Memory and start-up (2026-12-25)
 
 - GGUF weights are read in place from the mapped file; safetensors layers are

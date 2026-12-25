@@ -6,10 +6,15 @@ use super::super::*;
 use super::hf_quant::Format;
 use super::{placement, LoadedTensors};
 use crate::loader::compressed_tensors::CompressedTensorsFormat;
-use crate::loader::gguf_map::{load_threads, map_parallel};
+use crate::loader::gguf_map::{load_threads, map_in_order, HostTable};
 use crate::loader::st_map::SafetensorsMap;
 use candle_core::quantized::QTensor;
+use std::collections::HashSet;
 use llm_kernel::group_q4::{GroupQ4, PackedCodes};
+
+const WORD_TABLE: &str = "model.embed_tokens.weight";
+/// The output layer's name in the graph of a model with tied embeddings.
+const TIED_HEAD: &str = "lm_head.weight";
 
 impl CandleBackend {
     /// Model metadata and tensors from the HF model directory (or file) at `path`.
@@ -282,15 +287,44 @@ impl CandleBackend {
                 } else {
                     ms_quant.map(Format::Micro)
                 };
-                let (layers, plain) = match &format {
+                let (layers, mut plain) = match &format {
                     Some(f) => f.split(&map),
                     None => (Vec::new(), map.names().cloned().collect()),
                 };
+                // Some exporters write a tied head out as a second copy of the
+                // word table. Reading it would double their memory.
+                if meta.tie_word_embeddings && !will_use_aten_ir && plain.iter().any(|n| n == TIED_HEAD) {
+                    if map.same_tensor(TIED_HEAD, WORD_TABLE)? {
+                        println!("  [weights] {TIED_HEAD} is a copy of {WORD_TABLE}: loaded once");
+                        plain.retain(|n| n != TIED_HEAD);
+                    } else {
+                        tracing::warn!("the config ties {TIED_HEAD} to {WORD_TABLE}, but the checkpoint's two tensors differ; using both");
+                    }
+                }
+                let map = std::sync::Arc::new(map);
+                if meta.has_vision_encoder {
+                    self.start_vision_probe(path, &map);
+                }
                 let mut cpu_tensors: HashMap<String, Tensor> = HashMap::new();
-                let packed_bytes = match &format {
-                    Some(f) => self.load_quantized_layers(f, &map, &layers, packed_qmatmuls, group_q4, &mut cpu_tensors)?,
-                    None => 0,
-                };
+                let mut packed_bytes = 0;
+                if let Some(f) = &format {
+                    // Weights another operator than a plain matmul reads
+                    // (experts, state-space mixers) have to be blocks.
+                    let names: Vec<String> = layers.iter().map(|b| format!("{b}.weight")).chain(plain.iter().cloned()).collect();
+                    let blocks_only: HashSet<String> = match scan_tensors(&names) {
+                        Ok(group) if !will_use_aten_ir => {
+                            let graph = build_graph(&meta, &group);
+                            let plain: HashSet<&str> = super::matmul_weights(&graph).collect();
+                            names[..layers.len()].iter().filter(|n| !plain.contains(n.as_str())).cloned().collect()
+                        }
+                        // The graph comes from elsewhere: `repack_shared_group_q4`.
+                        _ => HashSet::new(),
+                    };
+                    packed_bytes = self.load_quantized_layers(f, &map, &layers, &blocks_only, packed_qmatmuls, group_q4, &mut cpu_tensors)?;
+                }
+                if !will_use_aten_ir && !self.explicit_dequantize {
+                    packed_bytes += self.keep_tables_in_file(&map, &meta, &mut plain, packed_qmatmuls)?;
+                }
 
                 // Weight-driven zero-centered RMSNorm detection (model-agnostic: works
                 // for Gemma 2/3, Qwen 3.5, and any future HF architecture that stores
@@ -370,6 +404,7 @@ impl CandleBackend {
         format: &Format,
         map: &SafetensorsMap,
         layers: &[String],
+        blocks_only: &HashSet<String>,
         packed: &mut HashMap<String, QMatMul>,
         group_q4: &mut HashMap<String, GroupQ4>,
         dense: &mut HashMap<String, Tensor>,
@@ -386,12 +421,22 @@ impl CandleBackend {
         let blocks = format.blocks();
         let own_codes = !self.explicit_dequantize && self.tp_plan.is_none() && llm_kernel::group_q4::has_kernel(&self.device);
         let decode = |base: &str, own_codes: bool| -> Result<Host> {
-            if own_codes {
-                if let Some(c) = format.codes(map, base)?.filter(|c| c.fits(&self.device)) {
-                    return Ok(Host::Codes(PackedCodes::new(&c)?));
+            // Codes are in the weight's own order, so they expand faster than
+            // most formats' tensors do.
+            let codes = format.codes(map, base)?;
+            let codes = match codes {
+                Some(c) if own_codes && c.fits(&self.device) => return Ok(Host::Codes(PackedCodes::new(&c)?)),
+                c => c,
+            };
+            if !self.explicit_dequantize && self.tp_plan.is_none() {
+                if let Some(q) = format.quantize(map, base, codes.as_ref(), blocks)? {
+                    return Ok(Host::Blocks(q));
                 }
             }
-            let w = format.dense(map, base)?;
+            let w = match codes {
+                Some(c) => c.dequantize()?,
+                None => format.dense(map, base)?,
+            };
             if !self.explicit_dequantize {
                 let shard = match &self.tp_plan {
                     Some(p) => p.shard_dense(&format!("{base}.weight"), &w)?,
@@ -407,12 +452,17 @@ impl CandleBackend {
         let (mut used, mut kept, mut in_blocks) = (0u64, 0, 0);
         // Layers whose own codes do not fit any more, for a second pass.
         let mut later: Vec<&String> = Vec::new();
-        let batch = 2 * load_threads();
         for (own_codes, layers) in [(own_codes, layers.iter().collect::<Vec<_>>()), (false, Vec::new())] {
             let layers = if layers.is_empty() { std::mem::take(&mut later) } else { layers };
-            for chunk in layers.chunks(batch) {
-                let decoded = map_parallel(chunk.len(), |i| decode(chunk[i], own_codes).with_context(|| format!("layer {}", chunk[i])))?;
-                for (base, host) in chunk.iter().zip(decoded) {
+            map_in_order(
+                layers.len(),
+                2 * load_threads(),
+                |i| {
+                    let own_codes = own_codes && !blocks_only.contains(&format!("{}.weight", layers[i]));
+                    decode(layers[i], own_codes).with_context(|| format!("layer {}", layers[i]))
+                },
+                |i, host| {
+                    let base = layers[i];
                     let name = format!("{base}.weight");
                     match host {
                         Host::Codes(c) if used + c.size_in_bytes() as u64 > budget => later.push(base),
@@ -437,8 +487,9 @@ impl CandleBackend {
                             dense.insert(name, t);
                         }
                     }
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
         println!(
             "  [weights] {}: {kept} layers run as stored, {in_blocks} as {blocks:?}, {} dense",
@@ -448,13 +499,57 @@ impl CandleBackend {
         Ok(used)
     }
 
+    /// Leaves word tables in the mapped file, where a lookup reads single
+    /// rows, and takes them out of `plain`. A table that also is the output
+    /// layer is multiplied as a whole: beside quantized layers it gets 8-bit
+    /// blocks for that, in a dense model it stays with the other weights.
+    /// Returns the bytes placed on the device.
+    fn keep_tables_in_file(
+        &mut self,
+        map: &std::sync::Arc<SafetensorsMap>,
+        meta: &ModelMeta,
+        plain: &mut Vec<String>,
+        packed: &mut HashMap<String, QMatMul>,
+    ) -> Result<u64> {
+        let tied = !plain.iter().any(|n| n == TIED_HEAD) && !packed.contains_key(TIED_HEAD) && !self.group_q4.contains_key(TIED_HEAD);
+        let (mut used, mut rest) = (0, Vec::with_capacity(plain.len()));
+        for name in std::mem::take(plain) {
+            let sharded = self.tp_plan.as_ref().is_some_and(|p| p.spec(&name).is_some());
+            if sharded || self.use_vram_embeddings || !placement::is_lookup_table(&name) {
+                rest.push(name);
+                continue;
+            }
+            let Some(table) = HostTable::from_safetensors(map, &name)? else {
+                rest.push(name);
+                continue;
+            };
+            if tied && name == WORD_TABLE {
+                let blocks = if packed.is_empty() || !meta.tie_word_embeddings {
+                    None
+                } else {
+                    table.quantize(candle_core::quantized::GgmlDType::Q8_0)?
+                };
+                let Some(q) = blocks else {
+                    rest.push(name);
+                    continue;
+                };
+                let q = llm_kernel::linear::to_device(q, &self.device)?;
+                used += q.storage_size_in_bytes() as u64;
+                packed.insert(TIED_HEAD.to_string(), QMatMul::from_qtensor(q)?);
+            }
+            self.host_tables.insert(name, table);
+        }
+        *plain = rest;
+        Ok(used)
+    }
+
     /// Places the dense tensors under the budget that is left (see
     /// `placement.rs`), decided from their shapes before any is read.
     fn load_plain_tensors(
         &self,
         map: &SafetensorsMap,
         names: Vec<String>,
-        mut decoded: HashMap<String, Tensor>,
+        decoded: HashMap<String, Tensor>,
         zero_centered_norms: bool,
         used: u64,
         weights: &mut HashMap<String, Tensor>,
@@ -489,19 +584,19 @@ impl CandleBackend {
                 None => Ok(t),
             }
         };
-        for chunk in all.chunks(2 * load_threads()) {
-            let given: Vec<Option<Tensor>> = chunk.iter().map(|n| decoded.remove(n)).collect();
-            let host = map_parallel(chunk.len(), |i| {
-                let t = match &given[i] {
-                    Some(t) => t.clone(),
-                    None => map.tensor(&chunk[i])?,
-                };
-                finish(&chunk[i], t)
-            })?;
-            for (name, t) in chunk.iter().zip(host) {
+        let decoded = Mutex::new(decoded);
+        map_in_order(
+            all.len(),
+            2 * load_threads(),
+            |i| {
+                let given = decoded.lock().remove(&all[i]);
+                finish(&all[i], given.map_or_else(|| map.tensor(&all[i]), Ok)?)
+            },
+            |i, t| {
+                let name = &all[i];
                 if !plan.on_device.contains(name) {
                     weights.insert(name.clone(), t);
-                    continue;
+                    return Ok(());
                 }
                 match t.to_device(&self.device) {
                     Ok(d) => {
@@ -516,8 +611,8 @@ impl CandleBackend {
                         weights.insert(name.clone(), t);
                     }
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 }

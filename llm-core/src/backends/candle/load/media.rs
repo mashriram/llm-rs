@@ -3,7 +3,59 @@
 
 use super::super::*;
 
+/// Loads the vision encoder at `path`, runs it once and drops it: how many
+/// embeddings an image becomes, or why the encoder cannot run.
+fn probe_vision(path: &Path, dev: &Device, compute_dtype: DType) -> Result<ImageSizing> {
+    let probe_on = |d: &Device| -> Result<ImageSizing> {
+        let enc = VisionEncoder::load(path, d)?;
+        let dt = if d.is_cpu() { DType::F32 } else { compute_dtype };
+        let run = |w: usize, h: usize| -> Result<usize> {
+            let n = enc.encode(&Tensor::zeros((1, 3, h, w), dt, d)?)?.dim(1)?;
+            d.synchronize()?;
+            Ok(n)
+        };
+        let Some(native) = enc.native else {
+            return Ok(ImageSizing::Fixed { side: enc.image_size, tokens: run(enc.image_size, enc.image_size)? });
+        };
+        // A shape with unlike sides shows whether rows and columns are told
+        // apart.
+        let (w, h) = native.target(640, 400);
+        let (got, want) = (run(w, h)?, native.tokens(640, 400));
+        if got != want {
+            return Err(anyhow!("a {w}x{h} image became {got} embeddings instead of {want}"));
+        }
+        Ok(native)
+    };
+    // On the device (fast). The host only measures: requests always run on
+    // the compute device. It is tried only when the device lacked memory; any
+    // other failure (unsupported weights, ...) would happen there too.
+    probe_on(dev).or_else(|e| {
+        if format!("{e:?}").contains("OUT_OF_MEMORY") {
+            tracing::info!("vision probe ran out of device memory; measuring on the host");
+            probe_on(&Device::Cpu)
+        } else {
+            Err(e)
+        }
+    })
+}
+
 impl CandleBackend {
+    /// Starts the vision check beside the weight load when the device holds
+    /// both; [`Self::attach_media_encoders`] collects it, or runs it itself.
+    pub(super) fn start_vision_probe(&mut self, path: &Path, map: &crate::loader::st_map::SafetensorsMap) {
+        // The encoder is as large as the part of the files the text model
+        // leaves out, or smaller.
+        let (_, all) = map.sizes();
+        if self.device.is_cpu() || self.custom_mmproj_path.is_some() || all > self.gpu_cache_budget {
+            return;
+        }
+        let (path, dev, dtype) = (path.to_path_buf(), self.device.clone(), self.compute_dtype);
+        self.vision_probe = std::thread::Builder::new()
+            .name("vision-probe".into())
+            .spawn(move || probe_vision(&path, &dev, dtype))
+            .ok();
+    }
+
     /// Attaches (lazily loaded) media encoders and updates `meta`'s media fields.
     pub(super) fn attach_media_encoders(&mut self, path: &Path, meta: &mut ModelMeta) -> Result<()> {
         let dev = self.device.clone();
@@ -57,39 +109,12 @@ impl CandleBackend {
         }
         if meta.has_vision_encoder {
             let vision_path = media_path();
-            let probe_on = |d: &Device| -> Result<ImageSizing> {
-                let enc = VisionEncoder::load(&vision_path, d)?;
-                let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
-                let run = |w: usize, h: usize| -> Result<usize> {
-                    let n = enc.encode(&Tensor::zeros((1, 3, h, w), dt, d)?)?.dim(1)?;
-                    d.synchronize()?;
-                    Ok(n)
-                };
-                let Some(native) = enc.native else {
-                    return Ok(ImageSizing::Fixed { side: enc.image_size, tokens: run(enc.image_size, enc.image_size)? });
-                };
-                // A shape with unlike sides shows whether rows and columns
-                // are told apart.
-                let (w, h) = native.target(640, 400);
-                let (got, want) = (run(w, h)?, native.tokens(640, 400));
-                if got != want {
-                    return Err(anyhow!("a {w}x{h} image became {got} embeddings instead of {want}"));
-                }
-                Ok(native)
+            let started = self.vision_probe.take();
+            let probe = match started.map(|h| h.join()) {
+                Some(Ok(r)) => r,
+                // Not started early, or it died: measure now.
+                _ => probe_vision(&vision_path, &dev, self.compute_dtype),
             };
-            // On the device while it is still empty (fast); the encoder is
-            // dropped right after. The host probe only measures, it never
-            // serves requests - those always run on the compute device.
-            // Retry on the host only when the device lacked memory; any other
-            // failure (unsupported weights, ...) would fail there too.
-            let probe = probe_on(&dev).or_else(|e| {
-                if format!("{e:?}").contains("OUT_OF_MEMORY") {
-                    tracing::info!("vision probe ran out of device memory; measuring on the host");
-                    probe_on(&Device::Cpu)
-                } else {
-                    Err(e)
-                }
-            });
             match probe {
                 Ok(sizing) => {
                     let size = match sizing {

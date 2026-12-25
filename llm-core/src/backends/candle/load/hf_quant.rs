@@ -4,9 +4,10 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use candle_core::quantized::GgmlDType;
-use candle_core::{Device, Tensor};
+use candle_core::quantized::{GgmlDType, QTensor};
+use candle_core::{DType, Device, Tensor};
 use llm_kernel::group_q4::GroupCodes;
+use llm_kernel::linear::quantize_rows;
 use safetensors::Dtype;
 
 use super::placement::layer_index;
@@ -124,6 +125,38 @@ impl Format {
         }
     }
 
+    /// The layer's weight quantized to `dt`, expanding a few rows at a time.
+    /// `None` when the format, or `dt`, does not allow that.
+    pub fn quantize(&self, m: &SafetensorsMap, base: &str, codes: Option<&GroupCodes>, dt: GgmlDType) -> Result<Option<QTensor>> {
+        let whole_blocks = |cols: usize| cols > 0 && cols % dt.block_size() == 0;
+        if let Some(c) = codes {
+            return if whole_blocks(c.in_features) {
+                quantize_rows(c.out_features, c.in_features, dt, |start, n| c.dequantize_rows(start, n)).map(Some)
+            } else {
+                Ok(None)
+            };
+        }
+        let Self::Fp8 = self else { return Ok(None) };
+        let Some((&[rows, cols], bytes)) = m.raw_fp8(&format!("{base}.weight"))? else { return Ok(None) };
+        let scales = m.tensor(&format!("{base}.weight_scale"))?;
+        // One scale per output, or one for all; other shapes take `dense`.
+        let per_output = scales.dims().first() == Some(&rows) && scales.elem_count() == rows;
+        if !whole_blocks(cols) || !(per_output || scales.elem_count() == 1) {
+            return Ok(None);
+        }
+        let scales = scales.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let values = ct::fp8_e4m3_values();
+        quantize_rows(rows, cols, dt, |start, n| {
+            let mut w = Vec::with_capacity(n * cols);
+            for (r, row) in bytes.chunks_exact(cols).enumerate().skip(start).take(n) {
+                let scale = scales[if per_output { r } else { 0 }];
+                w.extend(row.iter().map(|&b| values[b as usize] * scale));
+            }
+            Ok(Tensor::from_vec(w, (n, cols), &Device::Cpu)?)
+        })
+        .map(Some)
+    }
+
     /// The layer's weight, `[out, in]`, on the host.
     pub fn dense(&self, m: &SafetensorsMap, base: &str) -> Result<Tensor> {
         let cpu = &Device::Cpu;
@@ -175,5 +208,37 @@ impl Format {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Quantizing a few rows at a time gives what quantizing the whole
+    /// expanded weight gives.
+    #[test]
+    fn fp8_rows_quantize_like_the_dense_weight() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("llm_fp8_rows_{}.safetensors", std::process::id()));
+        let (rows, cols) = (96usize, 1024usize);
+        let bytes: Vec<u8> = (0..rows * cols).map(|i| ((i * 37 + i / 251) % 0x78) as u8 | ((i % 3 == 0) as u8) << 7).collect();
+        let scales: Vec<u8> = (0..rows).flat_map(|r| (0.01f32 + r as f32 * 1e-3).to_le_bytes()).collect();
+        for shape in [vec![rows, 1], vec![1usize]] {
+            let len = shape.iter().product::<usize>() * 4;
+            let tensors = HashMap::from([
+                ("a.weight", safetensors::tensor::TensorView::new(Dtype::F8_E4M3, vec![rows, cols], &bytes)?),
+                ("a.weight_scale", safetensors::tensor::TensorView::new(Dtype::F32, shape, &scales[..len])?),
+            ]);
+            std::fs::write(&path, safetensors::serialize(tensors, None)?)?;
+            let map = SafetensorsMap::open(&[path.clone()], |_| true)?;
+            for dt in [GgmlDType::Q8_0, GgmlDType::Q4_0] {
+                let got = Format::Fp8.quantize(&map, "a", None, dt)?.ok_or_else(|| anyhow::anyhow!("not quantized"))?;
+                let want = QTensor::quantize(&Format::Fp8.dense(&map, "a")?, dt)?;
+                assert!(got.data()? == want.data()?, "{dt:?}");
+            }
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 }

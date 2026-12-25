@@ -3,6 +3,7 @@
 //! place.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +14,9 @@ use candle_core::quantized::{gguf_file, GgmlDType, QStorage, QTensor};
 use candle_core::{Device, Tensor};
 use llm_kernel::weight_view::{self, Bytes};
 use memmap2::Mmap;
+use parking_lot::{Condvar, Mutex};
+
+use super::st_map::SafetensorsMap;
 
 /// Blocks hold 16- and 32-bit fields; 8 covers every format.
 const ALIGN: usize = 8;
@@ -130,14 +134,97 @@ pub fn map_parallel<T: Send>(n: usize, f: impl Fn(usize) -> Result<T> + Sync) ->
     out.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err(anyhow!("a load worker stopped early")))).collect()
 }
 
+/// `f(0..n)` on several threads, each result handed to `sink` on this thread
+/// in order. Workers run at most `ahead` results in front of `sink`, so memory
+/// holds no more than that; an error from either side ends the work.
+pub fn map_in_order<T: Send>(
+    n: usize,
+    ahead: usize,
+    f: impl Fn(usize) -> Result<T> + Sync,
+    mut sink: impl FnMut(usize, T) -> Result<()>,
+) -> Result<()> {
+    struct State<T> {
+        next: usize,
+        taken: usize,
+        ready: HashMap<usize, Result<T>>,
+        workers: usize,
+        stop: bool,
+    }
+    /// Reports a worker's end, also when it panics.
+    struct Leave<'a, T>(&'a Mutex<State<T>>, &'a Condvar);
+    impl<T> Drop for Leave<'_, T> {
+        fn drop(&mut self) {
+            self.0.lock().workers -= 1;
+            self.1.notify_all();
+        }
+    }
+    let workers = load_threads().min(n);
+    let state = Mutex::new(State { next: 0, taken: 0, ready: HashMap::new(), workers, stop: false });
+    let changed = Condvar::new();
+    let work = || {
+        let _leave = Leave(&state, &changed);
+        loop {
+            let i = {
+                let mut s = state.lock();
+                while !s.stop && s.next < n && s.next >= s.taken + ahead.max(1) {
+                    changed.wait(&mut s);
+                }
+                if s.stop || s.next >= n {
+                    return;
+                }
+                s.next += 1;
+                s.next - 1
+            };
+            let r = f(i);
+            state.lock().ready.insert(i, r);
+            changed.notify_all();
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(work);
+        }
+        let mut drain = || -> Result<()> {
+            for i in 0..n {
+                let r = {
+                    let mut s = state.lock();
+                    loop {
+                        if let Some(r) = s.ready.remove(&i) {
+                            s.taken = i + 1;
+                            break r;
+                        }
+                        if s.workers == 0 {
+                            break Err(anyhow!("a load worker stopped early"));
+                        }
+                        changed.wait(&mut s);
+                    }
+                };
+                changed.notify_all();
+                sink(i, r?)?;
+            }
+            Ok(())
+        };
+        let out = drain();
+        state.lock().stop = true;
+        changed.notify_all();
+        out
+    })
+}
+
 /// An embedding table left in the mapped file. A step expands only the rows
 /// it looks up, so a table costs neither load time nor private memory.
 #[derive(Clone)]
 pub struct HostTable {
-    map: Arc<GgufMap>,
+    map: Source,
     name: String,
     rows: usize,
     cols: usize,
+}
+
+#[derive(Clone)]
+enum Source {
+    Gguf(Arc<GgufMap>),
+    Safetensors(Arc<SafetensorsMap>),
 }
 
 impl HostTable {
@@ -145,7 +232,20 @@ impl HostTable {
     pub fn new(map: &Arc<GgufMap>, name: &str) -> Result<Option<Self>> {
         let (dt, dims, _) = map.raw(name)?;
         let &[rows, cols] = dims else { return Ok(None) };
-        Ok((cols % dt.block_size() == 0).then(|| Self { map: map.clone(), name: name.to_string(), rows, cols }))
+        Ok((cols % dt.block_size() == 0).then(|| Self { map: Source::Gguf(map.clone()), name: name.to_string(), rows, cols }))
+    }
+
+    /// `None` when the tensor is not a table of floating-point rows.
+    pub fn from_safetensors(map: &Arc<SafetensorsMap>, name: &str) -> Result<Option<Self>> {
+        let Some((_, &[rows, cols], _)) = map.raw_float(name)? else { return Ok(None) };
+        Ok(Some(Self { map: Source::Safetensors(map.clone()), name: name.to_string(), rows, cols }))
+    }
+
+    fn raw(&self) -> Result<(GgmlDType, &[usize], &[u8])> {
+        match &self.map {
+            Source::Gguf(m) => m.raw(&self.name),
+            Source::Safetensors(m) => m.raw_float(&self.name)?.ok_or_else(|| anyhow!("{} is not a floating-point tensor", self.name)),
+        }
     }
 
     pub fn dims(&self) -> (usize, usize) {
@@ -154,7 +254,7 @@ impl HostTable {
 
     /// Rows `ids` as `[ids.len(), cols]` F32 on the host.
     pub fn rows(&self, ids: &[u32]) -> Result<Tensor> {
-        let (dt, _, bytes) = self.map.raw(&self.name)?;
+        let (dt, _, bytes) = self.raw()?;
         let len = self.cols / dt.block_size() * dt.type_size();
         let mut picked = Vec::with_capacity(ids.len() * len);
         for &id in ids {
@@ -167,7 +267,28 @@ impl HostTable {
 
     /// The whole table, for users other than a lookup.
     pub fn to_qtensor(&self) -> Result<QTensor> {
-        self.map.tensor(&self.name, &Device::Cpu)
+        match &self.map {
+            Source::Gguf(m) => m.tensor(&self.name, &Device::Cpu),
+            Source::Safetensors(_) => {
+                let (dt, dims, bytes) = self.raw()?;
+                qtensor(dt, dims, bytes, &Device::Cpu)
+            }
+        }
+    }
+
+    /// The table quantized to `dt` on the host, or `None` when its rows are
+    /// not whole blocks.
+    pub fn quantize(&self, dt: GgmlDType) -> Result<Option<QTensor>> {
+        if self.cols == 0 || self.cols % dt.block_size() != 0 {
+            return Ok(None);
+        }
+        let (stored, _, bytes) = self.raw()?;
+        let len = self.cols / stored.block_size() * stored.type_size();
+        llm_kernel::linear::quantize_rows(self.rows, self.cols, dt, |start, n| {
+            let part = bytes.get(start * len..(start + n) * len).ok_or_else(|| anyhow!("{}: rows {start}+{n} of {}", self.name, self.rows))?;
+            Ok(qtensor(stored, &[n, self.cols], part, &Device::Cpu)?.dequantize(&Device::Cpu)?)
+        })
+        .map(Some)
     }
 }
 
@@ -205,5 +326,55 @@ mod tests {
     fn map_parallel_keeps_order_and_reports_errors() {
         assert_eq!(map_parallel(100, |i| Ok(i * 2)).unwrap(), (0..100).map(|i| i * 2).collect::<Vec<_>>());
         assert!(map_parallel(100, |i| if i == 63 { Err(anyhow!("no")) } else { Ok(i) }).is_err());
+    }
+
+    #[test]
+    fn map_in_order_is_ordered_bounded_and_stops_on_errors() -> Result<()> {
+        let (made, seen) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut got = Vec::new();
+        map_in_order(
+            200,
+            5,
+            |i| {
+                assert!(i < seen.load(Ordering::SeqCst) + 1 + 5);
+                made.fetch_add(1, Ordering::SeqCst);
+                Ok(i * 2)
+            },
+            |i, v| {
+                seen.store(i + 1, Ordering::SeqCst);
+                got.push(v);
+                Ok(())
+            },
+        )?;
+        assert_eq!(got, (0..200).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(map_in_order(100, 4, |i| if i == 63 { Err(anyhow!("no")) } else { Ok(i) }, |_, _| Ok(())).is_err());
+        made.store(0, Ordering::SeqCst);
+        let r = map_in_order(1000, 4, |_| Ok(made.fetch_add(1, Ordering::SeqCst)), |i, _| if i == 3 { Err(anyhow!("full")) } else { Ok(()) });
+        assert!(r.is_err() && made.load(Ordering::SeqCst) < 100);
+        map_in_order(0, 4, |_| Ok(()), |_, _| Ok(()))
+    }
+
+    #[test]
+    fn a_safetensors_table_reads_and_quantizes_like_the_whole_tensor() -> Result<()> {
+        let dev = Device::Cpu;
+        let path = std::env::temp_dir().join(format!("llm_st_table_{}.safetensors", std::process::id()));
+        for dt in [DType::F32, DType::F16, DType::BF16] {
+            let table = Tensor::randn(0f32, 1.0, (50, 64), &dev)?.to_dtype(dt)?;
+            let tensors = HashMap::from([("t", table.clone()), ("copy", table.copy()?), ("other", (&table + 1.0)?), ("ids", Tensor::zeros((4, 4), DType::U32, &dev)?)]);
+            candle_core::safetensors::save(&tensors, &path)?;
+            let map = Arc::new(SafetensorsMap::open(&[path.clone()], |_| true)?);
+            assert!(map.same_tensor("t", "copy")? && !map.same_tensor("t", "other")? && !map.same_tensor("t", "ids")?);
+            assert!(HostTable::from_safetensors(&map, "ids")?.is_none());
+            let t = HostTable::from_safetensors(&map, "t")?.ok_or_else(|| anyhow!("not a table"))?;
+            let ids = [49u32, 0, 7, 7];
+            let want = table.to_dtype(DType::F32)?;
+            assert_eq!(t.rows(&ids)?.to_vec2::<f32>()?, want.index_select(&Tensor::new(&ids, &dev)?, 0)?.to_vec2::<f32>()?);
+            assert!(t.rows(&[50]).is_err());
+            let (a, b) = (t.quantize(GgmlDType::Q8_0)?, llm_kernel::linear::quantize_dense(&table, GgmlDType::Q8_0)?);
+            let bytes = |q: Option<QTensor>| -> Result<Vec<u8>> { Ok(q.ok_or_else(|| anyhow!("not blocks"))?.data()?.to_vec()) };
+            assert!(bytes(a)? == bytes(b)?);
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 }

@@ -21,12 +21,7 @@ impl CandleBackend {
     /// `GroupQ4` layers serve plain `MatMul`s. Weights another operator reads
     /// too (experts, state-space mixers) go to the `QMatMul` cache instead.
     pub(super) fn repack_shared_group_q4(&mut self, graph: &ComputeGraph) -> Result<()> {
-        let mut plain: std::collections::HashSet<&str> = Default::default();
-        for op in &graph.ops {
-            if let Operator::MatMul { weight, .. } = op {
-                plain.insert(weight);
-            }
-        }
+        let plain: std::collections::HashSet<&str> = super::matmul_weights(graph).collect();
         let mut others: Vec<String> = self.group_q4.keys().filter(|n| !plain.contains(n.as_str())).cloned().collect();
         others.sort_unstable();
         for names in others.chunks(2 * crate::loader::gguf_map::load_threads()) {

@@ -105,6 +105,20 @@ pub fn load_safetensors(path: &Path) -> Result<SafeTensorsFile> {
     })
 }
 
+/// The safetensors files of a model directory in name order, or the one file.
+pub fn files(path: &Path) -> Result<Vec<std::path::PathBuf>> {
+    if !path.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut v: Vec<_> = std::fs::read_dir(path)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
 /// Load only the tensors whose names pass `keep`, one at a time, from a
 /// memory-mapped `.safetensors` file (or every `.safetensors` file in a
 /// directory).
@@ -119,19 +133,8 @@ pub fn load_filtered(
     device: &candle_core::Device,
     keep: impl Fn(&str) -> bool,
 ) -> Result<HashMap<String, candle_core::Tensor>> {
-    let files: Vec<std::path::PathBuf> = if path.is_dir() {
-        let mut v: Vec<_> = std::fs::read_dir(path)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
-            .collect();
-        v.sort();
-        v
-    } else {
-        vec![path.to_path_buf()]
-    };
     let mut out = HashMap::new();
-    for f in files {
+    for f in files(path)? {
         // SAFETY: the file is mapped read-only and not modified while mapped;
         // every tensor is copied out (`load`) before the mapping is dropped.
         let st = unsafe { candle_core::safetensors::MmapedSafetensors::new(&f) }
