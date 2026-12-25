@@ -83,7 +83,9 @@ impl CandleBackend {
         // Before the KV cache and activations are allocated in between.
         llm_kernel::weight_view::release_device_memory(&self.device)?;
         self.plan_execution()?;
+        self.center_stored_keys()?;
         self.attach_media_encoders(path, &mut meta)?;
+        self.reserve_requested_kv(&meta)?;
         self.meta = Some(meta.clone());
         llm_kernel::weight_view::release_freed_memory();
 

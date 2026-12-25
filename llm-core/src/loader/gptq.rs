@@ -17,6 +17,7 @@
 //!     silently producing wrong output.
 //!
 //! Dequantized weight: `w[k, n] = (unpack(qweight)[k, n] - (unpack(qzeros)[g_idx[k], n] + 1)) * scales[g_idx[k], n]`.
+//! The `+ 1` holds for the original asymmetric format only, see [`ZeroPoint`].
 //! The `+ 1` on the zero-point is a well-documented AutoGPTQ export quirk,
 //! not a typo - GPTQ's reference dequant kernel applies it.
 //!
@@ -45,6 +46,39 @@ pub fn gptq_component(name: &str) -> Option<(&str, &'static str)> {
     None
 }
 
+/// How a checkpoint's zero points are to be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeroPoint {
+    /// Symmetric weights: always the middle code. What is stored differs
+    /// between exporters and is not used, as in other engines.
+    Middle,
+    /// As stored (`gptq_v2`).
+    Stored,
+    /// One more than stored (the original format).
+    StoredPlusOne,
+}
+
+impl ZeroPoint {
+    /// The rule `config.json`'s `quantization_config` asks for.
+    pub fn from_config(q: &serde_json::Value) -> Self {
+        if q.get("sym").and_then(|v| v.as_bool()) == Some(true) {
+            Self::Middle
+        } else if q.get("checkpoint_format").and_then(|v| v.as_str()) == Some("gptq_v2") {
+            Self::Stored
+        } else {
+            Self::StoredPlusOne
+        }
+    }
+
+    fn of(self, stored: u32) -> f32 {
+        match self {
+            Self::Middle => 8.0,
+            Self::Stored => stored as f32,
+            Self::StoredPlusOne => (stored + 1) as f32,
+        }
+    }
+}
+
 /// Dequantizes one GPTQ linear layer's packed weight into a dense tensor.
 ///
 /// `qweight`: I32 `[in_features/8, out_features]`.
@@ -62,6 +96,7 @@ pub fn dequantize_gptq_linear(
     scales: &Tensor,
     g_idx: Option<&Tensor>,
     group_size: usize,
+    zero_point: ZeroPoint,
     device: &Device,
 ) -> Result<Tensor> {
     let (packed_in, out_features) = qweight.dims2()?;
@@ -108,7 +143,7 @@ pub fn dequantize_gptq_linear(
             let z_nibble = (z_word >> shift_in_col) & 0xF;
 
             let scale = scales_f32[group][n];
-            dequant[k * out_features + n] = (w_nibble as f32 - (z_nibble as f32 + 1.0)) * scale;
+            dequant[k * out_features + n] = (w_nibble as f32 - zero_point.of(z_nibble)) * scale;
         }
     }
 
@@ -126,6 +161,7 @@ pub fn gptq_group_codes(
     scales: &Tensor,
     g_idx: Option<&Tensor>,
     group: usize,
+    zero_point: ZeroPoint,
 ) -> Result<Option<GroupCodes>> {
     let (packed, n) = qweight.dims2()?;
     let k = packed * 8;
@@ -161,9 +197,9 @@ pub fn gptq_group_codes(
     }
     for g in 0..groups {
         for o in 0..n {
-            let zero = (zeros[g * (n / 8) + o / 8] >> (4 * (o % 8)) & 15) + 1;
+            let zero = zero_point.of(zeros[g * (n / 8) + o / 8] >> (4 * (o % 8)) & 15);
             w.scales[o * groups + g] = s[g * n + o];
-            w.offsets[o * groups + g] = -(zero as f32) * s[g * n + o];
+            w.offsets[o * groups + g] = -zero * s[g * n + o];
         }
     }
     Ok(Some(w))
@@ -199,7 +235,7 @@ mod tests {
         let qzeros = Tensor::from_vec(vec![0u32], (1, 1), &device).unwrap();
         let scales = Tensor::from_vec(vec![1.0f32; 8], (1, 8), &device).unwrap();
 
-        let dequant = dequantize_gptq_linear(&qweight, &qzeros, &scales, None, 8, &device).unwrap();
+        let dequant = dequantize_gptq_linear(&qweight, &qzeros, &scales, None, 8, ZeroPoint::StoredPlusOne, &device).unwrap();
         // dequantize_gptq_linear returns [out_features=8, in_features=8]; row 0
         // is output column 0 across all 8 input positions.
         let got: Vec<f32> = dequant.narrow(0, 0, 1).unwrap().squeeze(0).unwrap().to_vec1().unwrap();
@@ -217,19 +253,31 @@ mod tests {
         assert_eq!(gptq_component("model.layers.0.input_layernorm.weight"), None);
     }
 
+    #[test]
+    fn symmetric_weights_ignore_the_stored_zero_point() {
+        let rule = |j: &str| ZeroPoint::from_config(&serde_json::from_str(j).unwrap());
+        // Exporters store 7 or 8 for the same symmetric weight.
+        for stored in [7, 8] {
+            assert_eq!(rule(r#"{"sym": true, "checkpoint_format": "gptq"}"#).of(stored), 8.0);
+        }
+        assert_eq!(rule(r#"{"sym": false, "checkpoint_format": "gptq_v2"}"#).of(5), 5.0);
+        assert_eq!(rule(r#"{"sym": false}"#).of(5), 6.0);
+        assert_eq!(rule("{}").of(7), 8.0);
+    }
+
     /// A last group shorter than the rest, and one group per output.
     #[test]
     fn group_codes_match_the_dense_weight() -> Result<()> {
         let dev = Device::Cpu;
         let (n, k) = (16usize, 40usize);
-        for group in [16usize, 32, usize::MAX] {
+        for (group, zero) in [(16usize, ZeroPoint::Middle), (32, ZeroPoint::Stored), (usize::MAX, ZeroPoint::StoredPlusOne)] {
             let groups = k.div_ceil(group);
             let word = |i: usize| (i as u32 + 1).wrapping_mul(0x9E37_79B9);
             let qweight = Tensor::from_vec((0..k * n / 8).map(word).collect::<Vec<_>>(), (k / 8, n), &dev)?;
             let qzeros = Tensor::from_vec((0..groups * n / 8).map(word).collect::<Vec<_>>(), (groups, n / 8), &dev)?;
             let scales = Tensor::from_vec((0..groups * n).map(|i| 0.01 + i as f32 * 1e-3).collect::<Vec<_>>(), (groups, n), &dev)?;
-            let codes = gptq_group_codes(&qweight, &qzeros, &scales, None, group)?.ok_or_else(|| anyhow!("in order"))?;
-            let dense = dequantize_gptq_linear(&qweight, &qzeros, &scales, None, group, &dev)?;
+            let codes = gptq_group_codes(&qweight, &qzeros, &scales, None, group, zero)?.ok_or_else(|| anyhow!("in order"))?;
+            let dense = dequantize_gptq_linear(&qweight, &qzeros, &scales, None, group, zero, &dev)?;
             let (a, b) = (codes.dequantize()?.to_vec2::<f32>()?, dense.to_dtype(DType::F32)?.to_vec2::<f32>()?);
             for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
                 assert!((x - y).abs() < 1e-4, "group {group}: {x} vs {y}");

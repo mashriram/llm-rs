@@ -25,8 +25,8 @@ impl CandleBackend {
         _idx: usize,
         op: &Operator,
     ) -> Result<()> {
-        let Step { batch, meta, decode_positions, kv_cache, .. } = *st;
-        let RangeState { cos_sin_step_cache, .. } = rs;
+        let Step { batch, meta, decode_positions, kv_cache, paged_step, .. } = *st;
+        let RangeState { cos_sin_step_cache, angles_kept, .. } = rs;
         let grids = self.image_grids.lock();
         match op {
             Operator::Rope { q, k, output_q, output_k, layer_idx, rope_theta } => {
@@ -61,6 +61,21 @@ impl CandleBackend {
                         (c, s)
                     }
                 };
+
+                if let Some(ps) = paged_step {
+                    let blocks = self.pool_blocks(ps.max_block + 1);
+                    self.key_centers.lock().observe(*layer_idx, &k_4d)?;
+                    if self.compressed_pages() && *rope_theta != 0.0 && angles_kept.insert(key) {
+                        self.grow_angles(blocks)?;
+                        let mut centers = self.key_centers.lock();
+                        // Decode steps write no image tokens, and may be
+                        // captured: marks change in prefill steps only.
+                        if self.mrope.is_some() && decode_positions.is_none() {
+                            centers.mark_pages(&super::super::kv_center::pages_of_step(batch, &kv_cache, &grids))?;
+                        }
+                        centers.keep_angles(key, &ps.slots, &cos, &sin)?;
+                    }
+                }
 
                 let (q_out_4d, k_out_4d) = crate::backends::attention::apply_rope_with_cos_sin_mode(&q_4d, &k_4d, &cos, &sin, *rope_theta, self.use_neox_rope)?;
                 let q_out = q_out_4d.reshape((b_sz, seq_len, layer_n_heads * layer_head_dim))?;

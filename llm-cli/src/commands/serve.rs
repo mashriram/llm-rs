@@ -35,6 +35,12 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 1024)]
     pub block_pool_size: usize,
 
+    /// Tokens of context to make room for, over all running requests (e.g.
+    /// 131072). Sets the block pool and, unless LLM_KV_DTYPE says otherwise,
+    /// picks the widest KV format that fits this device's free memory.
+    #[arg(long, conflicts_with = "block_pool_size")]
+    pub context: Option<usize>,
+
     /// Reject (400 Bad Request) any request whose `max_tokens` exceeds this limit.
     #[arg(long, default_value_t = DEFAULT_MAX_TOKENS_LIMIT)]
     pub max_tokens_limit: usize,
@@ -159,6 +165,9 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         Ok((t, file))
     });
 
+    if let Some(tokens) = args.context {
+        std::env::set_var("LLM_KV_TARGET_TOKENS", tokens.to_string());
+    }
     info!("Loading weights from {} (gpu_id={})...", args.model_path, gpu_id);
     let loaded = load_candle_backend_on_device_tp(
         path,
@@ -189,7 +198,11 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
     );
 
     // Initialize the serving engine
-    let engine = Arc::new(ServingEngine::new(backend, args.block_pool_size));
+    let blocks = match args.context {
+        Some(tokens) => tokens.div_ceil(backend.kv_cache_config().block_size.max(1)),
+        None => args.block_pool_size,
+    };
+    let engine = Arc::new(ServingEngine::new(backend, blocks));
     if args.lora_dir.is_some() {
         engine.enable_adapter_serving();
     }

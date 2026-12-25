@@ -86,7 +86,7 @@ pub mod weight_view;
 pub mod moe_indexed;
 #[cfg(feature = "cuda")]
 pub mod moe_route;
-pub mod paged_q8;
+pub mod paged_compressed;
 pub mod ssm_conv;
 pub mod moe;
 pub mod ssm_pool;

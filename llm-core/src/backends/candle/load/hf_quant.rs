@@ -19,7 +19,7 @@ use crate::loader::{awq, bnb, gptq};
 
 pub(super) enum Format {
     Awq { group: usize },
-    Gptq { group: usize },
+    Gptq { group: usize, zero: gptq::ZeroPoint },
     Mlx(MlxQuantConfig),
     Fp8,
     Packed { bits: usize, group: usize, symmetric: bool },
@@ -106,8 +106,8 @@ impl Format {
         let opt = |s: &str| m.get(&format!("{base}{s}"));
         match self {
             Self::Awq { group } => awq::awq_group_codes(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, *group).map(Some),
-            Self::Gptq { group } => {
-                gptq::gptq_group_codes(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, opt(".g_idx")?.as_ref(), *group)
+            Self::Gptq { group, zero } => {
+                gptq::gptq_group_codes(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, opt(".g_idx")?.as_ref(), *group, *zero)
             }
             Self::Mlx(c) if c.bits == 4 => {
                 mlx::mlx_group_codes(&t(".weight")?, &t(".scales")?, &t(".biases")?, c.group_size).map(Some)
@@ -131,8 +131,8 @@ impl Format {
         let opt = |s: &str| m.get(&format!("{base}{s}"));
         match self {
             Self::Awq { group } => awq::dequantize_awq_linear(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, *group, cpu),
-            Self::Gptq { group } => {
-                gptq::dequantize_gptq_linear(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, opt(".g_idx")?.as_ref(), *group, cpu)
+            Self::Gptq { group, zero } => {
+                gptq::dequantize_gptq_linear(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, opt(".g_idx")?.as_ref(), *group, *zero, cpu)
             }
             Self::Mlx(c) => mlx::dequantize_mlx_linear(&t(".weight")?, &t(".scales")?, &t(".biases")?, c.group_size, c.bits, cpu),
             Self::Fp8 => ct::dequantize_fp8_linear(&t(".weight")?, &t(".weight_scale")?, cpu),

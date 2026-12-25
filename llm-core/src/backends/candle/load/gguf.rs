@@ -208,6 +208,16 @@ impl CandleBackend {
                     }
                 };
                 const TIED_HEAD_KEY: &str = "\0tied_lm_head";
+                // A tied table in blocks that serve both the lookup and the
+                // output layer goes to the device once.
+                let shares_table = tie_word_embeddings
+                    && !self.device.is_cpu()
+                    && !self.explicit_dequantize
+                    && self.vulkan.is_none()
+                    && tp_share("token_embd.weight") == 1
+                    && model.tensor_infos.get("token_embd.weight").is_some_and(|i| {
+                        super::quantized::readable_in_blocks(i.ggml_dtype, &i.shape, false, true)
+                    });
                 let mut on_device: std::collections::HashSet<String> = std::collections::HashSet::new();
                 if !self.device.is_cpu() && !self.explicit_dequantize {
                     let quant_bytes = |info: &candle_core::quantized::gguf_file::TensorInfo| -> u64 {
@@ -233,7 +243,9 @@ impl CandleBackend {
                         } else {
                             (placement::Rank::Matmul, quant_bytes(info) / tp_share(name))
                         };
-                        candidates.push(placement::Candidate { rank, name: name.clone(), bytes });
+                        if name != "token_embd.weight" || !shares_table {
+                            candidates.push(placement::Candidate { rank, name: name.clone(), bytes });
+                        }
                         if name == "token_embd.weight" && tie_word_embeddings {
                             candidates.push(placement::Candidate {
                                 rank: placement::Rank::Matmul,
@@ -258,9 +270,13 @@ impl CandleBackend {
                     }
                 }
                 self.host_tables.clear();
+                self.tied_table = (shares_table && on_device.contains(TIED_HEAD_KEY)).then(|| map_gguf_name("token_embd.weight"));
                 let (mut to_device, mut to_host): (Vec<String>, Vec<String>) = Default::default();
                 for name in model.tensor_infos.keys() {
                     let hf_name = map_gguf_name(name);
+                    if self.tied_table.as_ref() == Some(&hf_name) {
+                        continue; // loaded below as the output layer
+                    }
                     let placed = !self.explicit_dequantize && on_device.contains(name);
                     // Tensor parallel: read the full tensor on the host, keep
                     // this rank's rows/columns (still block-quantized), upload.

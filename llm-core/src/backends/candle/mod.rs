@@ -25,6 +25,7 @@ mod experts;
 mod forward;
 mod ir;
 mod kv_budget;
+mod kv_center;
 mod load;
 mod model_files;
 mod residency;
@@ -33,7 +34,7 @@ mod vulkan_resident;
 
 use diagnostics::{log_weight_placement, profile_operator_category};
 use dtype::{is_float_dtype, native_half_dtype, probe_bf16_matmul};
-use kv_budget::auto_kv_wants_q8;
+use kv_budget::auto_kv_dtype;
 use model_files::{find_eos_in_gguf_tokens, find_eos_in_hf_tokenizer_files, find_mmproj_path, silent_wav_16k};
 use vulkan::matmul_groups;
 use crate::backends::kv_cache::{
@@ -61,6 +62,8 @@ pub struct CandleBackend {
     quantized_weights: HashMap<String, candle_core::quantized::QTensor>,
     /// Embedding tables read in place from the mapped GGUF file.
     host_tables: HashMap<String, crate::loader::gguf_map::HostTable>,
+    /// During a load: the word table whose device copy is the output layer's.
+    tied_table: Option<String>,
     /// Dequantization cache: embed/norm weights stored as f32 to avoid f16 overflow
     deq_cache: Mutex<HashMap<String, Tensor>>,
     /// Running GPU bytes used by deq_cache
@@ -110,8 +113,10 @@ pub struct CandleBackend {
     /// `gpu_kv_cache` (see the call site's `is_quantized` branch).
     kv_history_cache: Mutex<HashMap<(SeqId, usize), KvHistory>>,
     /// Paged KV pools (`[blocks, PAGE, n_kv, head_dim]`) per source layer,
-    /// used when `use_paged_kv` (CUDA; activation-dtype or int8 pages). See `flash_paged`.
+    /// used when `use_paged_kv` (CUDA; activation-dtype, int8 or 4-bit pages). See `flash_paged`.
     paged_kv_pools: Mutex<HashMap<usize, flash_paged::PagedPool>>,
+    /// What compressed pages leave out of the keys, per layer (see `kv_center`).
+    key_centers: Mutex<kv_center::KeyCenters>,
     /// Source layers that own a KV pool: the `layer_idx` of every attention
     /// op (KV-shared layers resolved to their source). SSM/recurrent layers
     /// have no KV and get no pool.
@@ -120,6 +125,8 @@ pub struct CandleBackend {
     /// captured CUDA graphs never reference freed pool addresses.
     paged_kv_pool_gen: std::sync::atomic::AtomicU64,
     use_paged_kv: bool,
+    /// Set while the load-time KV probe runs.
+    kv_probe: bool,
     /// Weights came from a GGUF file (llama.cpp converter conventions).
     weights_from_gguf: bool,
     /// True when this model's decode graph is capture-safe as a single whole CUDA graph.
@@ -248,6 +255,7 @@ impl CandleBackend {
             group_q4: HashMap::new(),
             quantized_weights: HashMap::new(),
             host_tables: HashMap::new(),
+            tied_table: None,
             deq_cache: Mutex::new(HashMap::new()),
             gpu_cache_bytes: std::sync::atomic::AtomicU64::new(0),
             gpu_cache_budget: 0,
@@ -278,9 +286,11 @@ impl CandleBackend {
             gpu_kv_cache: Mutex::new(HashMap::new()),
             kv_history_cache: Mutex::new(HashMap::new()),
             paged_kv_pools: Mutex::new(HashMap::new()),
+            key_centers: Mutex::default(),
             kv_layers: Vec::new(),
             paged_kv_pool_gen: std::sync::atomic::AtomicU64::new(0),
             use_paged_kv: false,
+            kv_probe: false,
             weights_from_gguf: false,
             cuda_graph_eligible: false,
             cuda_graph_segments: Vec::new(),

@@ -435,6 +435,11 @@ impl VisionEncoder {
                         spatial_merge_size = meta.spatial_merge_size.unwrap_or(spatial_merge_size);
                         is_deepstack_layers = meta.is_deepstack_layers.unwrap_or_else(|| vec![false; num_layers]);
                     }
+                    ffn_act = match vision_hidden_act(conf_path).as_deref() {
+                        Some("silu") => VisionAct::Silu,
+                        Some("quick_gelu") => VisionAct::GeluQuick,
+                        _ => ffn_act,
+                    };
                 }
             }
         }
@@ -488,6 +493,8 @@ impl VisionEncoder {
                 break;
             }
         }
+
+        let mut raw_weights = qwen_tower_to_gguf_names(raw_weights, &is_deepstack_layers)?;
 
         // A second patch kernel is the other half of a temporal convolution
         // over two frames (Qwen-VL). A still image is the same frame twice,
@@ -1112,6 +1119,83 @@ fn spatial_merge(x: &Tensor, (h, w): (usize, usize), merge_size: usize) -> Resul
     Ok(merged)
 }
 
+/// `vision_config.hidden_act` of an HF `config.json`.
+fn vision_hidden_act(config: &Path) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    Some(root.get("vision_config")?.get("hidden_act")?.as_str()?.to_string())
+}
+
+/// HF Qwen-VL towers (`[model.]visual.blocks.N...`) under the names, and with
+/// the split patch kernel, that their GGUF export has. Other tensors pass
+/// through. A layer this naming does not cover keeps its name, so the encoder
+/// reports it as missing instead of running without it.
+fn qwen_tower_to_gguf_names(raw: HashMap<String, Tensor>, deepstack: &[bool]) -> Result<HashMap<String, Tensor>> {
+    // The k-th deepstack merger belongs to the k-th marked block.
+    let deepstack_blocks: Vec<usize> = (0..deepstack.len()).filter(|&i| deepstack[i]).collect();
+    let mut out = HashMap::with_capacity(raw.len() + 1);
+    for (name, t) in raw {
+        let Some(rest) = name.strip_prefix("model.").unwrap_or(&name).strip_prefix("visual.") else {
+            out.insert(name, t);
+            continue;
+        };
+        if rest == "patch_embed.proj.weight" && t.rank() == 5 {
+            // `[c, rgb, frames, h, w]`: one kernel per frame.
+            let frames = t.dim(2)?;
+            out.insert("v.patch_embd.weight".into(), t.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?);
+            if frames > 1 {
+                out.insert("v.patch_embd.weight.1".into(), t.narrow(2, 1, frames - 1)?.sum(2)?);
+            }
+            continue;
+        }
+        let renamed = gguf_tower_name(rest, &deepstack_blocks);
+        out.insert(renamed.unwrap_or(name), t);
+    }
+    Ok(out)
+}
+
+/// GGUF name of a Qwen-VL tower tensor (its HF name after `visual.`).
+fn gguf_tower_name(rest: &str, deepstack_blocks: &[usize]) -> Option<String> {
+    let (layer, param) = rest.rsplit_once('.')?;
+    let mlp = |l: &str| match l {
+        "linear_fc1" | "fc1" => Some(1),
+        "linear_fc2" | "fc2" => Some(2),
+        _ => None,
+    };
+    let base = if let Some(l) = layer.strip_prefix("blocks.") {
+        let (n, part) = l.split_once('.')?;
+        let part = match part {
+            "norm1" => "ln1",
+            "norm2" => "ln2",
+            "attn.qkv" => "attn_qkv",
+            "attn.proj" => "attn_out",
+            _ => match mlp(part.strip_prefix("mlp.")?)? {
+                1 => "ffn_up",
+                _ => "ffn_down",
+            },
+        };
+        format!("v.blk.{n}.{part}")
+    } else if let Some(l) = layer.strip_prefix("deepstack_merger_list.") {
+        let (k, part) = l.split_once('.')?;
+        let block = deepstack_blocks.get(k.parse::<usize>().ok()?)?;
+        match mlp(part) {
+            Some(i) => format!("v.deepstack.{block}.fc{i}"),
+            None if part == "norm" => format!("v.deepstack.{block}.norm"),
+            None => return None,
+        }
+    } else {
+        match layer {
+            "patch_embed.proj" => "v.patch_embd",
+            "pos_embed" => "v.position_embd",
+            "merger.norm" | "merger.ln_q" => "v.post_ln",
+            "merger.linear_fc1" | "merger.mlp.0" => "mm.0",
+            "merger.linear_fc2" | "merger.mlp.2" => "mm.2",
+            _ => return None,
+        }
+        .to_string()
+    };
+    Some(format!("{base}.{param}"))
+}
+
 fn normalize_vision_tensors(
     raw: HashMap<String, Tensor>,
     num_layers: usize,
@@ -1508,5 +1592,27 @@ mod tests {
         assert_eq!(clamp_slot("v.blk.3.attn_q.input_max"), Some(("vision.layers.3.attn_q".into(), 1)));
         assert_eq!(clamp_slot("mm.input_projection.output_min"), Some(("projector.0".into(), 2)));
         assert_eq!(clamp_slot("v.blk.3.attn_q.weight"), None);
+    }
+
+    #[test]
+    fn qwen_tower_names_map_to_the_gguf_export() -> Result<()> {
+        for (hf, gguf) in [
+            ("blocks.7.attn.qkv.bias", Some("v.blk.7.attn_qkv.bias")),
+            ("blocks.7.mlp.linear_fc2.weight", Some("v.blk.7.ffn_down.weight")),
+            ("merger.norm.weight", Some("v.post_ln.weight")),
+            ("merger.mlp.2.weight", Some("mm.2.weight")),
+            ("deepstack_merger_list.1.linear_fc1.weight", Some("v.deepstack.8.fc1.weight")),
+            // A gated tower attends in windows, which this naming does not cover.
+            ("blocks.7.mlp.gate_proj.weight", None),
+        ] {
+            assert_eq!(gguf_tower_name(hf, &[5, 8]).as_deref(), gguf, "{hf}");
+        }
+        let t = Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((1, 3, 2, 2, 2))?;
+        let raw = HashMap::from([("model.visual.patch_embed.proj.weight".to_string(), t), ("lm.x".to_string(), Tensor::zeros(1, DType::F32, &Device::Cpu)?)]);
+        let out = qwen_tower_to_gguf_names(raw, &[])?;
+        assert_eq!(out["v.patch_embd.weight.1"].flatten_all()?.to_vec1::<f32>()?[..4], [4., 5., 6., 7.]);
+        assert_eq!(out["v.patch_embd.weight"].dims(), [1, 3, 2, 2]);
+        assert!(out.contains_key("lm.x"));
+        Ok(())
     }
 }

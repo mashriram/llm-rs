@@ -87,7 +87,9 @@ impl CandleBackend {
 
         let quantized = matches!(self.kv_config.dtype, KvDtype::Q8 | KvDtype::Q4);
         // Quantized KV is stored Hadamard-rotated; rotating q too leaves q·k unchanged.
-        let rotation = if quantized { Some(self.get_hadamard(head_dim, q_4d.dtype(), &dev)?) } else { None };
+        // Compressed pages rotate K and V themselves.
+        let pages = paged_step.is_some() && self.compressed_pages();
+        let rotation = if quantized && !pages { Some(self.get_hadamard(head_dim, q_4d.dtype(), &dev)?) } else { None };
         let rotate = |t: Tensor| -> Result<Tensor> {
             match &rotation {
                 Some(r) => Ok(t.reshape(((), head_dim))?.matmul(r)?.reshape(t.dims())?),
@@ -131,11 +133,18 @@ impl CandleBackend {
         let att_out_flat = if let Some(ps) = paged_step {
             // Captured decode: one device-resident pool per layer, slot-addressed.
             let pool = self.paged_pool(&la, ps, &dev)?;
+            let center = {
+                let mut centers = self.key_centers.lock();
+                if let Some((k4, _)) = new_kv {
+                    centers.observe_unrotated(layer_idx, k4)?;
+                }
+                if pages { centers.of(la.src_layer, self.use_neox_rope) } else { None }
+            };
             if let Some((k4, v4)) = new_kv {
                 let d = n_kv_heads * head_dim;
-                pool.write(&ps.slots, &k4.reshape((seq_len, d))?, &v4.reshape((seq_len, d))?)?;
+                pool.write(&ps.slots, &k4.reshape((seq_len, d))?, &v4.reshape((seq_len, d))?, center.as_ref())?;
             }
-            let out = pool.attention(&q_4d.squeeze(0)?, ps, la.softmax_scale, la.window_len)?;
+            let out = pool.attention(&q_4d.squeeze(0)?, ps, la.softmax_scale, la.window_len, center.as_ref())?;
             out.reshape((seq_len, n_heads * head_dim))?
         } else {
             let mut gpu_cache = self.gpu_kv_cache.lock();

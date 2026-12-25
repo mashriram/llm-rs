@@ -13,7 +13,7 @@ use super::LayerAttn;
 pub(crate) type SeqHistory = (Tensor, Tensor, usize);
 
 impl CandleBackend {
-    /// The layer's paged pool, grown (by doubling) to hold this step's blocks.
+    /// The layer's paged pool, grown to hold this step's blocks.
     pub(super) fn paged_pool(
         &self,
         la: &LayerAttn,
@@ -22,12 +22,11 @@ impl CandleBackend {
     ) -> Result<flash_paged::PagedPool> {
         let mut pools = self.paged_kv_pools.lock();
         let need = ps.max_block + 1;
-        let cur = pools.get(&la.src_layer).map(|p| p.blocks()).transpose()?.unwrap_or(0);
+        let cur = pools.get(&la.src_layer).map_or(0, |p| p.blocks());
         if cur < need {
-            // Existing pages are copied once per doubling.
-            let cap = need.next_power_of_two().max(256);
-            let q8 = self.kv_config.dtype == KvDtype::Q8;
-            let grown = flash_paged::PagedPool::zeros(cap, la.n_kv_heads, la.head_dim, self.compute_dtype, q8, dev)?;
+            // Existing pages are copied once per growth.
+            let cap = self.pool_blocks(need);
+            let grown = flash_paged::PagedPool::zeros(cap, la.n_kv_heads, la.head_dim, self.compute_dtype, self.kv_config.dtype, dev)?;
             if let Some(old) = pools.get(&la.src_layer) {
                 grown.copy_from(old)?;
             }

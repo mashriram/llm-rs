@@ -3,6 +3,19 @@
 //! expert layout.
 
 use super::super::*;
+use candle_core::quantized::GgmlDType;
+
+/// Whether rows of a `shape` table in `dtype` blocks can be read without
+/// expanding it, and (when it is `multiplied` too) whether the quantized
+/// matmul kernels of its device take its shape.
+pub(super) fn readable_in_blocks(dtype: GgmlDType, shape: &candle_core::Shape, on_cpu: bool, multiplied: bool) -> bool {
+    use GgmlDType::*;
+    let Ok((rows, dim)) = shape.dims2() else { return false };
+    let format = matches!(dtype, Q2K | Q3K | Q4K | Q5K | Q6K | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0);
+    // CUDA's matmul kernels read 32 rows at a time (see below).
+    let aligned = on_cpu || (rows % 32 == 0 && dim % 32 == 0);
+    format && dim % dtype.block_size() == 0 && (!multiplied || aligned)
+}
 
 impl CandleBackend {
     /// `GroupQ4` layers serve plain `MatMul`s. Weights another operator reads
@@ -141,6 +154,10 @@ impl CandleBackend {
                     Operator::MatMul { weight, .. } => Some(weight.clone()),
                     _ => None,
                 }).collect();
+                let looked_up: std::collections::HashSet<String> = self.graph.iter().flat_map(|g| &g.ops).filter_map(|op| match op {
+                    Operator::Embed { weight, .. } => Some(weight.clone()),
+                    _ => None,
+                }).collect();
                 let mut local_deq = HashMap::new();
                 let mut local_qmatmul = HashMap::new();
                 
@@ -149,7 +166,12 @@ impl CandleBackend {
                     if let Some(qt) = self.quantized_weights.remove(&name) {
                         let name_lower = name.to_lowercase();
                         let is_embedding = name_lower.contains("embed") || name_lower.contains("embd");
-                        let is_non_matmul = is_embedding
+                        // A word table stays in its blocks: rows are read from
+                        // them, and a tied output layer multiplies by them.
+                        let in_blocks = self.vulkan.is_none()
+                            && looked_up.contains(&name)
+                            && readable_in_blocks(qt.dtype(), qt.shape(), qt.device().is_cpu(), multiplied.contains(&name));
+                        let is_non_matmul = (is_embedding && !in_blocks)
                             || name_lower.contains("norm") 
                             || name_lower.contains("bias") 
                             || name_lower.contains("scale")
@@ -228,6 +250,10 @@ impl CandleBackend {
                             }
                         }
                     }
+                }
+                if let Some(table) = self.tied_table.take() {
+                    let head = local_qmatmul.get("lm_head.weight").cloned();
+                    local_qmatmul.insert(table, head.ok_or_else(|| anyhow!("the shared word table was not loaded"))?);
                 }
                 { let mut cache = self.deq_cache.lock();
                     *cache = local_deq;

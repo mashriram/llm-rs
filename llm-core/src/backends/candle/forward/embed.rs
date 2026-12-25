@@ -11,6 +11,10 @@ impl CandleBackend {
         if let Some(t) = self.host_tables.get(table) {
             return Ok(t.rows(&ids.to_vec1::<u32>()?)?.to_device(&self.device)?);
         }
+        let blocks = self.qmatmul_cache.lock().get(table).cloned();
+        if let Some(blocks) = blocks {
+            return Ok(blocks.embedding(&ids)?.to_device(&self.device)?);
+        }
         let t = self.get_weight(table, local_cache)?;
         Ok(t.index_select(&ids.to_device(t.device())?, 0)?.to_device(&self.device)?)
     }

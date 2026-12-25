@@ -1,6 +1,7 @@
 //! Reading a Hugging Face model directory: `config.json` -> `ModelMeta`,
 //! safetensors (dense, AWQ/GPTQ/bnb/MLX/FP8/microscaling) -> weight maps.
 
+use crate::loader::gptq::ZeroPoint;
 use super::super::*;
 use super::hf_quant::Format;
 use super::{placement, LoadedTensors};
@@ -260,7 +261,13 @@ impl CandleBackend {
                 self.tp_plan = self.make_tp_plan(map.names().cloned().collect(), meta.n_heads, meta.n_kv_heads)?;
 
                 let format = if let Some((method, group)) = packed_quant {
-                    Some(if method == "awq" { Format::Awq { group } } else { Format::Gptq { group } })
+                    Some(if method == "awq" {
+                        Format::Awq { group }
+                    } else {
+                        let config = config_value.as_ref().and_then(|v| v.get("quantization_config"));
+                        let zero = config.map_or(ZeroPoint::StoredPlusOne, ZeroPoint::from_config);
+                        Format::Gptq { group, zero }
+                    })
                 } else if let Some(c) = mlx_quant {
                     Some(Format::Mlx(c))
                 } else if let Some(f) = ct_quant {

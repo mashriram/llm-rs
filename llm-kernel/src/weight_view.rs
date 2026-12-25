@@ -169,6 +169,50 @@ pub fn release_device_memory(device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// Device memory held through the allocator, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceMemory {
+    /// Bytes of live tensors.
+    pub used: u64,
+    /// Bytes taken from the device, live or kept for reuse.
+    pub reserved: u64,
+    /// Most bytes live at once since the last call.
+    pub peak: u64,
+}
+
+/// What this process holds on `device`, and restarts the peak. `None` when
+/// the device's allocator does not report it.
+pub fn device_memory(device: &Device) -> Result<Option<DeviceMemory>> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(d) = device {
+        use candle_core::cuda_backend::cudarc::driver::sys::{self, CUmemPool_attribute_enum as Attr};
+        let stream = d.cuda_stream();
+        let context = stream.context();
+        context.bind_to_thread()?;
+        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+        // SAFETY: the context is current and its device valid; `pool` is
+        // written before it is read, and each of these attributes is a u64.
+        unsafe {
+            sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device()).result()?;
+            let read = |attr| -> Result<u64> {
+                let mut v = 0u64;
+                sys::cuMemPoolGetAttribute(pool, attr, (&mut v as *mut u64).cast()).result()?;
+                Ok(v)
+            };
+            let m = DeviceMemory {
+                used: read(Attr::CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?,
+                reserved: read(Attr::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
+                peak: read(Attr::CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
+            };
+            let mut zero = 0u64;
+            sys::cuMemPoolSetAttribute(pool, Attr::CU_MEMPOOL_ATTR_USED_MEM_HIGH, (&mut zero as *mut u64).cast()).result()?;
+            return Ok(Some(m));
+        }
+    }
+    let _ = device;
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

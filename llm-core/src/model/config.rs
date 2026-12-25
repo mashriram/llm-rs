@@ -278,10 +278,11 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     }
 
     if let Some(vc) = vision_config_block {
-        vision_hidden_dim = vc.get("hidden_size").or_else(|| vc.get("hidden_dim")).and_then(|v| v.as_u64()).map(|v| v as usize);
+        // Qwen2-VL calls the tower width `embed_dim`; its `hidden_size` is the text model's.
+        vision_hidden_dim = vc.get("embed_dim").or_else(|| vc.get("hidden_size")).or_else(|| vc.get("hidden_dim")).and_then(|v| v.as_u64()).map(|v| v as usize);
         vision_patch_size = vc.get("patch_size").and_then(|v| v.as_u64()).map(|v| v as usize);
         vision_image_size = vc.get("image_size").and_then(|v| v.as_u64()).map(|v| v as usize);
-        vision_num_layers = vc.get("num_hidden_layers").or_else(|| vc.get("num_layers")).and_then(|v| v.as_u64()).map(|v| v as usize);
+        vision_num_layers = vc.get("num_hidden_layers").or_else(|| vc.get("num_layers")).or_else(|| vc.get("depth")).and_then(|v| v.as_u64()).map(|v| v as usize);
         vision_num_heads = vc.get("num_attention_heads").or_else(|| vc.get("num_heads")).and_then(|v| v.as_u64()).map(|v| v as usize);
         vision_projection_dim = vc.get("projection_dim").or_else(|| vc.get("projection_size")).and_then(|v| v.as_u64()).map(|v| v as usize);
         spatial_merge_size = vc.get("spatial_merge_size").and_then(|v| v.as_u64()).map(|v| v as usize);
@@ -289,6 +290,15 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         is_deepstack_layers = vc.get("is_deepstack_layers").and_then(|v| v.as_array()).map(|arr| {
             arr.iter().map(|item| item.as_bool().unwrap_or(false)).collect::<Vec<bool>>()
         });
+        if let Some(marked) = vc.get("deepstack_visual_indexes").and_then(|v| v.as_array()) {
+            let mut layers = vec![false; vision_num_layers.unwrap_or(0)];
+            for i in marked.iter().filter_map(|v| v.as_u64()) {
+                if let Some(l) = layers.get_mut(i as usize) {
+                    *l = true;
+                }
+            }
+            is_deepstack_layers = Some(layers);
+        }
         projector_type = vc.get("projector_type").and_then(|v| v.as_str()).map(|s| s.to_string());
     } else if has_vision_encoder {
         vision_hidden_dim = val.get("vision_hidden_size").or_else(|| val.get("vision_hidden_dim")).and_then(|v| v.as_u64()).map(|v| v as usize);

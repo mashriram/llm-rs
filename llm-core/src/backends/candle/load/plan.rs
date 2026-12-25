@@ -21,7 +21,6 @@ impl CandleBackend {
         // Model-agnostic CUDA graph eligibility: decided AFTER weight loading/dequant
         // purely from op structure and weight device placement (zero model-name checks).
         let (main_embed_on_gpu, ple_on_gpu) = if let Some(ref g) = self.graph {
-            let mut tmp = self.deq_cache.lock().clone();
             // Every lookup table must be device-resident (a host-resident
             // one, e.g. a large per-layer table kept in RAM, does a host copy).
             let emb_names: Vec<&str> = g.ops.iter().filter_map(|op| match op {
@@ -33,9 +32,10 @@ impl CandleBackend {
                 _ => None,
             });
             let main_ok = !emb_names.is_empty()
-                && emb_names.iter().all(|n| !self.host_tables.contains_key(*n) && self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false));
+                && !self.device.is_cpu()
+                && emb_names.iter().all(|n| self.weight_on_device(n));
             let ple_ok = match ple_name {
-                Some(n) => !self.host_tables.contains_key(n) && self.get_weight(n, &mut tmp).map(|t| !t.device().is_cpu()).unwrap_or(false),
+                Some(n) => !self.device.is_cpu() && self.weight_on_device(n),
                 None => true,
             };
             (main_ok, ple_ok)

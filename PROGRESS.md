@@ -1,5 +1,49 @@
 # Progress
 
+## Long context: 128k tokens on an 8 GB GPU (2026-12-25)
+
+Qwen3-4B Q4_K_M, RTX 2000 Ada Laptop (8 GB, 35 W), one prompt with three facts
+hidden at 10, 50 and 90%:
+
+| Prompt | Cache | Facts found | First token | Decode | Peak VRAM |
+|---|---|---|---|---|---|
+| 16k | F16 / int8 / 4-bit | 3/3 each | 9.7 / 10.4 / 10.3 s | 23.7 / 26.2 / 27.0 tok/s (older kernel) | 5760 / 4632 / 4056 MB |
+| 32k | int8 / 4-bit | 3/3 each | 29.0 / 28.8 s | 23.7 / 22.7 tok/s | 5144 / 3992 MB |
+| 128k | 4-bit (chosen automatically) | 3/3 | 323 s | 9.4 tok/s | 7736 MB |
+
+F16 would need 17.7 GiB for 129k tokens; 4-bit takes 4.71 GiB.
+
+- **Format (`llm-kernel/src/paged_compressed.rs`).** The mean key, turned by
+  RoPE, is subtracted before storing and added back exactly in the score. Rows
+  are then turned by a sign-Hadamard matrix and rounded, 64 values to a step
+  size. Without the mean removed, 4-bit keys ruin Qwen2 (loss +3 to +5.7 nats)
+  whichever rotation is used; with it +0.02 to +0.05, and 0.00 on Qwen3-4B.
+- **Choice at load.** F16, int8 or 4-bit, the widest that fits. A fixed probe
+  compares predictions with exact KV; above 0.25 nats 4-bit falls back to int8
+  (Gemma-4 does). `--context TOKENS` reserves the cache at start or fails there.
+- **Decode kernel.** Works by 32-token page: one shared reduction per page, one
+  exponential per row, no table reads per row. One layer at 129k tokens:
+  4-bit 3.05 -> 2.12 ms, int8 3.22 -> 1.86 ms.
+- **Memory.** Word tables stay in their GGUF blocks for lookups, and a tied
+  table is on the device once (it was there twice: 319 MB on Qwen3-4B).
+- **Limits.** The first token at 128k takes over 5 minutes. Prefill is limited
+  by attention arithmetic; larger steps gain 8%. CPU long context still keeps
+  F32 history and is not improved.
+
+## Fixes found on the way
+
+- **GPTQ files with unshifted zero points gave garbage** (Qwen3.5-4B
+  AutoRound). Symmetric weights now always use the middle code, `gptq_v2` its
+  stored value, the original format stored + 1. Earlier "same tokens" checks on
+  this model compared garbage with garbage; its load times stand.
+- **Qwen3.5 safetensors take images** (tower names and config mapped); checked
+  against transformers and with real image requests on the AWQ and GPTQ models.
+- Images answer the same with F16, int8 and 4-bit KV on Qwen3.5-2B and Gemma-4,
+  and differ only in quote marks on Granite.
+
+Planned next to this: run-time mixing of fine-tuned adapters,
+`docs/adapters-plan.md`.
+
 ## Memory and start-up (2026-12-25)
 
 - GGUF weights are read in place from the mapped file; safetensors layers are
@@ -10,9 +54,7 @@
 - Embedding tables used only for lookups are kept in the compute dtype instead
   of F32, and memory freed during a load goes back to the device at once:
   0.2-1.3 GB less VRAM on seven of eight GGUF models, MoE unchanged.
-- Open: VRAM is still above llama.cpp on every model (look rows up in the
-  quantized table next); three 4B safetensors loads are over 5 s; the vision
-  encoder probe fails on Qwen3.5-4B safetensors; W4A16/AWQ group kernel is
+- Open: three 4B safetensors loads are over 5 s; W4A16/AWQ group kernel is
   slower than Q4_0 blocks for one request in state-space layers; soak test
   and truncated-GGUF load tests.
 

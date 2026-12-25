@@ -215,7 +215,7 @@ Useful environment variables:
 | `LLM_FORCE_CUDA` / `LLM_FORCE_CPU` | Force backend selection, skipping auto-detection. |
 | `LLM_EXPLICIT_DEQUANTIZE` | Same as `--explicit-dequantize`: dequantize GGUF weights eagerly instead of on-demand. |
 | `LLM_USE_VRAM_EMBEDDINGS` | Same as `--use-vram-embeddings`: keep embedding tables on GPU instead of system RAM. |
-| `LLM_KV_DTYPE` | KV-cache storage dtype (`f16`, `q8`, `q4`). |
+| `LLM_KV_DTYPE` | KV-cache storage: `f16`, `q8`, `q4` or `auto` (default: the widest that fits the context, checked against exact predictions at load). |
 | `LLM_IMAGE_MAX_TOKENS` | Most embeddings one image may take on models that see images at their own size. Lower is faster and uses less context. |
 | `LLM_ALLOW_CPU_FALLBACK` | Opt into a silent CPU fallback instead of erroring on a backend/kernel mismatch. |
 | `LLM_PROFILE_STEP=1` | Print a per-operator-category timing breakdown for one forward pass (matmul/norm/rope/attention/...) — used throughout this project's own perf work. |
@@ -255,7 +255,7 @@ llm pull Qwen/Qwen2.5-3B-Instruct-GGUF
 
 | Hardware | Recommended Build | Best Model Format & Quant | Tips for Best Results |
 |---|---|---|---|
-| **NVIDIA GPU (6–8 GB VRAM)** | `--features cuda` | GGUF `Q4_K_M` (0.5B–7B) or HF `BF16` (0.5B–3B) | CUDA Graphs & 32-token paged KV are ON by default. Use `LLM_KV_DTYPE=q8` for long contexts. |
+| **NVIDIA GPU (6–8 GB VRAM)** | `--features cuda` | GGUF `Q4_K_M` (0.5B–7B) or HF `BF16` (0.5B–3B) | CUDA Graphs & 32-token paged KV are ON by default. For long contexts use `llm serve --context TOKENS`: the cache is reserved at start and compressed as far as needed (128k tokens of Qwen3-4B fit in 8 GB). |
 | **NVIDIA GPU (12–24+ GB VRAM)** | `--features cuda` | GGUF `Q4_K_M`/`Q8_0` (7B–32B) or HF `BF16`/`AWQ`/`GPTQ` | Pass `--use-vram-embeddings` for PLE models (e.g. Gemma-4) to unlock whole-graph CUDA capture. |
 | **Apple Silicon (16–64+ GB Unified)** | `--features metal` | GGUF `Q4_K_M`/`Q8_0` or `mlx-community/*` safetensors | Unified memory lets large models (8B–32B+) run fully on Metal without PCIe transfers. |
 | **x86_64 CPU (AVX2 / AVX-512)** | default (CPU) | GGUF `Q4_K_M` or `Q4_0` (0.5B–8B) | `RAYON_NUM_THREADS` auto-tunes to physical cores; keep models within ~70% of free RAM. |

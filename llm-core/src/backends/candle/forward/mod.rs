@@ -262,6 +262,7 @@ impl CandleBackend {
                 visual_grids: Vec::new(),
                 audio_segs: Vec::new(),
                 media_spans: Vec::new(),
+                angles_kept: Default::default(),
                 cos_sin_step_cache: HashMap::new(),
                 vk_pending: HashMap::new(),
                 merged_pending: HashMap::new(),

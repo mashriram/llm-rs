@@ -32,35 +32,46 @@ impl CandleBackend {
             tp.all_reduce_sum(&mut [0.0])?;
         }
         // Ranks measure free memory separately but must store KV alike: one
-        // that needs int8 pages decides for all.
-        let q8_ok = half_ok && flash_paged::paged_eligible(KvDtype::Q8, &self.device, head_dims.iter().copied());
-        let mut wants_q8 = q8_ok && auto_kv_wants_q8(&self.device, &meta, &kv_layers, self.device_share);
+        // that needs smaller pages decides for all.
+        let allowed: Vec<KvDtype> = [KvDtype::F16, KvDtype::Q8, KvDtype::Q4]
+            .into_iter()
+            .filter(|&d| d == KvDtype::F16 || (half_ok && flash_paged::paged_eligible(d, &self.device, head_dims.iter().copied())))
+            .collect();
+        let mut auto = auto_kv_dtype(&self.device, meta, &kv_layers, self.device_share, &allowed);
         if let Some(tp) = &self.tp {
-            let mut votes = [wants_q8 as u8 as f32];
+            let mut votes = [(auto != KvDtype::F16) as u8 as f32, (auto == KvDtype::Q4) as u8 as f32];
             tp.all_reduce_sum(&mut votes)?;
-            wants_q8 = votes[0] > 0.0;
+            auto = match votes {
+                [_, q4] if q4 > 0.0 => KvDtype::Q4,
+                [q8, _] if q8 > 0.0 => KvDtype::Q8,
+                _ => KvDtype::F16,
+            };
         }
         let kv_dtype = match std::env::var("LLM_KV_DTYPE").as_deref() {
             Ok("q8") | Ok("Q8") => KvDtype::Q8,
             Ok("q4") | Ok("Q4") => KvDtype::Q4,
             Ok("f16") | Ok("F16") | Ok("bf16") | Ok("BF16") => KvDtype::F16,
-            // Default `auto`: int8 pages when the F16 cache would not fit.
-            _ if wants_q8 => KvDtype::Q8,
-            _ => KvDtype::F16,
+            // Default `auto`: compressed pages when the F16 cache would not fit.
+            _ => auto,
         };
         self.use_paged_kv = half_ok && flash_paged::paged_eligible(kv_dtype, &self.device, head_dims.iter().copied());
-        if kv_dtype == KvDtype::Q8 && !self.use_paged_kv && !self.device.is_cpu() {
-            tracing::info!("int8 KV requested without paged KV support on this device; using the block-store Q8 path");
+        if matches!(kv_dtype, KvDtype::Q8 | KvDtype::Q4) && !self.use_paged_kv && !self.device.is_cpu() {
+            tracing::info!("{kv_dtype:?} KV requested without paged KV support on this device; using the block-store path");
         }
         self.kv_layers = kv_layers;
         self.paged_kv_pools.lock().clear();
+        *self.key_centers.lock() = super::super::kv_center::KeyCenters::new(graph, meta, self.rope_dim);
         self.paged_kv_pool_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.decode_graphs.lock().clear();
         if self.use_paged_kv {
             println!(
                 "  [kv] paged KV cache: {}-token pages, {} pages, {} attention layers",
                 flash_paged::PAGED_BLOCK_SIZE,
-                if kv_dtype == KvDtype::Q8 { "int8" } else { "F16/BF16" },
+                match kv_dtype {
+                    KvDtype::Q8 => "int8",
+                    KvDtype::Q4 => "4-bit",
+                    _ => "F16/BF16",
+                },
                 self.kv_layers.len()
             );
         }

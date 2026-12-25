@@ -48,6 +48,8 @@ pub(super) struct RangeState<'a> {
     pub media_spans: Vec<(usize, usize)>,
     /// RoPE cos/sin per (head_dim, theta bits) for this step.
     pub cos_sin_step_cache: HashMap<(usize, u32), (Tensor, Tensor)>,
+    /// Rotary angles already kept for this step's slots (compressed KV pages).
+    pub angles_kept: std::collections::HashSet<(usize, u32)>,
     /// Vulkan matmul results computed by a group leader, keyed by op index.
     pub vk_pending: HashMap<usize, Tensor>,
     /// Finished outputs of a merged matmul's other members, by op index.
