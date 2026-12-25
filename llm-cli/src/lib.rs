@@ -3,6 +3,7 @@
 
 mod api;
 mod chat;
+pub mod dashboard;
 mod generation;
 mod loading;
 mod media;

@@ -44,6 +44,34 @@ F16 would need 17.7 GiB for 129k tokens; 4-bit takes 4.71 GiB.
 Planned next to this: run-time mixing of fine-tuned adapters,
 `docs/adapters-plan.md`.
 
+## Dashboard, soak test, faster CPU matmuls (2026-12-25)
+
+- **Dashboard** (`llm-cli/src/dashboard.rs`, ratatui): `llm dashboard --url ...`
+  in a terminal, the same screen at `/dashboard` in a browser. GPUI was not
+  used: it draws native windows and cannot be served to a browser.
+- **Metrics** for Prometheus at `/metrics`, new: time-to-first-token histogram,
+  accelerator memory in use and reserved, private RAM, uptime, model name.
+- **Soak test** (`scripts/soak.py`): 12 clients mixing short, long and
+  shared-prefix prompts, abandoned streams, malformed requests, images and
+  broken images. Qwen3.5-2B on CUDA, 330 s, ~3,700 requests: memory flat,
+  no engine error, no request or KV block left behind, greedy output
+  unchanged. It found one bug: an empty `messages` list was answered instead
+  of refused; fixed, and a 60 s run on the fixed build passes.
+- Truncated, empty and corrupted GGUF and safetensors files end in an error
+  message, not a crash.
+- **CPU matmul** for 32-weight blocks (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0) takes four
+  blocks per step. HTTP, 8 threads, @1 / @4 tok/s:
+
+| Model | before | now | llama.cpp |
+|---|---|---|---|
+| Qwen2.5-0.5B Q4_K_M | 49 / 95 | 73 / 143 | 93 / 177 |
+| Gemma-4-E2B Q4_0 | 14 / 23 | 20 / 35 | 28 / 79 |
+| Qwen3-4B Q4_K_M | not re-measured | 13 / 25 | 17 / 38 (earlier run) |
+
+Open: CPU matmul still trails llama.cpp, most with several requests at once;
+the soak has run on one model and for minutes, not hours; no link to the
+dashboard from the SLMAAS studio yet.
+
 ## CPU: one recurrence kernel for every recurrent layer (2026-12-25)
 
 Recurrent layers ran as plain tensor operations on the CPU, copying their

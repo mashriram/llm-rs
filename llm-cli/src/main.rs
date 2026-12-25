@@ -47,6 +47,13 @@ enum Command {
     /// Benchmark single-stream and concurrent throughput on a real model
     Bench(commands::bench::BenchArgs),
 
+    /// Watch a running server: throughput, requests, KV cache, memory (also in a browser at /dashboard)
+    Dashboard {
+        /// Address of the server
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+    },
+
     /// Execute any declarative Graph IR or HF-exported ATen IR model (graph.ir.json)
     Graph(commands::graph::GraphArgs),
 }
@@ -87,6 +94,7 @@ async fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Bench(args) => commands::bench::execute(args).await,
+        Command::Dashboard { url } => llm_cli::dashboard::run_terminal(&url).await,
         Command::Graph(args) => commands::graph::execute(args),
     }
 }

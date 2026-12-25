@@ -97,6 +97,10 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         }
     }
 
+    if req.messages.is_empty() {
+        return Err(bad_request_json("messages must hold at least one message", "invalid_request_error"));
+    }
+
     let seq_id = rand::random::<u64>();
     let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
         && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");

@@ -547,6 +547,10 @@ impl LlmBackend for CandleBackend {
     fn kv_cache_config(&self) -> KvCacheConfig {
         self.kv_config
     }
+
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        llm_kernel::weight_view::device_memory(&self.device).ok().flatten().map(|m| (m.used, m.reserved))
+    }
 }
 
 #[cfg(test)]

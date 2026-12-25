@@ -447,3 +447,28 @@ async fn unknown_model_is_refused_only_when_serving_adapters() {
     assert_eq!(json["error"]["code"], "model_not_found");
     assert_eq!(app.oneshot(post("mock-model")).await.unwrap().status(), StatusCode::OK);
 }
+
+/// A request without messages is refused, and the dashboard and the new
+/// metrics are served.
+#[tokio::test]
+async fn test_empty_messages_and_dashboard() {
+    let app = create_router(build_state("mock", llm_cli::DEFAULT_MAX_TOKENS_LIMIT));
+    let post = Request::builder()
+        .method(http::Method::POST)
+        .uri("/v1/chat/completions")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"m","messages":[],"max_tokens":5}"#))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(post).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    for (uri, want) in [
+        ("/dashboard", "llm-rs dashboard"),
+        ("/dashboard/frame?cols=100&rows=30", "KV cache"),
+        ("/metrics", "llm_time_to_first_token_seconds_bucket{le=\"+Inf\"} 0"),
+        ("/metrics", "llm_info{model="),
+    ] {
+        let r = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{uri}");
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(want), "{uri} lacks {want}");
+    }
+}

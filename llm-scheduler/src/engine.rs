@@ -42,7 +42,16 @@ pub struct EngineMetricsSnapshot {
     pub prompt_tokens_cached: u64,
     /// KV blocks currently held by the prefix cache.
     pub prefix_cache_blocks: usize,
+    /// `(in use, reserved)` bytes on the accelerator, if it reports them.
+    pub device_memory: Option<(u64, u64)>,
+    /// Requests whose first token came within each of
+    /// [`FIRST_TOKEN_BOUNDS`], then all of them.
+    pub first_token_counts: [u64; FIRST_TOKEN_BOUNDS.len() + 1],
+    pub first_token_seconds_sum: f64,
 }
+
+/// Upper bounds, in seconds, of the time-to-first-token histogram.
+pub const FIRST_TOKEN_BOUNDS: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
 
 #[derive(Default)]
 struct EngineMetrics {
@@ -57,6 +66,21 @@ struct EngineMetrics {
     prompt_tokens_total: AtomicU64,
     prompt_tokens_cached: AtomicU64,
     prefix_cache_blocks: AtomicUsize,
+    device_memory: std::sync::Mutex<Option<(u64, u64)>>,
+    first_token_counts: [AtomicU64; FIRST_TOKEN_BOUNDS.len() + 1],
+    first_token_micros: AtomicU64,
+}
+
+impl EngineMetrics {
+    fn first_token_after(&self, waited: std::time::Duration) {
+        let secs = waited.as_secs_f64();
+        for (count, bound) in self.first_token_counts.iter().zip(FIRST_TOKEN_BOUNDS.into_iter().chain([f64::INFINITY])) {
+            if secs <= bound {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.first_token_micros.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 enum EngineCommand {
@@ -289,6 +313,9 @@ impl ServingEngine {
             prompt_tokens_total: self.metrics.prompt_tokens_total.load(Ordering::Relaxed),
             prompt_tokens_cached: self.metrics.prompt_tokens_cached.load(Ordering::Relaxed),
             prefix_cache_blocks: self.metrics.prefix_cache_blocks.load(Ordering::Relaxed),
+            device_memory: self.metrics.device_memory.lock().map_or(None, |m| *m),
+            first_token_counts: std::array::from_fn(|i| self.metrics.first_token_counts[i].load(Ordering::Relaxed)),
+            first_token_seconds_sum: self.metrics.first_token_micros.load(Ordering::Relaxed) as f64 / 1e6,
         }
     }
 
@@ -306,6 +333,15 @@ impl ServingEngine {
     ) -> Result<()> {
         let mut scheduler = Scheduler::new(backend, block_pool_size)?;
         let mut direct_senders: HashMap<SeqId, tokio_mpsc::UnboundedSender<TokenEvent>> = HashMap::new();
+        // When each request arrived, until its first token.
+        let mut arrived: HashMap<SeqId, std::time::Instant> = HashMap::new();
+        let read_memory = |s: &Scheduler| {
+            if let Ok(mut m) = metrics.device_memory.lock() {
+                *m = s.device_memory();
+            }
+        };
+        read_memory(&scheduler);
+        let mut memory_read = std::time::Instant::now();
         info!("ServingEngine dedicated OS thread started.");
 
         let emit = |ev: TokenEvent,
@@ -330,10 +366,12 @@ impl ServingEngine {
                         if let Some(tx) = direct_tx {
                             direct_senders.insert(request.seq_id, tx);
                         }
+                        arrived.insert(request.seq_id, std::time::Instant::now());
                         scheduler.add_request(request);
                     }
                     Ok(EngineCommand::Cancel(seq_id)) => {
                         direct_senders.remove(&seq_id);
+                        arrived.remove(&seq_id);
                         scheduler.cancel_sequence(seq_id);
                     }
                     Ok(EngineCommand::Adapter { id, path, reply }) => {
@@ -349,10 +387,12 @@ impl ServingEngine {
                             if let Some(tx) = direct_tx {
                                 direct_senders.insert(request.seq_id, tx);
                             }
+                            arrived.insert(request.seq_id, std::time::Instant::now());
                             scheduler.add_request(request);
                         }
                         EngineCommand::Cancel(seq_id) => {
                             direct_senders.remove(&seq_id);
+                            arrived.remove(&seq_id);
                             scheduler.cancel_sequence(seq_id);
                         }
                         EngineCommand::Adapter { id, path, reply } => {
@@ -374,6 +414,9 @@ impl ServingEngine {
                     Ok(outcomes) => {
                         for outcome in outcomes {
                             let ev = outcome_event(outcome);
+                            if let Some(t) = arrived.remove(&ev.seq_id).filter(|_| ev.error.is_none()) {
+                                metrics.first_token_after(t.elapsed());
+                            }
                             if ev.error.is_some() {
                                 metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             } else {
@@ -406,6 +449,7 @@ impl ServingEngine {
                             );
                         }
                         scheduler.abort_all_running();
+                        arrived.clear();
                     }
                 }
             }
@@ -418,6 +462,11 @@ impl ServingEngine {
             metrics.prompt_tokens_total.store(seen, Ordering::Relaxed);
             metrics.prompt_tokens_cached.store(cached, Ordering::Relaxed);
             metrics.prefix_cache_blocks.store(blocks, Ordering::Relaxed);
+            let idle = scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0;
+            if idle || memory_read.elapsed() >= std::time::Duration::from_secs(1) {
+                read_memory(&scheduler);
+                memory_read = std::time::Instant::now();
+            }
         }
 
         info!("ServingEngine dedicated OS thread shutting down.");

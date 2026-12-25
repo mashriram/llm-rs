@@ -313,6 +313,14 @@ llm graph <path/to/model-dir>
 
 Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to the model), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
 
+### Watching a server
+
+Open `http://HOST:PORT/dashboard` in a browser, or run
+`llm dashboard --url http://HOST:PORT` in a terminal: throughput, requests, KV
+cache, time to first token and memory, live. Prometheus can scrape `/metrics`.
+Like `/metrics`, the dashboard needs no API key; it shows no prompt or answer.
+`scripts/soak.py` puts a running server under a mixed load and checks it.
+
 ## Testing
 
 ```bash

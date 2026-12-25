@@ -252,6 +252,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         anyhow::anyhow!("invalid --host/--port combination ({}:{}): {}", args.host, args.port, e)
     })?;
     info!("Server listening on http://{} (endpoints: /health, /ready, /metrics, /v1/models, /v1/chat/completions)", addr);
+    info!("Dashboard: http://{}/dashboard", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
         anyhow::anyhow!("failed to bind {}: {} (is the port already in use?)", addr, e)

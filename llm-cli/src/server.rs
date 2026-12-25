@@ -77,6 +77,9 @@ pub fn create_router_with_body_limit(state: Arc<AppState>, max_body_bytes: usize
 pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> Router {
     let api_key = Arc::new(config.api_key);
     let timeout_secs = config.request_timeout_secs;
+    // Holding a weak reference, the sampler ends with the router's state.
+    let watched = Arc::downgrade(&state);
+    let history = crate::dashboard::sample(move || watched.upgrade().map(|s| metrics_text(&s)));
     let lora_dir = LoraDir(config.lora_dir.clone().map(Arc::new));
 
     let v1_routes = Router::new()
@@ -110,7 +113,10 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
+        .route("/dashboard", get(crate::dashboard::page))
+        .route("/dashboard/frame", get(crate::dashboard::frame))
         .merge(v1_routes)
+        .layer(Extension(history))
         .layer(Extension(timeout_secs))
         .layer(Extension(lora_dir))
         .layer(Extension(state))
@@ -136,8 +142,26 @@ pub async fn ready(Extension(state): Extension<Arc<AppState>>) -> axum::response
 
 /// Prometheus text exposition endpoint (`/metrics`).
 pub async fn metrics(Extension(state): Extension<Arc<AppState>>) -> axum::response::Response {
+    axum::response::IntoResponse::into_response((
+        axum::http::StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        metrics_text(&state),
+    ))
+}
+
+/// Memory of this process that no file backs, where the system reports it.
+fn private_memory_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
+    Some(kb.trim().trim_end_matches("kB").trim().parse::<u64>().ok()? * 1024)
+}
+
+fn metrics_text(state: &AppState) -> String {
+    use std::fmt::Write;
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let up = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
     let m = state.engine.metrics();
-    let body = format!(
+    let mut body = format!(
         "# HELP llm_engine_alive 1 if the inference engine thread is alive\n\
          # TYPE llm_engine_alive gauge\n\
          llm_engine_alive {}\n\
@@ -183,11 +207,29 @@ pub async fn metrics(Extension(state): Extension<Arc<AppState>>) -> axum::respon
         m.prompt_tokens_cached,
         m.prefix_cache_blocks,
     );
-    axum::response::IntoResponse::into_response((
-        axum::http::StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        body,
-    ))
+    let mut one = |name: &str, kind: &str, help: &str, value: String| {
+        // Writing to a string cannot fail.
+        let _ = writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{value}");
+    };
+    let model = state.model_name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+    one("llm_info", "gauge", "The served model", format!("{{model=\"{model}\"}} 1"));
+    one("llm_uptime_seconds", "gauge", "Seconds since the server started", format!(" {up:.0}"));
+    if let Some((used, reserved)) = m.device_memory {
+        one("llm_device_memory_used_bytes", "gauge", "Accelerator memory in live tensors", format!(" {used}"));
+        one("llm_device_memory_reserved_bytes", "gauge", "Accelerator memory taken from the device", format!(" {reserved}"));
+    }
+    if let Some(bytes) = private_memory_bytes() {
+        one("llm_process_private_memory_bytes", "gauge", "Process memory that no file backs", format!(" {bytes}"));
+    }
+    let name = "llm_time_to_first_token_seconds";
+    let _ = writeln!(body, "# HELP {name} Seconds from a request's arrival at the engine to its first token\n# TYPE {name} histogram");
+    let bounds = llm_scheduler::engine::FIRST_TOKEN_BOUNDS.iter().map(f64::to_string).chain(["+Inf".to_string()]);
+    for (bound, count) in bounds.zip(m.first_token_counts) {
+        let _ = writeln!(body, "{name}_bucket{{le=\"{bound}\"}} {count}");
+    }
+    let total = m.first_token_counts[m.first_token_counts.len() - 1];
+    let _ = writeln!(body, "{name}_sum {}\n{name}_count {total}", m.first_token_seconds_sum);
+    body
 }
 
 pub async fn models(

@@ -30,6 +30,11 @@ pub trait LlmBackend: Send + Sync {
     /// Backend name for logging/metrics.
     fn name(&self) -> &str;
 
+    /// `(in use, reserved)` bytes on the accelerator, where it reports them.
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Clean up any resources associated with the sequence (not its KV
     /// blocks: those are released by [`Self::release_blocks`]).
     fn clear_sequence(&self, _seq_id: SeqId) {}

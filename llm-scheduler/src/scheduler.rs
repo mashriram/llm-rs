@@ -628,6 +628,10 @@ impl Scheduler {
 
     /// `(prompt tokens admitted, of which served from the prefix cache,
     /// blocks currently cached)`.
+    pub fn device_memory(&self) -> Option<(u64, u64)> {
+        self.backend.device_memory()
+    }
+
     pub fn prefix_cache_stats(&self) -> (u64, u64, usize) {
         (self.prompt_tokens_seen, self.prompt_tokens_cached, self.prefix_cache.as_ref().map_or(0, PrefixCache::len))
     }
