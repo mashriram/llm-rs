@@ -31,9 +31,10 @@ const ENGINE_STOPPED: &str = "inference engine stopped before completing the req
 pub async fn chat_completions(
     Extension(state): Extension<Arc<AppState>>,
     Extension(timeout_secs): Extension<u64>,
+    Extension(usual): Extension<crate::models::Sampling>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let admitted = match admit(&state, raw).await {
+    let admitted = match admit(&state, usual, raw).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -64,7 +65,7 @@ struct Admitted {
 
 /// Validates the body, builds the prompt and enqueues it. Every rejection is
 /// returned as the HTTP response to send.
-async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Response> {
+async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json::Value) -> Result<Admitted, Response> {
     // Media first (borrows the raw body), then the typed request.
     let media = extract_request_media(&raw).map_err(|e| bad_request_json(&e.to_string(), "invalid_request_error"))?;
     let extras = ChatExtras::of(&raw);
@@ -172,10 +173,10 @@ async fn admit(state: &AppState, raw: serde_json::Value) -> Result<Admitted, Res
         seq_id,
         prompt_tokens,
         sample_params: SampleParams {
-            temperature: req.temperature.unwrap_or(0.7),
-            top_p: req.top_p.unwrap_or(0.9),
-            top_k: req.top_k.unwrap_or(40),
-            repetition_penalty: req.repetition_penalty.unwrap_or(1.1),
+            temperature: req.temperature.unwrap_or(usual.temperature),
+            top_p: req.top_p.unwrap_or(usual.top_p),
+            top_k: req.top_k.unwrap_or(usual.top_k),
+            repetition_penalty: req.repetition_penalty.unwrap_or(usual.repetition_penalty),
             max_new_tokens,
             ignore_eos: req.ignore_eos,
         },

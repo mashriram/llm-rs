@@ -96,10 +96,19 @@ pub struct ServeArgs {
     /// Directory clients may load adapters from at run time through
     /// `POST /v1/load_lora_adapter` (disabled when unset).
     #[arg(long)]
-    pub lora_dir: Option<std::path::PathBuf>,
+    pub lora_dir: Vec<std::path::PathBuf>,
+
+    /// How exactly the context is kept in GPU memory; smaller types hold a
+    /// longer one. `auto` picks what the model tolerates.
+    #[arg(long, value_parser = ["auto", "full", "int8", "int4"])]
+    pub kv_cache: Option<String>,
+
+    /// Run on the CPU even if there is a GPU.
+    #[arg(long)]
+    pub cpu: bool,
 }
 
-pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
+pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     info!("Starting llm serve with args: {:?}", args);
     log_compiled_backend_support();
 
@@ -120,6 +129,20 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         );
     }
 
+    // Before anything looks at the devices or the model.
+    if let Some(kv) = &args.kv_cache {
+        let name = match kv.as_str() {
+            "int8" => "q8",
+            "int4" => "q4",
+            "full" => "f16",
+            _ => "auto",
+        };
+        std::env::set_var("LLM_KV_DTYPE", name);
+    }
+    if args.cpu {
+        std::env::set_var("LLM_FORCE_CPU", "1");
+    }
+    args.model_path = llm_cli::models::resolve(&args.model_path)?;
     let path = std::path::Path::new(&args.model_path);
     if !path.exists() {
         anyhow::bail!(
@@ -204,7 +227,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
         None => args.block_pool_size,
     };
     let engine = Arc::new(ServingEngine::new(backend, blocks));
-    if args.lora_dir.is_some() {
+    if !args.lora_dir.is_empty() {
         engine.enable_adapter_serving();
     }
     for spec in &args.lora {
@@ -246,6 +269,7 @@ pub async fn execute(args: ServeArgs) -> anyhow::Result<()> {
             api_key,
             request_timeout_secs: args.request_timeout_secs,
             lora_dir: args.lora_dir.clone(),
+            sampling: llm_cli::models::Sampling::of(path),
         },
     );
 

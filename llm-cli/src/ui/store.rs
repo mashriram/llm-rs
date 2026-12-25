@@ -11,9 +11,9 @@ pub struct Store(Connection);
 
 #[derive(Serialize)]
 pub struct Chat {
-    id: i64,
-    title: String,
-    model: String,
+    pub id: i64,
+    pub title: String,
+    pub model: String,
     updated: i64,
 }
 
@@ -89,6 +89,20 @@ impl Store {
         Ok(true)
     }
 
+    /// Puts `all` in place of a chat's messages, wholly or not at all.
+    pub fn replace(&mut self, chat: i64, all: &[Message]) -> Result<bool> {
+        let t = self.0.transaction()?;
+        if t.execute("UPDATE chats SET updated = unixepoch() WHERE id = ?1", [chat])? == 0 {
+            return Ok(false);
+        }
+        t.execute("DELETE FROM messages WHERE chat = ?1", [chat])?;
+        for m in all {
+            t.execute("INSERT INTO messages (chat, role, content, extra) VALUES (?1, ?2, ?3, ?4)", params![chat, m.role, m.content, m.extra.as_ref().map(Value::to_string)])?;
+        }
+        t.commit()?;
+        Ok(true)
+    }
+
     pub fn delete(&self, chat: i64) -> Result<()> {
         self.0.execute("DELETE FROM chats WHERE id = ?1", [chat])?;
         Ok(())
@@ -118,6 +132,10 @@ mod tests {
         assert_eq!(s.chats()?.len(), 2);
         assert_eq!(s.messages(a)?.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["hi 'there'", "héllo\n"]);
         assert_eq!(s.messages(a)?[1].extra, extra);
+        let mut s = s;
+        let new = vec![Message { extra: extra.clone(), ..say("user", "again") }, say("assistant", "yes")];
+        assert!(s.replace(a, &new)? && !s.replace(999, &new)?);
+        assert_eq!((s.messages(a)?, s.messages(b)?.len()), (new, 1));
         s.delete(a)?;
         assert_eq!((s.chats()?.len(), s.messages(a)?.len(), s.messages(b)?.len()), (1, 0, 1));
         drop(s);

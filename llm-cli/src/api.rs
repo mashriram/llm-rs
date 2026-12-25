@@ -187,6 +187,8 @@ pub struct ChatCompletionChunk {
 
 #[derive(Debug, Serialize)]
 pub struct ModelObject {
+    /// Used for what a request leaves out.
+    pub sampling: crate::models::Sampling,
     pub id: String,
     pub object: String,
     pub created: u64,

@@ -557,7 +557,7 @@ impl Tools {
             .map(|(name, e)| {
                 let from = e.url.clone().unwrap_or_else(|| [e.command.clone().unwrap_or_default(), e.args.join(" ")].join(" "));
                 let title = CATALOGUE.iter().find(|o| o.id == name).map_or(name.as_str(), |o| o.title);
-                let mut v = json!({ "name": name, "title": title, "from": from, "state": "off", "tools": [] });
+                let mut v = json!({ "name": name, "title": title, "from": from, "on": !e.disabled, "state": "off", "tools": [] });
                 if let Some(s) = running.get(name) {
                     v["log"] = json!(s.log.lock().iter().rev().take(8).rev().collect::<Vec<_>>());
                     match &*s.state.lock() {
@@ -574,6 +574,12 @@ impl Tools {
     }
 
     pub(super) fn add(&self, id: &str, folder: Option<&str>) -> Result<()> {
+        self.write_offer(id, folder)?;
+        self.sync()
+    }
+
+    /// Lists an offered tool in the file.
+    pub(super) fn write_offer(&self, id: &str, folder: Option<&str>) -> Result<()> {
         let offer = CATALOGUE.iter().find(|o| o.id == id).context("no such tool")?;
         let needs_folder = offer.args.contains(&"{folder}");
         let folder = folder.unwrap_or("").trim();
@@ -586,21 +592,25 @@ impl Tools {
         let args = offer.args.iter().map(|a| if *a == "{folder}" { folder } else { a }.to_string()).collect();
         let mut config = self.config()?;
         config.servers.insert(id.to_string(), Entry { command: Some(offer.command.to_string()), args, ..Entry::default() });
-        self.save(&config)?;
-        self.sync()
+        self.save(&config)
     }
 
     /// Turns a server on or off, or removes it. Turning on one that failed
     /// tries again.
     pub(super) fn set(&self, name: &str, on: Option<bool>) -> Result<()> {
+        self.write_state(name, on)?;
+        self.running.lock().remove(name);
+        self.sync()
+    }
+
+    /// Marks a tool on or off in the file, or takes it out.
+    pub(super) fn write_state(&self, name: &str, on: Option<bool>) -> Result<()> {
         let mut config = self.config()?;
         match on {
             Some(on) => config.servers.get_mut(name).context("no such tool")?.disabled = !on,
-            None => drop(config.servers.remove(name)),
+            None => drop(config.servers.remove(name).context("no such tool")?),
         }
-        self.save(&config)?;
-        self.running.lock().remove(name);
-        self.sync()
+        self.save(&config)
     }
 
     pub(super) fn replace(&self, text: &str) -> Result<()> {
@@ -728,7 +738,7 @@ mod tests {
         static REACHED: AtomicU64 = AtomicU64::new(0);
         let other = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let elsewhere = format!("http://{}/", other.local_addr()?);
-        tokio::spawn(async move { axum::serve(other, Router::new().fallback(|| async { drop(REACHED.fetch_add(1, Ordering::Relaxed)) })).await });
+        tokio::spawn(async move { axum::serve(other, Router::new().fallback(|| async { REACHED.fetch_add(1, Ordering::Relaxed); })).await });
         let flood = || async {
             let line = axum::body::Bytes::from(format!("data: {}\n", "x".repeat(1 << 20)));
             let lines = futures_util::stream::repeat_with(move || Ok::<_, std::io::Error>(line.clone()));

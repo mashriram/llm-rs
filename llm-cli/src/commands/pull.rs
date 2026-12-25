@@ -167,9 +167,7 @@ pub async fn execute(args: PullArgs) -> Result<()> {
             })?
         };
 
-        let output_dir = args
-            .output_dir
-            .unwrap_or_else(|| default_output_dir(&repo));
+        let output_dir = args.output_dir.map_or_else(|| default_output_dir(&repo), Ok)?;
         std::fs::create_dir_all(&output_dir)
             .with_context(|| format!("failed to create output directory {:?}", output_dir))?;
 
@@ -215,9 +213,7 @@ pub async fn execute(args: PullArgs) -> Result<()> {
             );
         }
 
-        let output_dir = args
-            .output_dir
-            .unwrap_or_else(|| default_output_dir(&repo));
+        let output_dir = args.output_dir.map_or_else(|| default_output_dir(&repo), Ok)?;
         std::fs::create_dir_all(&output_dir)
             .with_context(|| format!("failed to create output directory {:?}", output_dir))?;
 
@@ -429,9 +425,11 @@ async fn check_quantization_method(client: &reqwest::Client, repo: &str) -> Resu
     Ok(())
 }
 
-fn default_output_dir(repo: &str) -> PathBuf {
+/// Where `llm list` and `llm ui` look too.
+fn default_output_dir(repo: &str) -> Result<PathBuf> {
     let name = repo.rsplit('/').next().unwrap_or(repo);
-    PathBuf::from("models").join(sanitize_dirname(name))
+    let folder = llm_cli::models::folders(Vec::new())?.swap_remove(0);
+    Ok(folder.join(sanitize_dirname(name)))
 }
 
 fn sanitize_dirname(name: &str) -> String {

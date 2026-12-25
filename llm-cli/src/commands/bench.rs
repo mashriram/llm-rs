@@ -102,9 +102,10 @@ struct RequestOutcome {
     tokens_generated: usize,
 }
 
-pub async fn execute(args: BenchArgs) -> anyhow::Result<()> {
+pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     log_compiled_backend_support();
 
+    args.model_path = llm_cli::models::resolve(&args.model_path)?;
     let model_path = std::path::Path::new(&args.model_path);
     if !model_path.exists() {
         anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);

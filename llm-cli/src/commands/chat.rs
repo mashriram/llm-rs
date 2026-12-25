@@ -21,20 +21,23 @@ pub struct ChatArgs {
     pub tokenizer_path: Option<String>,
 
     /// Sampling temperature (0.0 = greedy).
-    #[arg(long, default_value_t = 0.7)]
-    pub temperature: f32,
+    /// Default: what the model's makers recommend.
+    #[arg(long)]
+    pub temperature: Option<f32>,
 
     /// Top-p nucleus sampling.
-    #[arg(long, default_value_t = 0.9)]
-    pub top_p: f32,
+    /// Default: what the model's makers recommend.
+    #[arg(long)]
+    pub top_p: Option<f32>,
 
     /// Maximum new tokens per response.
     #[arg(short = 'n', long, default_value_t = 512)]
     pub max_new_tokens: usize,
 
     /// Repetition penalty.
-    #[arg(long, default_value_t = 1.1)]
-    pub repetition_penalty: f32,
+    /// Default: what the model's makers recommend.
+    #[arg(long)]
+    pub repetition_penalty: Option<f32>,
 
     /// Explicit dequantize mode (slower, uses F16 weights).
     #[arg(long, default_value_t = false)]
@@ -178,10 +181,15 @@ fn print_help() {
     println!("    /exit, /quit  - Exit chat\n");
 }
 
-pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
+pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
     log_compiled_backend_support();
 
+    args.model_path = llm_cli::models::resolve(&args.model_path)?;
     let model_path = std::path::Path::new(&args.model_path);
+    let usual = llm_cli::models::Sampling::of(model_path);
+    let temperature = args.temperature.unwrap_or(usual.temperature);
+    let top_p = args.top_p.unwrap_or(usual.top_p);
+    let repetition_penalty = args.repetition_penalty.unwrap_or(usual.repetition_penalty);
     if !model_path.exists() {
         anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
     }
@@ -201,7 +209,7 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
     println!("══════════════════════════════════════════════");
     println!("  Model:     {}", args.model_path);
     println!("  Tokenizer: {}", tokenizer_path.display());
-    println!("  Temp: {}  Top-p: {}  Max tokens: {}", args.temperature, args.top_p, args.max_new_tokens);
+    println!("  Temp: {}  Top-p: {}  Max tokens: {}", temperature, top_p, args.max_new_tokens);
     println!("  Type /help for commands");
     println!("══════════════════════════════════════════════\n");
 
@@ -354,10 +362,10 @@ pub async fn execute(args: ChatArgs) -> anyhow::Result<()> {
             prompt_tokens,
             max_new_tokens: args.max_new_tokens,
             sample_params: SampleParams {
-                temperature: args.temperature,
-                top_p: args.top_p,
+                temperature,
+                top_p,
                 top_k: 0,
-                repetition_penalty: args.repetition_penalty,
+                repetition_penalty,
                 max_new_tokens: args.max_new_tokens,
                 ignore_eos: false,
             },

@@ -35,8 +35,10 @@ pub struct ServerConfig {
     /// Per-request generation timeout in seconds (default: 300).
     pub request_timeout_secs: u64,
     /// Directory adapters may be loaded from at run time
-    /// (`/v1/load_lora_adapter`); `None` disables run-time loading.
-    pub lora_dir: Option<std::path::PathBuf>,
+    /// (`/v1/load_lora_adapter`); none disables run-time loading.
+    pub lora_dir: Vec<std::path::PathBuf>,
+    /// For what a request leaves out.
+    pub sampling: crate::models::Sampling,
 }
 
 impl Default for ServerConfig {
@@ -45,7 +47,8 @@ impl Default for ServerConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             api_key: None,
             request_timeout_secs: 300,
-            lora_dir: None,
+            lora_dir: Vec::new(),
+            sampling: Default::default(),
         }
     }
 }
@@ -81,7 +84,7 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
     // Holding a weak reference, the sampler ends with the router's state.
     let watched = Arc::downgrade(&state);
     let history = crate::dashboard::sample(move || watched.upgrade().map(|s| metrics_text(&s)));
-    let lora_dir = LoraDir(config.lora_dir.clone().map(Arc::new));
+    let lora_dir = LoraDir(Arc::from(config.lora_dir));
 
     let keyed = Router::new()
         .route("/v1/models", get(models))
@@ -115,6 +118,7 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
         .layer(Extension(history))
         .layer(Extension(timeout_secs))
         .layer(Extension(lora_dir))
+        .layer(Extension(config.sampling))
         .layer(Extension(state))
         // Caps request body size so a client can't exhaust server memory
         // with an oversized request. Must sit "outside" body extraction.
@@ -246,6 +250,7 @@ fn metrics_text(state: &AppState) -> String {
 
 pub async fn models(
     Extension(state): Extension<Arc<AppState>>,
+    Extension(sampling): Extension<crate::models::Sampling>,
 ) -> Json<ModelsResponse> {
     let template = state.meta.chat_template.as_deref().unwrap_or("");
     let capabilities = Capabilities {
@@ -254,6 +259,7 @@ pub async fn models(
         images: state.meta.has_vision_encoder,
     };
     let mut data = vec![ModelObject {
+        sampling,
         id: state.model_name.clone(),
         object: "model".to_string(),
         created: 1686935002,
@@ -263,6 +269,7 @@ pub async fn models(
         max_model_len: state.meta.max_seq_len,
     }];
     data.extend(state.engine.adapter_names().into_iter().map(|id| ModelObject {
+        sampling,
         id,
         object: "model".to_string(),
         created: 1686935002,
@@ -290,7 +297,7 @@ pub(crate) fn service_unavailable_json(message: &str) -> axum::response::Respons
 
 /// Run-time adapter directory (`--lora-dir`), shared with the handlers.
 #[derive(Clone)]
-pub struct LoraDir(pub Option<Arc<std::path::PathBuf>>);
+pub struct LoraDir(pub Arc<[std::path::PathBuf]>);
 
 #[derive(Debug, Deserialize)]
 pub struct LoadLoraRequest {
@@ -323,13 +330,15 @@ pub async fn load_lora_adapter(
     Extension(dir): Extension<LoraDir>,
     Json(req): Json<LoadLoraRequest>,
 ) -> axum::response::Response {
-    let Some(dir) = dir.0 else {
+    if dir.0.is_empty() {
         return bad_request_json(
             "run-time adapter loading is disabled; start the server with --lora-dir DIR",
             "invalid_request_error",
         );
-    };
-    let path = match resolve_lora_path(&dir, &req.lora_path) {
+    }
+    let mut tried = dir.0.iter().map(|d| resolve_lora_path(d, &req.lora_path)).collect::<Vec<_>>();
+    let at = tried.iter().position(Result::is_ok).unwrap_or(0);
+    let path = match tried.swap_remove(at) {
         Ok(p) => p,
         Err(e) => return bad_request_json(&e, "invalid_request_error"),
     };
