@@ -374,6 +374,24 @@ async fn test_api_key_bearer_auth_enforced_on_v1() {
         .unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
 
+    // What the server is doing is as private as what it serves. A browser
+    // sends the key as a password ("me:secret-prod-key").
+    for path in ["/metrics", "/dashboard", "/dashboard/frame"] {
+        for (sent, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Basic bWU6d3Jvbmc="), StatusCode::UNAUTHORIZED),
+            (Some("Bearer secret-prod-key"), StatusCode::OK),
+            (Some("Basic bWU6c2VjcmV0LXByb2Qta2V5"), StatusCode::OK),
+        ] {
+            let mut req = Request::builder().uri(path);
+            if let Some(sent) = sent {
+                req = req.header(http::header::AUTHORIZATION, sent);
+            }
+            let got = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(got.status(), expected, "{path} {sent:?}");
+        }
+    }
+
     // /health remains accessible for k8s probes without auth
     let health = app
         .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())

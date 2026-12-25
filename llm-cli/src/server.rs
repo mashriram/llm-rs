@@ -29,7 +29,8 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub max_body_bytes: usize,
-    /// Optional Bearer token required on `/v1/*` endpoints (`--api-key` / `LLM_API_KEY`).
+    /// Optional key required on `/v1/*`, `/metrics` and the dashboard
+    /// (`--api-key` / `LLM_API_KEY`).
     pub api_key: Option<String>,
     /// Per-request generation timeout in seconds (default: 300).
     pub request_timeout_secs: u64,
@@ -82,40 +83,35 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
     let history = crate::dashboard::sample(move || watched.upgrade().map(|s| metrics_text(&s)));
     let lora_dir = LoraDir(config.lora_dir.clone().map(Arc::new));
 
-    let v1_routes = Router::new()
+    let keyed = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(crate::chat::chat_completions))
         .route("/v1/load_lora_adapter", post(load_lora_adapter))
         .route("/v1/unload_lora_adapter", post(unload_lora_adapter))
+        .route("/metrics", get(metrics))
+        .route("/dashboard", get(crate::dashboard::page))
+        .route("/dashboard/frame", get(crate::dashboard::frame))
         .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
-            let expected = Arc::clone(&api_key);
+            let key = Arc::clone(&api_key);
             async move {
-                if let Some(ref key) = *expected {
-                    let authorized = req
-                        .headers()
-                        .get(axum::http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.strip_prefix("Bearer "))
-                        .map(|tok| tok == key)
-                        .unwrap_or(false);
-                    if !authorized {
-                        return axum::response::IntoResponse::into_response((
-                            axum::http::StatusCode::UNAUTHORIZED,
-                            Json(json!({ "error": { "message": "Invalid or missing Bearer API key", "type": "authentication_error" } })),
-                        ));
-                    }
+                if key.as_deref().is_none_or(|key| has_key(req.headers(), key)) {
+                    return next.run(req).await;
                 }
-                next.run(req).await
+                // Browsers cannot send a bearer token: they are asked for a
+                // password, which is the key, where a person looks.
+                let ask = if req.uri().path().starts_with("/dashboard") { "Basic realm=\"llm-rs: the password is the API key\"" } else { "Bearer" };
+                axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    [(axum::http::header::WWW_AUTHENTICATE, ask)],
+                    Json(json!({ "error": { "message": "Invalid or missing Bearer API key", "type": "authentication_error" } })),
+                ))
             }
         }));
 
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
-        .route("/metrics", get(metrics))
-        .route("/dashboard", get(crate::dashboard::page))
-        .route("/dashboard/frame", get(crate::dashboard::frame))
-        .merge(v1_routes)
+        .merge(keyed)
         .layer(Extension(history))
         .layer(Extension(timeout_secs))
         .layer(Extension(lora_dir))
@@ -123,6 +119,22 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
         // Caps request body size so a client can't exhaust server memory
         // with an oversized request. Must sit "outside" body extraction.
         .layer(RequestBodyLimitLayer::new(config.max_body_bytes))
+}
+
+/// Whether the request carries `key`, as a bearer token or as the password of
+/// basic authentication.
+fn has_key(headers: &axum::http::HeaderMap, key: &str) -> bool {
+    use base64::Engine as _;
+    let Some((scheme, sent)) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.split_once(' ')) else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return sent == key;
+    }
+    scheme.eq_ignore_ascii_case("basic")
+        && base64::engine::general_purpose::STANDARD.decode(sent).is_ok_and(|pair| {
+            pair.iter().position(|&b| b == b':').is_some_and(|at| &pair[at + 1..] == key.as_bytes())
+        })
 }
 
 pub async fn health(Extension(state): Extension<Arc<AppState>>) -> axum::response::Response {

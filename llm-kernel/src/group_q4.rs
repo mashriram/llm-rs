@@ -54,6 +54,9 @@ impl GroupCodes {
     /// Inputs per scale as the kernel sees them: the longest of 128, 64 and
     /// 32 that no group boundary cuts. `None` for finer groups.
     fn kernel_group(&self) -> Option<usize> {
+        if self.group == 0 {
+            return None;
+        }
         if self.group >= self.in_features {
             return Some(INPUT_BLOCK); // one group per output
         }

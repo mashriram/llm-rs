@@ -898,6 +898,9 @@ mod cuda {
         if khd != hd || kvh == 0 || h % kvh != 0 {
             bail!("compressed KV decode: q [{b},{h},{hd}] incompatible with KV pages [*, {page}, {kvh}, {khd}]");
         }
+        if b == 0 {
+            bail!("compressed KV decode: no sequences");
+        }
         if table.rank() != 2 || table.dim(0)? != b || table.dtype() != DType::U32 {
             bail!("compressed KV decode: block table {:?} {:?}, expected [{b}, max_blocks] u32", table.dims(), table.dtype());
         }

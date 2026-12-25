@@ -1,5 +1,34 @@
 # Progress
 
+## Release fixes from an outside audit, and the download site, 2026-12-26
+
+Each finding was checked against the code first. Fixed for v2026.12.25:
+
+- `llm pull` refuses file names that would leave the download folder.
+- `--api-key` covers `/metrics` and the dashboard (a browser asks for it as a
+  password; `llm dashboard --api-key`).
+- `llm ui` answers only a browser that opened the printed address, which holds
+  a key kept in `ui-key` (mode 0600). Before, other users of a shared machine
+  could read chats.
+- `install.sh` runs nothing when cut short, keeps the old version until the
+  new one starts, and takes the CUDA build only for compute 8.0+ and driver 550+.
+- GPUs without memory pools load; an all-NaN router row stays in bounds; a
+  pooled image tower with its own mean is not rescaled twice; `size` edges are
+  told apart from pixel counts.
+- README: llama.cpp does have CUDA graphs; ours cover dense layers only.
+
+Not problems: FlashAttention has kernels up to `head_dim` 512; group size 0 is
+refused when a model loads. The MCP and tool-parser findings are not in this
+version, as that code is not; they are to be fixed on `tools-and-reasoning`.
+
+Adapters over HTTP (Qwen2-0.5B, 2 LoRA + 1 DoRA + base, 16 at once): loading
+while serving took 0.05 s. On the CPU all answers equal the ones given alone.
+On the GPU a batch can pick the other word at a near tie (0.01 to 0.04 apart in
+full precision, 16-bit activations); checked against merged weights in
+transformers. Our default repetition penalty of 1.1 makes such ties common.
+
+`site/` is the download page (GitHub Pages, `pages.yml`).
+
 ## 2026-12-25: `llm ui`, installers, release v2026.12.25
 
 - `llm ui` (`llm-cli/src/ui/`): one page to download, load, serve, chat and

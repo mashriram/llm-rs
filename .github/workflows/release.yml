@@ -66,6 +66,7 @@ jobs:
           cp target/release/llm LICENSE README.md "$name"
           if [ -n "${{ matrix.suffix }}" ]; then
             mkdir "$name/lib"
+            cp packaging/NVIDIA-LIBRARIES.txt "$name/lib/"
             for l in libcudart.so.12 libnvrtc.so.12 libnvrtc-builtins.so.12.4 libcurand.so.10 libcublas.so.12 libcublasLt.so.12; do
               cp -L "/usr/local/cuda/lib64/$l" "$name/lib/"
             done
@@ -98,7 +99,9 @@ jobs:
         with: { name: "linux-${{ matrix.arch }}", path: in }
       - name: Build .deb, .rpm and Arch packages
         run: |
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$NFPM/nfpm_${NFPM}_Linux_${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}.tar.gz" | tar -xz -C /tmp nfpm
+          curl -fsSLo /tmp/nfpm.tar.gz "https://github.com/goreleaser/nfpm/releases/download/v$NFPM/nfpm_${NFPM}_Linux_${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}.tar.gz"
+          echo "${{ matrix.goarch == 'amd64' && '494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15' || 'c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde' }}  /tmp/nfpm.tar.gz" | sha256sum -c
+          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
           tar -xzf in/*.tar.gz && mv llm-rs-linux-${{ matrix.arch }} dist && mkdir out
           export VERSION=$(dist/llm --version | cut -d' ' -f2) PKG_ARCH=${{ matrix.goarch }}
           /tmp/nfpm package -f packaging/nfpm.yaml -p deb -t out/llm-rs-linux-${{ matrix.arch }}.deb

@@ -12,11 +12,11 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 | macOS | `llm-rs-macos-aarch64.pkg` (Apple Silicon, Metal) or `llm-rs-macos-x86_64.pkg` (Intel) |
 | Windows 10 and 11 | `llm-rs-windows-x86_64-setup.exe`, or the `.zip` |
 
-Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the address it prints.
+Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the address it prints; it contains the key to your page.
 
 ## GPUs
 
-- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU. It contains the CUDA 12.4 libraries and needs an RTX 30 series (Ampere) or newer GPU and driver 550 or newer. The .deb, .rpm and Arch packages run on the CPU.
+- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU and driver that are new enough. It contains the CUDA 12.4 libraries and needs an RTX 30 series (Ampere) or newer GPU and driver 550 or newer. The .deb, .rpm and Arch packages run on the CPU.
 - **Apple Silicon:** Metal is built in.
 - **Windows:** this release runs on the CPU. For an NVIDIA GPU, build from source with `--features cuda`.
 
@@ -24,3 +24,4 @@ Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the addre
 
 - The packages are not signed. Windows SmartScreen and macOS Gatekeeper ask before opening them; `SHA256SUMS` lists the checksums.
 - Each package was installed and ran a small model on its system before this release was published. That test uses the CPU, as the build machines have no NVIDIA GPU.
+- With `--api-key`, `/metrics` and the dashboard now need the key too. Prometheus sends it as a bearer token.

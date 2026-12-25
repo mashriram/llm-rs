@@ -7,8 +7,10 @@
 //! (`/v1/*`, `/metrics`, `/dashboard`) are passed on to it. Chats are kept in
 //! an SQLite file on this machine.
 //!
-//! It starts programs, so it listens on this machine only and refuses
-//! requests other web sites could make a browser send (see `guard`).
+//! It starts programs, so it listens on this machine only, refuses requests
+//! other web sites could make a browser send, and answers only browsers that
+//! once opened the address with the key it prints (see `guard`). Without the
+//! key, other users of a shared machine could read chats.
 
 mod store;
 
@@ -420,8 +422,45 @@ fn allowed(method: &Method, headers: &HeaderMap) -> bool {
     matches!(name, "127.0.0.1" | "localhost" | "[::1]") && (matches!(*method, Method::GET | Method::HEAD) || headers.contains_key("x-llm-ui"))
 }
 
-async fn guard(req: Request, next: axum::middleware::Next) -> Response {
+const COOKIE: &str = "llm_ui";
+
+/// The page's key: random, readable by this user only, and kept so that a
+/// browser stays signed in when `llm ui` starts again.
+fn page_key(file: &Path) -> Result<String> {
+    let whole = |k: &str| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(k) = std::fs::read_to_string(file).ok().filter(|k| whole(k)) {
+        return Ok(k);
+    }
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let key = format!("{:032x}", rand::random::<u128>());
+    std::fs::remove_file(file).ok();
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    let mut f = new.open(file).with_context(|| format!("cannot create {}", file.display()))?;
+    std::io::Write::write_all(&mut f, key.as_bytes())?;
+    Ok(key)
+}
+
+fn signed_in(headers: &HeaderMap, key: &str) -> bool {
+    let sent = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
+    sent.filter_map(|c| c.trim().split_once('=')).any(|(name, value)| name == COOKIE && value == key)
+}
+
+async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware::Next) -> Response {
     if allowed(req.method(), req.headers()) {
+        if req.uri().path() == "/" && req.uri().query().and_then(|q| q.strip_prefix("key=")) == Some(&*key) {
+            // The key leaves the address bar and the history at once.
+            let cookie = format!("{COOKIE}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
+            return (StatusCode::SEE_OTHER, [(header::LOCATION, "/".to_string()), (header::SET_COOKIE, cookie)]).into_response();
+        }
+        if !signed_in(req.headers(), &key) {
+            const HELP: &str = "open the address that llm ui printed in its terminal; it contains the key to this page";
+            return Failure(StatusCode::UNAUTHORIZED, HELP.into()).into_response();
+        }
         let mut answer = next.run(req).await;
         // Other sites must not be able to put this page under a click.
         answer.headers_mut().insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("SAMEORIGIN"));
@@ -432,7 +471,8 @@ async fn guard(req: Request, next: axum::middleware::Next) -> Response {
 }
 
 /// The page and its API, over models in `dirs` and chats in the file `chats`.
-pub fn router(dirs: Vec<PathBuf>, chats_file: &Path) -> Result<Router> {
+/// Answers only browsers that opened `/?key=` with `key`.
+pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router> {
     let ui = Arc::new(Ui {
         dirs,
         http: reqwest::Client::new(),
@@ -455,7 +495,7 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path) -> Result<Router> {
         .route("/metrics", get(forward))
         .route("/dashboard", get(forward))
         .route("/dashboard/frame", get(forward))
-        .layer(axum::middleware::from_fn(guard))
+        .layer(axum::middleware::from_fn_with_state(Arc::<str>::from(key), guard))
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(ui))
 }
@@ -509,11 +549,13 @@ pub async fn execute(args: UiArgs) -> Result<()> {
         _ if Path::new("models").is_dir() => vec!["models".into()],
         _ => vec![data_dir()?.join("models")],
     };
-    let app = router(dirs, &chats)?;
+    let key = page_key(&chats.with_file_name("ui-key"))?;
+    let app = router(dirs, &chats, &key)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.with_context(|| format!("port {} is not free", args.port))?;
-    println!("llm-rs is open at http://127.0.0.1:{}  (chats: {})", args.port, chats.display());
+    let address = format!("http://127.0.0.1:{}/?key={key}", args.port);
+    println!("llm-rs is open at {address}\nChats are kept in {}", chats.display());
     if args.open {
-        open_in_browser(&format!("http://127.0.0.1:{}", args.port));
+        open_in_browser(&address);
     }
     // Ends without waiting for open streams; dropping the state ends the
     // child processes.
@@ -554,6 +596,26 @@ mod tests {
         for host in ["evil.example", "127.0.0.1.evil.example:8090", ""] {
             assert!(!allowed(&Method::GET, &h(host, true)), "{host}");
         }
+    }
+
+    #[test]
+    fn the_key_is_kept_and_private() -> Result<()> {
+        let d = std::env::temp_dir().join(format!("llm_ui_key_{}", std::process::id()));
+        let file = d.join("ui-key");
+        let key = page_key(&file)?;
+        assert_eq!((key.len(), page_key(&file)?), (32, key.clone()));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file)?.permissions()) & 0o777, 0o600);
+        std::fs::write(&file, "")?;
+        assert_ne!(page_key(&file)?, "");
+        let with = |c: &str| HeaderMap::from_iter([(header::COOKIE, c.parse().unwrap())]);
+        assert!(signed_in(&with(&format!("a=b; llm_ui={key}")), &key));
+        for bad in ["llm_ui=", "llm_ui=x", "x=1", &format!("x{COOKIE}={key}")] {
+            assert!(!signed_in(&with(bad), &key), "{bad}");
+        }
+        assert!(!signed_in(&HeaderMap::new(), &key));
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
     }
 
     #[test]

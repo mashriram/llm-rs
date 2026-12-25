@@ -53,6 +53,10 @@ enum Command {
         /// Address of the server
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         url: String,
+
+        /// The server's API key, if it has one (also reads LLM_API_KEY)
+        #[arg(long)]
+        api_key: Option<String>,
     },
 
     /// Open a local web page to download, load, serve, chat with and watch models
@@ -98,7 +102,10 @@ async fn run() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Bench(args) => commands::bench::execute(args).await,
-        Command::Dashboard { url } => llm_cli::dashboard::run_terminal(&url).await,
+        Command::Dashboard { url, api_key } => {
+            let key = api_key.or_else(|| std::env::var("LLM_API_KEY").ok()).filter(|k| !k.is_empty());
+            llm_cli::dashboard::run_terminal(&url, key.as_deref()).await
+        },
         Command::Ui(args) => llm_cli::ui::execute(args).await,
         Command::Graph(args) => commands::graph::execute(args),
     }

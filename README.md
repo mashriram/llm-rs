@@ -12,7 +12,7 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
-**Current release: `v2026.11.30`** — single unified `llm` binary, universal
+**Current release: `v2026.12.25`** — single unified `llm` binary, universal
 Hugging Face ATen IR + native fusion, whole-graph & piecewise CUDA Graphs,
 32-token paged KV cache with fused FlashAttention, and chunked prefill.
 
@@ -112,7 +112,7 @@ Reproduce: start any engine's server, then
 | **Hardware** | CUDA, Metal, x86 AVX2/AVX-512, ARM64 NEON (one binary) | CUDA, Vulkan, Metal, CPU | Primarily NVIDIA/AMD datacenter GPUs |
 | **New HF architecture onboarding** | Weight-driven native graph + automatic `torch.export` ATen IR + generic fusion | Hand-written C++ per model family | Hand-written Python per model family |
 | **Paged KV + FlashAttention + Chunked Prefill** | ✅ Yes | Partial (continuous batching, no paged flash-attn) | ✅ Yes |
-| **Whole-graph & Piecewise CUDA Graphs** | ✅ Yes (dense, SSM, DeltaNet, VLM, ATen IR) | ❌ No | ✅ Yes |
+| **CUDA Graphs** | ✅ Whole-graph for dense models, image models' text and ATen IR; SSM and DeltaNet layers decode without | ✅ Yes | ✅ Yes |
 | **OpenAI-compatible HTTP server** | ✅ Built-in (`llm serve`: auth, SSE, `/metrics`, SIGTERM) | ✅ Built-in | ✅ Built-in |
 
 ## Live-Verified Models & Benchmarks (RTX 2000 Ada Laptop GPU, 8 GB VRAM)
@@ -222,6 +222,8 @@ Useful environment variables:
 
 ## Installing
 
+The [download page](https://mashriram.github.io/llm-rs/) suggests the file for your system.
+
 Linux and macOS (picks the CUDA build when it finds an NVIDIA GPU on x86_64 Linux):
 
 ```bash
@@ -241,7 +243,8 @@ llm ui --open
 
 It downloads models from Hugging Face, loads one on the GPU or CPU, serves it at
 `/v1`, and has a chat and the live metrics. Chats are kept in an SQLite file on
-this machine. The page answers this machine only.
+this machine. The page answers this machine only, and only a browser that opened
+the address `llm ui` prints, which contains a key.
 
 ## Building from source by hardware
 
@@ -341,7 +344,8 @@ Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to 
 Open `http://HOST:PORT/dashboard` in a browser, or run
 `llm dashboard --url http://HOST:PORT` in a terminal: throughput, requests, KV
 cache, time to first token and memory, live. Prometheus can scrape `/metrics`.
-Like `/metrics`, the dashboard needs no API key; it shows no prompt or answer.
+With `--api-key`, both need the key: Prometheus sends it as a bearer token, a
+browser asks for it as a password, and `llm dashboard` takes `--api-key`.
 `scripts/soak.py` puts a running server under a mixed load and checks it.
 
 ## Testing
