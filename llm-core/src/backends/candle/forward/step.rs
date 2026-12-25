@@ -41,6 +41,8 @@ pub(super) struct RangeState<'a> {
     /// Weights resolved during this step (avoids re-locking the store).
     pub local_cache: &'a mut HashMap<String, Tensor>,
     pub visual_segs: Vec<SeqMedia>,
+    /// `(rows, columns)` of every image in `visual_segs`, in the same order.
+    pub visual_grids: Vec<Option<(usize, usize)>>,
     pub audio_segs: Vec<SeqMedia>,
     /// Token spans (start, len) of spliced media, for media-aware ops.
     pub media_spans: Vec<(usize, usize)>,

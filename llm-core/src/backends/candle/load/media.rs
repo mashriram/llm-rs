@@ -57,13 +57,25 @@ impl CandleBackend {
         }
         if meta.has_vision_encoder {
             let vision_path = media_path();
-            let probe_on = |d: &Device| -> Result<usize> {
+            let probe_on = |d: &Device| -> Result<ImageSizing> {
                 let enc = VisionEncoder::load(&vision_path, d)?;
                 let dt = if d.is_cpu() { DType::F32 } else { self.compute_dtype };
-                let px = Tensor::zeros((1, 3, enc.image_size, enc.image_size), dt, d)?;
-                let n = enc.encode(&px)?.dim(1)?;
-                d.synchronize()?;
-                Ok(n)
+                let run = |w: usize, h: usize| -> Result<usize> {
+                    let n = enc.encode(&Tensor::zeros((1, 3, h, w), dt, d)?)?.dim(1)?;
+                    d.synchronize()?;
+                    Ok(n)
+                };
+                let Some(native) = enc.native else {
+                    return Ok(ImageSizing::Fixed { side: enc.image_size, tokens: run(enc.image_size, enc.image_size)? });
+                };
+                // A shape with unlike sides shows whether rows and columns
+                // are told apart.
+                let (w, h) = native.target(640, 400);
+                let (got, want) = (run(w, h)?, native.tokens(640, 400));
+                if got != want {
+                    return Err(anyhow!("a {w}x{h} image became {got} embeddings instead of {want}"));
+                }
+                Ok(native)
             };
             // On the device while it is still empty (fast); the encoder is
             // dropped right after. The host probe only measures, it never
@@ -79,9 +91,13 @@ impl CandleBackend {
                 }
             });
             match probe {
-                Ok(n) => {
-                    println!("  [mmproj] vision encoder: one image = {n} embeddings (loads onto the device on first image)");
-                    meta.image_token_count = Some(n);
+                Ok(sizing) => {
+                    let size = match sizing {
+                        ImageSizing::Fixed { side, tokens } => format!("{tokens} embeddings ({side}x{side})"),
+                        ImageSizing::Native { min_tokens, max_tokens, .. } => format!("{min_tokens} to {max_tokens} embeddings by size"),
+                    };
+                    println!("  [mmproj] vision encoder: one image = {size} (loads onto the device on first image)");
+                    meta.image_sizing = Some(sizing);
                     self.vision_src = Some(vision_path.clone());
                     if eager_media {
                         *self.vision_encoder.lock() = Some(std::sync::Arc::new(VisionEncoder::load(&vision_path, &dev)?));

@@ -3,8 +3,10 @@
 //! - `kv_write`:   store this step's K and V rows into their paged pools;
 //! - `row_guard`:  per-row range guard before an int8-activation quantized
 //!   matmul (`scale = max(1, max|x| / limit)`, `x / scale`);
-//! - `split_columns` / `add_bias`: linear-layer bias, and the outputs of one
-//!   GEMM that stands in for several projections of the same input;
+//! - `split_columns` / `split_clip` / `add_bias` / `clip`: linear-layer bias and
+//!   activation limits, and the outputs of one GEMM that stands in for several
+//!   projections of the same input;
+//! - `rotate`: rotary positions from per-row angle tables;
 //! - `swap_heads`: `[b, x, y, d] -> [b, y, x, d]` (grouped-query packing);
 //! - `argmax_rows`: greedy token per logits row, read in the logits' dtype.
 //!
@@ -82,7 +84,19 @@ pub const MAX_SPLIT: usize = 4;
 /// Splits `x` `[m, sum(sizes)]` by columns into contiguous `[m, sizes[i]]`
 /// tensors, adding `bias` (`[sum(sizes)]`) on the way.
 pub fn split_columns(x: &Tensor, bias: Option<&Tensor>, sizes: &[usize]) -> Result<Vec<Tensor>> {
+    split_clip(x, bias, sizes, &[])
+}
+
+/// [`split_columns`], with part `i` then limited to `limits[i]` (`(min, max)`;
+/// an empty slice limits nothing).
+pub fn split_clip(x: &Tensor, bias: Option<&Tensor>, sizes: &[usize], limits: &[(f32, f32)]) -> Result<Vec<Tensor>> {
     let (m, n) = x.dims2()?;
+    anyhow::ensure!(
+        limits.is_empty() || limits.len() == sizes.len(),
+        "split_clip: {} limits for {} parts",
+        limits.len(),
+        sizes.len()
+    );
     anyhow::ensure!(
         !sizes.is_empty() && sizes.len() <= MAX_SPLIT && sizes.iter().sum::<usize>() == n,
         "split_columns: sizes {sizes:?} do not partition {n} columns"
@@ -92,11 +106,11 @@ pub fn split_columns(x: &Tensor, bias: Option<&Tensor>, sizes: &[usize]) -> Resu
     }
     #[cfg(feature = "cuda")]
     if has_kernels(x.device())
-        && matches!(x.dtype(), DType::F32 | DType::BF16)
+        && matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16)
         && bias.is_none_or(|b| b.dtype() == x.dtype() && b.is_contiguous())
         && m * n > 0
     {
-        let flat = cuda::split_columns(&x.contiguous()?, bias, sizes, m, n)?;
+        let flat = cuda::split_columns(&x.contiguous()?, bias, sizes, limits, m, n)?;
         let mut at = 0;
         return sizes
             .iter()
@@ -115,12 +129,58 @@ pub fn split_columns(x: &Tensor, bias: Option<&Tensor>, sizes: &[usize]) -> Resu
     let mut at = 0;
     sizes
         .iter()
-        .map(|&s| {
-            let t = x.narrow(1, at, s)?.contiguous()?;
+        .enumerate()
+        .map(|(i, &s)| {
+            let t = x.narrow(1, at, s)?;
             at += s;
-            Ok(t)
+            Ok(match limits.get(i) {
+                Some(&(lo, hi)) => t.clamp(lo, hi)?,
+                None => t.contiguous()?,
+            })
         })
         .collect()
+}
+
+/// `x` limited to `[lo, hi]`.
+pub fn clip(x: &Tensor, (lo, hi): (f32, f32)) -> Result<Tensor> {
+    let n = x.dim(D::Minus1)?;
+    if has_kernels(x.device()) && x.elem_count() > 0 {
+        return Ok(split_clip(&x.reshape(((), n))?, None, &[n], &[(lo, hi)])?[0].reshape(x.shape())?);
+    }
+    Ok(x.clamp(lo, hi)?)
+}
+
+/// Rotary positions: turns `t` `[rows, heads, d]` by the angles whose F32
+/// `cos` / `sin` are `[rows, d]`. The head is `parts` equal stretches, each
+/// rotated on its own: value `i` of a stretch's first half pairs with value
+/// `i` of its second half.
+pub fn rotate(t: &Tensor, cos: &Tensor, sin: &Tensor, parts: usize) -> Result<Tensor> {
+    let (rows, heads, d) = t.dims3()?;
+    anyhow::ensure!(
+        parts > 0 && d % (2 * parts) == 0 && cos.dims() == [rows, d] && sin.dims() == [rows, d],
+        "rotate: {parts} parts of {:?} with angles {:?} / {:?}",
+        t.dims(),
+        cos.dims(),
+        sin.dims()
+    );
+    let _ = heads; // only the CUDA kernel needs it
+    let half = d / parts / 2;
+    #[cfg(feature = "cuda")]
+    if has_kernels(t.device())
+        && matches!(t.dtype(), DType::F32 | DType::BF16 | DType::F16)
+        && [cos, sin].iter().all(|a| a.dtype() == DType::F32 && a.is_contiguous())
+        && t.elem_count() > 0
+    {
+        return cuda::rotate(&t.contiguous()?, cos, sin, (rows, heads, d), half);
+    }
+    let mut turned = Vec::with_capacity(2 * parts);
+    for p in 0..parts {
+        turned.push(t.narrow(2, (2 * p + 1) * half, half)?.neg()?);
+        turned.push(t.narrow(2, 2 * p * half, half)?);
+    }
+    let turned = Tensor::cat(&turned, 2)?;
+    let (cos, sin) = (cos.to_dtype(t.dtype())?.unsqueeze(1)?, sin.to_dtype(t.dtype())?.unsqueeze(1)?);
+    Ok((t.broadcast_mul(&cos)? + turned.broadcast_mul(&sin)?)?)
 }
 
 /// `x + bias` over the last dimension.
@@ -167,13 +227,7 @@ mod cuda {
     fn source(dt: DType) -> String {
         let (ty, load) = match dt {
             DType::BF16 => ("unsigned short", "return __uint_as_float(((unsigned int)x) << 16);"),
-            DType::F16 => (
-                "unsigned short",
-                "unsigned int s = (x & 0x8000u) << 16, e = (x >> 10) & 31u, m = x & 1023u;
-                 if (e == 31u) return __uint_as_float(s | 0x7F800000u | (m << 13));
-                 if (e == 0u) { float f = (float)m * 5.9604644775390625e-8f; return s ? -f : f; }
-                 return __uint_as_float(s | ((e + 112u) << 23) | (m << 13));",
-            ),
+            DType::F16 => ("unsigned short", crate::fused_elementwise::F16_LOAD),
             _ => ("float", "return x;"),
         };
         let store = match dt {
@@ -183,7 +237,7 @@ mod cuda {
                  if (x != x) return (unsigned short)((b >> 16) | 0x40u);
                  return (unsigned short)((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);"
             }
-            DType::F16 => "return (unsigned short)0;", // no F16 kernel stores a converted value
+            DType::F16 => crate::fused_elementwise::F16_STORE,
             _ => "return x;",
         };
         format!(
@@ -201,17 +255,44 @@ extern "C" __global__ void kv_write(T* __restrict__ kp, T* __restrict__ vp, cons
     kp[dst] = k[i];
     vp[dst] = v[i];
 }
+struct __align__(4 * sizeof(T)) T4 { T v[4]; };
 // Part p (columns [c0, c1)) of the output starts at m * c0 and is m x (c1 - c0).
 extern "C" __global__ void split_columns(const T* __restrict__ x, const T* __restrict__ b, T* __restrict__ o,
-                                         long long m, int n, int has_bias, int e0, int e1, int e2) {
-    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+                                         long long m, int n, int has_bias, int e0, int e1, int e2, int w, int has_lim,
+                                         float l0, float h0, float l1, float h1, float l2, float h2, float l3, float h3) {
+    // A thread handles `w` (1 or 4) neighbours of one row and part.
+    const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * w;
     if (i >= m * n) return;
     const long long r = i / n; const int c = (int)(i - r * n);
     const int c0 = c < e0 ? 0 : c < e1 ? e0 : c < e2 ? e1 : e2;
     const int c1 = c < e0 ? e0 : c < e1 ? e1 : c < e2 ? e2 : n;
-    o[m * c0 + r * (c1 - c0) + (c - c0)] = has_bias ? st(ld(x[i]) + ld(b[c])) : x[i];
+    const float lo = c < e0 ? l0 : c < e1 ? l1 : c < e2 ? l2 : l3;
+    const float hi = c < e0 ? h0 : c < e1 ? h1 : c < e2 ? h2 : h3;
+    T4 s, a;
+    if (w == 4) { s = *(const T4*)(x + i); if (has_bias) a = *(const T4*)(b + c); }
+    else { s.v[0] = x[i]; if (has_bias) a.v[0] = b[c]; }
+    if (has_bias || has_lim) for (int j = 0; j < w; ++j) {
+        float f = ld(s.v[j]);
+        if (has_bias) f = ld(st(f + ld(a.v[j])));
+        if (has_lim) f = f < lo ? lo : f > hi ? hi : f; // NaN stays NaN
+        s.v[j] = st(f);
+    }
+    T* to = o + m * c0 + r * (c1 - c0) + (c - c0);
+    if (w == 4) *(T4*)to = s; else *to = s.v[0];
 }
-struct __align__(4 * sizeof(T)) T4 { T v[4]; };
+// A thread turns one pair of values.
+extern "C" __global__ void rotate(const T* __restrict__ x, const float* __restrict__ co, const float* __restrict__ si,
+                                  T* __restrict__ o, long long pairs, int heads, int d, int half) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const int hp = d / 2;
+    const long long line = i / hp, row = line / heads;
+    const int p = (int)(i - line * hp), a = p / half * half + p, b = a + half;
+    const float xa = ld(x[line * d + a]), xb = ld(x[line * d + b]);
+    const float* c = co + row * d; const float* s = si + row * d;
+    o[line * d + a] = st(xa * c[a] - xb * s[a]);
+    o[line * d + b] = st(xb * c[b] + xa * s[b]);
+}
 extern "C" __global__ void swap_heads(const T* __restrict__ s, T* __restrict__ o, long long n, int x, int y, int d, int w) {
     // A thread moves `w` (1 or 4) neighbours of a row.
     const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * w;
@@ -364,7 +445,14 @@ extern "C" __global__ void argmax_rows(const T* __restrict__ x, unsigned long lo
         LaunchConfig { grid_dim: (n.div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
     }
 
-    pub(super) fn split_columns(x: &Tensor, bias: Option<&Tensor>, sizes: &[usize], m: usize, n: usize) -> Result<Tensor> {
+    pub(super) fn split_columns(
+        x: &Tensor,
+        bias: Option<&Tensor>,
+        sizes: &[usize],
+        limits: &[(f32, f32)],
+        m: usize,
+        n: usize,
+    ) -> Result<Tensor> {
         let f = func!(x, "split_columns", x.dtype());
         let o = out(m * n, x.dtype(), x.device())?;
         // Exclusive end column of parts 0..3; unused parts end at n.
@@ -376,21 +464,64 @@ extern "C" __global__ void argmax_rows(const T* __restrict__ x, unsigned long lo
         }
         let (mi, ni, hb) = (m as i64, n as i32, bias.is_some() as i32);
         let b = bias.unwrap_or(x); // never read when hb == 0
+        // Parts past the third share `ends[2]` as their start.
+        let mut lim = [(0f32, 0f32); MAX_SPLIT];
+        for (l, given) in lim.iter_mut().zip(limits) {
+            *l = *given;
+        }
+        let hl = !limits.is_empty() as i32;
         {
             let (xs, bs, os) = (x.storage_and_layout(), b.storage_and_layout(), o.storage_and_layout());
+            // Four at once needs parts and buffers aligned to four values.
+            let four = |v: usize| v % 4 == 0;
+            let aligned = [&xs, &bs, &os].iter().all(|t| four(t.1.start_offset()));
+            let w = if aligned && sizes.iter().all(|&s| four(s)) { 4 } else { 1 };
+            let wi = w as i32;
             macro_rules! go {
                 ($t:ty) => {{
                     let (xv, bv, ov) = (v::<$t>(&xs.0, xs.1)?, v::<$t>(&bs.0, bs.1)?, v::<$t>(&os.0, os.1)?);
                     let mut l = f.builder();
                     l.arg(&xv).arg(&bv).arg(&ov).arg(&mi).arg(&ni).arg(&hb).arg(&ends[0]).arg(&ends[1]).arg(&ends[2]);
-                    // SAFETY: args match `split_columns`; x and o hold m*n values, the bias (if any) n.
-                    unsafe { l.launch(blocks(m * n)) }.map_err(|e| anyhow!("split_columns launch: {e:?}"))?;
+                    l.arg(&wi).arg(&hl);
+                    for (lo, hi) in &lim {
+                        l.arg(lo).arg(hi);
+                    }
+                    // SAFETY: args match `split_columns`; x and o hold m*n values, the bias (if any) n,
+                    // and w divides every part and start offset.
+                    unsafe { l.launch(blocks(m * n / w)) }.map_err(|e| anyhow!("split_columns launch: {e:?}"))?;
                 }};
             }
-            if x.dtype() == DType::BF16 {
-                go!(half::bf16)
-            } else {
-                go!(f32)
+            match x.dtype() {
+                DType::BF16 => go!(half::bf16),
+                DType::F16 => go!(half::f16),
+                _ => go!(f32),
+            }
+        }
+        Ok(o)
+    }
+
+    pub(super) fn rotate(t: &Tensor, cos: &Tensor, sin: &Tensor, (rows, heads, d): (usize, usize, usize), half: usize) -> Result<Tensor> {
+        let f = func!(t, "rotate", t.dtype());
+        let o = out(t.shape(), t.dtype(), t.device())?;
+        let pairs = rows * heads * d / 2;
+        let (pi, hi, di, ha) = (pairs as i64, heads as i32, d as i32, half as i32);
+        {
+            let (ts, cs, ss, os) = (t.storage_and_layout(), cos.storage_and_layout(), sin.storage_and_layout(), o.storage_and_layout());
+            let (cv, sv) = (v::<f32>(&cs.0, cs.1)?, v::<f32>(&ss.0, ss.1)?);
+            macro_rules! go {
+                ($t:ty) => {{
+                    let (tv, ov) = (v::<$t>(&ts.0, ts.1)?, v::<$t>(&os.0, os.1)?);
+                    let mut l = f.builder();
+                    l.arg(&tv).arg(&cv).arg(&sv).arg(&ov).arg(&pi).arg(&hi).arg(&di).arg(&ha);
+                    // SAFETY: args match `rotate`; t and o hold rows*heads*d
+                    // values, the angle tables rows*d, and 2*half divides d.
+                    unsafe { l.launch(blocks(pairs)) }.map_err(|e| anyhow!("rotate launch: {e:?}"))?;
+                }};
+            }
+            match t.dtype() {
+                DType::BF16 => go!(half::bf16),
+                DType::F16 => go!(half::f16),
+                _ => go!(f32),
             }
         }
         Ok(o)
@@ -530,7 +661,7 @@ mod tests {
         let x: Vec<f32> = (0..m * n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 8.0).collect();
         let b: Vec<f32> = (0..n).map(|i| (i % 13) as f32 / 4.0 - 1.0).collect();
         for dev in devices() {
-            for dt in [DType::F32, DType::BF16] {
+            for dt in [DType::F32, DType::BF16, DType::F16] {
                 let xt = Tensor::from_slice(&x, (m, n), &dev)?.to_dtype(dt)?;
                 let bt = Tensor::from_slice(&b, n, &dev)?.to_dtype(dt)?;
                 for bias in [None, Some(&bt)] {
@@ -546,6 +677,60 @@ mod tests {
                         assert_eq!(vals(t)?, vals(&w)?, "{dev:?} {dt:?} bias={} at {at}", bias.is_some());
                         at += s;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_clip_limits_each_part() -> Result<()> {
+        let vals = |t: &Tensor| -> Result<Vec<f32>> { Ok(t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?) };
+        // All sizes multiples of four, then not.
+        for sizes in [vec![8usize, 64, 4, 12], vec![7, 30]] {
+            let (m, n) = (9usize, sizes.iter().sum::<usize>());
+            let x: Vec<f32> = (0..m * n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 8.0).collect();
+            let b: Vec<f32> = (0..n).map(|i| (i % 13) as f32 / 4.0 - 1.0).collect();
+            let limits: Vec<(f32, f32)> = (0..sizes.len()).map(|i| (-1.5 - i as f32, 2.25 + i as f32)).collect();
+            for dev in devices() {
+                for dt in [DType::F32, DType::BF16, DType::F16] {
+                    let xt = Tensor::from_slice(&x, (m, n), &dev)?.to_dtype(dt)?;
+                    let bt = Tensor::from_slice(&b, n, &dev)?.to_dtype(dt)?;
+                    let sum = xt.to_dtype(DType::F32)?.broadcast_add(&bt.to_dtype(DType::F32)?)?;
+                    let mut at = 0;
+                    for ((t, &s), &(lo, hi)) in split_clip(&xt, Some(&bt), &sizes, &limits)?.iter().zip(&sizes).zip(&limits) {
+                        let want = sum.narrow(1, at, s)?.contiguous()?.clamp(lo, hi)?;
+                        assert_eq!(vals(t)?, vals(&want)?, "{dev:?} {dt:?} at {at}");
+                        at += s;
+                    }
+                    assert_eq!(vals(&clip(&xt, (-2.0, 1.0))?)?, vals(&xt.clamp(-2f32, 1f32)?)?, "{dev:?} {dt:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_turns_every_stretch_of_the_head() -> Result<()> {
+        let (rows, heads, d) = (5usize, 3usize, 16usize);
+        let x: Vec<f32> = (0..rows * heads * d).map(|i| ((i * 29 % 97) as f32 - 48.0) / 16.0).collect();
+        let angle: Vec<f32> = (0..rows * d).map(|i| (i * 7 % 23) as f32 * 0.3).collect();
+        for parts in [1usize, 2] {
+            let half = d / parts / 2;
+            let want: Vec<f32> = (0..x.len())
+                .map(|i| {
+                    let (k, a) = (i % d, angle[i / (heads * d) * d + i % d]);
+                    let other = if k / half % 2 == 0 { -x[i + half] } else { x[i - half] };
+                    x[i] * a.cos() + other * a.sin()
+                })
+                .collect();
+            for dev in devices() {
+                let a = Tensor::from_slice(&angle, (rows, d), &dev)?;
+                for (dt, tol) in [(DType::F32, 1e-5), (DType::F16, 8e-3), (DType::BF16, 6e-2)] {
+                    let t = Tensor::from_slice(&x, (rows, heads, d), &dev)?.to_dtype(dt)?;
+                    let got = rotate(&t, &a.cos()?, &a.sin()?, parts)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                    let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
+                    assert!(err < tol, "{dev:?} {dt:?} {parts} parts: error {err}");
                 }
             }
         }

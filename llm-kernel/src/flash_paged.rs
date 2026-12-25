@@ -471,8 +471,8 @@ pub fn paged_eligible(dtype: KvDtype, device: &Device, head_dims: impl IntoItera
     head_dims.into_iter().all(|h| h > 0 && h <= 512 && h % 8 == 0)
 }
 
-/// `softmax(scale * q k^T) v` of `[batch, heads, tokens, head_dim]` tensors
-/// with no mask: every token attends to all of its row, as in image and audio
+/// `softmax(scale * q k^T) v` of `[batch, tokens, heads, head_dim]` tensors
+/// (as linear layers leave them) with no mask: every token attends to all of its row, as in image and audio
 /// encoders. On CUDA the fused kernel never writes out the tokens x tokens
 /// scores, whose memory traffic otherwise dominates an image encoder.
 pub fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
@@ -482,14 +482,25 @@ pub fn full_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<
         let dt = q.dtype();
         let half = matches!(dt, candle_core::DType::F16 | candle_core::DType::BF16);
         if matches!(q.device(), Device::Cuda(_)) && half && hd > 0 && hd <= 512 && hd % 8 == 0 {
-            let rows = |t: &Tensor| t.transpose(1, 2)?.contiguous();
-            let out = candle_flash_attn::flash_attn(&rows(q)?, &rows(k)?, &rows(v)?, scale as f32, false)?;
-            return Ok(out.transpose(1, 2)?);
+            return Ok(candle_flash_attn::flash_attn(&q.contiguous()?, &k.contiguous()?, &v.contiguous()?, scale as f32, false)?);
         }
     }
-    let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-    let probs = candle_nn::ops::softmax(&scores, candle_core::D::Minus1)?;
-    Ok(probs.matmul(&v.contiguous()?)?)
+    let (b, tokens, heads, _) = q.dims4()?;
+    let q = q.transpose(1, 2)?;
+    let (kt, v) = (k.permute((0, 2, 3, 1))?.contiguous()?, v.transpose(1, 2)?.contiguous()?);
+    // Queries are independent of each other: take only as many at a time as
+    // keep the scores of a large image from filling memory.
+    const MOST_SCORES: usize = 64 << 20;
+    let step = (MOST_SCORES / (b * heads * k.dim(1)?).max(1)).clamp(1, tokens.max(1));
+    let parts = (0..tokens)
+        .step_by(step)
+        .map(|at| {
+            let q = q.narrow(2, at, step.min(tokens - at))?.contiguous()?;
+            candle_nn::ops::softmax(&(q.matmul(&kt)? * scale)?, candle_core::D::Minus1)?.matmul(&v)
+        })
+        .collect::<candle_core::Result<Vec<_>>>()?;
+    let out = if parts.len() == 1 { parts[0].clone() } else { Tensor::cat(&parts, 2)? };
+    Ok(out.transpose(1, 2)?.contiguous()?)
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -543,7 +554,7 @@ mod packed_tests {
         let Ok(dev) = Device::new_cuda(0) else { return Ok(()) };
         // 72 is not a kernel size of its own (SigLIP's head).
         for hd in [64usize, 72] {
-            let t = || Tensor::randn(0f32, 1.0, (1, 4, 300, hd), &dev);
+            let t = || Tensor::randn(0f32, 1.0, (1, 300, 4, hd), &dev);
             let (q, k, v) = (t()?, t()?, t()?);
             let scale = 1.0 / (hd as f64).sqrt();
             let want = full_attention(&q, &k, &v, scale)?;

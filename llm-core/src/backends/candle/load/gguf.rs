@@ -550,7 +550,7 @@ impl CandleBackend {
                     audio_block_count,
                     audio_embedding_length,
                     audio_num_mel_bins,
-                    image_token_count: None,
+                    image_sizing: None,
                     audio_token_count: None,
                     audio_tokens_follow_length: false,
                     shared_kv_layers,

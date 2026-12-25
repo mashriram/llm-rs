@@ -259,6 +259,7 @@ impl CandleBackend {
             let mut rs = RangeState {
                 local_cache: &mut local_cache,
                 visual_segs: Vec::new(),
+                visual_grids: Vec::new(),
                 audio_segs: Vec::new(),
                 media_spans: Vec::new(),
                 cos_sin_step_cache: HashMap::new(),

@@ -1,5 +1,49 @@
 # Progress
 
+## Images at their own size, and a faster encoder, 2026-12-25
+
+Every image used to be scaled to one fixed square, which distorts wide and
+tall images, loses small text and spends the same work on a thumbnail as on a
+photo.
+
+- `ImageSizing` (`llm-core/src/types.rs`) decides the size. `Native` keeps the
+  shape and rounds the sides to whole merged patches, between the fewest and
+  most embeddings the checkpoint allows. `Fixed` remains for towers whose
+  positions cannot be resized. The choice follows the tower's position
+  encoding, not the model name.
+- Learned position tables are resampled to the image's grid. M-RoPE positions
+  and placeholder counts use the real grid; a non-square probe image checks at
+  load that the count is right.
+- `LLM_IMAGE_MAX_TOKENS` caps the embeddings per image.
+- Sizes equal llama.cpp's for wide, tall, small and large images on Gemma-4
+  and Qwen3.5. Hugging Face enlarges every Gemma-4 image to 280 tokens;
+  we and llama.cpp do not.
+
+**Encoder speed.** Small elementwise kernels and copies took most of the time,
+not attention or matmul:
+
+- Transposed weights were copied for every multiply of every image; they are
+  now read in place.
+- Bias, q/k/v split and activation limits run in one pass (`split_clip`),
+  rotary positions in one kernel (`rotate`), RMS norm in one kernel. Patches
+  stay in `[tokens, heads, dim]` order, so attention needs no transposes.
+- q/k/v with their own output limits share one multiply when their input
+  limits are equal. Audio encoders of the Whisper kind use the same kernels.
+
+One 672x672 image, time to the first token: Gemma-4 356 -> 110 ms (llama.cpp
+112), Qwen3.5 440 -> 233 ms (llama.cpp 231), Granite 369 -> 310 ms.
+
+**Tests:** CPU 383 passed; CUDA (`llm-kernel`, `llm-core`) 153 passed. Then a
+Whisper-encoder check against plain math was added; it passes on both, but no
+real Whisper-type checkpoint was run. Greedy text of eight models is unchanged.
+Image and speech answers stay correct on the three multimodal models.
+
+**Open:**
+
+- Granite Vision (LLaVA-NeXT) detail tiles: it sees one 384 px square.
+- Message parts are joined with a newline, where most chat templates put
+  nothing: one extra token per image. Parts should be passed to the template.
+
 ## 4-bit group-quantized weights run as stored on CUDA, 2026-12-25
 
 AWQ, GPTQ, MLX and compressed-tensors 4-bit layers used to be converted to
@@ -102,8 +146,7 @@ single request on four of six; behind vLLM in throughput (BF16 up to 17%, AWQ
 **Tests:** all CPU suites passed, CUDA (`llm-kernel`, `llm-core`) 138 passed.
 (This entry first said 500 CPU tests; the repo had 383 in total.)
 
-**Open:** single-request quantized decode; AWQ throughput; native image
-sizes; audio past 30 s; bidirectional image attention; no gain on
+**Open:** single-request quantized decode; audio past 30 s; bidirectional image attention; no gain on
 the offloaded Qwen1.5-MoE (18.6 tok/s). `tokenizers` 1.0.1 is out (we use
 0.23.2) and not adopted.
 

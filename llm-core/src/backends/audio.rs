@@ -348,26 +348,17 @@ impl AudioEncoder {
 
             // Attention
             let qkv = matmul_3d_2d(&norm_x, qkv_w)?;
-            let qkv = qkv.broadcast_add(qkv_b)?;
-
             let (b, seq, three_d) = qkv.dims3()?;
             let d = three_d / 3;
 
-            let q = qkv.narrow(2, 0, d)?;
-            let k = qkv.narrow(2, d, d)?;
-            let v = qkv.narrow(2, 2 * d, d)?;
-
-            // Reshape for MHA: [b, h, seq, head_dim]
-            let q = q.reshape((b, seq, self.num_heads, head_dim))?.transpose(1, 2)?;
-            let k = k.reshape((b, seq, self.num_heads, head_dim))?.transpose(1, 2)?;
-            let v = v.reshape((b, seq, self.num_heads, head_dim))?.transpose(1, 2)?;
-
-            let context = llm_kernel::flash_paged::full_attention(&q, &k, &v, scale)?;
-
-            // Transpose back: [b, seq, hidden_dim]
-            let context = context.transpose(1, 2)?.contiguous()?.reshape((b, seq, d))?;
+            // Q, K and V as [b, seq, heads, head_dim].
+            let parts = llm_kernel::fused_step::split_columns(&qkv.reshape((b * seq, three_d))?, Some(&qkv_b.flatten_all()?), &[d; 3])?;
+            let heads = |t: &Tensor| t.reshape((b, seq, self.num_heads, head_dim));
+            let context =
+                llm_kernel::flash_paged::full_attention(&heads(&parts[0])?, &heads(&parts[1])?, &heads(&parts[2])?, scale)?;
+            let context = context.reshape((b, seq, d))?;
             let attn_out = matmul_3d_2d(&context, attn_out_w)?;
-            let attn_out = attn_out.broadcast_add(attn_out_b)?;
+            let attn_out = llm_kernel::fused_step::add_bias(&attn_out, attn_out_b)?;
 
             // Residual
             x = x.add(&attn_out)?;
@@ -375,10 +366,10 @@ impl AudioEncoder {
             // LN2 + FFN
             let norm_x2 = candle_nn::ops::layer_norm(&x, ln2_w, ln2_b, 1e-5)?;
             let ffn = matmul_3d_2d(&norm_x2, ffn_up_w)?;
-            let ffn = ffn.broadcast_add(ffn_up_b)?;
+            let ffn = llm_kernel::fused_step::add_bias(&ffn, ffn_up_b)?;
             let ffn = ffn.gelu()?;
             let ffn = matmul_3d_2d(&ffn, ffn_down_w)?;
-            let ffn = ffn.broadcast_add(ffn_down_b)?;
+            let ffn = llm_kernel::fused_step::add_bias(&ffn, ffn_down_b)?;
 
             // Residual
             x = x.add(&ffn)?;
@@ -1469,7 +1460,9 @@ fn gemma4_mel_spectrogram(pcm_data: &[f32], device: &Device) -> Result<Tensor> {
 }
 
 fn matmul_3d_2d(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    Ok(lhs.contiguous()?.matmul(&rhs.t()?.unsqueeze(0)?.contiguous()?)?)
+    let (b, n, k) = lhs.dims3()?;
+    // A transposed weight is read as it lies, not copied into order first.
+    Ok(lhs.reshape((b * n, k))?.matmul(&rhs.t()?)?.reshape((b, n, ()))?)
 }
 
 /// Periodic Hann window (`w[n] = 0.5 - 0.5*cos(2*pi*n/n_len)`), matching
@@ -1663,5 +1656,107 @@ mod tests {
         assert_eq!(conformer_tokens(MAX_CLIP_SAMPLES), 750);
         // Anything past 30 s is cut off.
         assert_eq!(conformer_tokens(MAX_CLIP_SAMPLES * 2), 750);
+    }
+}
+
+#[cfg(test)]
+mod whisper_encoder_tests {
+    use super::*;
+    use candle_core::D;
+
+    /// One block with random weights against the same encoder written out in
+    /// plain F32 tensor math.
+    #[test]
+    fn whisper_blocks_match_plain_math() -> Result<()> {
+        let (mels, d, heads, ff, frames, out) = (8usize, 32usize, 4usize, 48usize, 40usize, 20usize);
+        let cpu = Device::Cpu;
+        // Fixed pseudo-random values: the test never depends on a seed.
+        let mut state = 7u32;
+        let mut rand = |dims: &[usize], scale: f32| -> Result<Tensor> {
+            let data: Vec<f32> = (0..dims.iter().product::<usize>())
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 16) as f32 / 32768.0 - 1.0) * scale
+                })
+                .collect();
+            Ok(Tensor::from_vec(data, dims, &cpu)?)
+        };
+        let mut w = HashMap::new();
+        for (name, dims, scale) in [
+            ("audio.conv1.weight", vec![d, mels, 3], 0.3f32),
+            ("audio.conv2.weight", vec![d, d, 3], 0.2),
+            ("audio.pos_embed.weight", vec![frames / 2, d], 0.2),
+            ("audio.layers.0.ln1.weight", vec![d], 1.0),
+            ("audio.layers.0.ln1.bias", vec![d], 0.2),
+            ("audio.layers.0.ln2.weight", vec![d], 1.0),
+            ("audio.layers.0.ln2.bias", vec![d], 0.2),
+            // [out, in]
+            ("audio.layers.0.attn_qkv.weight", vec![3 * d, d], 0.3),
+            ("audio.layers.0.attn_qkv.bias", vec![3 * d], 0.2),
+            ("audio.layers.0.attn_out.weight", vec![d, d], 0.3),
+            ("audio.layers.0.attn_out.bias", vec![d], 0.2),
+            ("audio.layers.0.ffn_up.weight", vec![ff, d], 0.3),
+            ("audio.layers.0.ffn_up.bias", vec![ff], 0.2),
+            ("audio.layers.0.ffn_down.weight", vec![d, ff], 0.3),
+            ("audio.layers.0.ffn_down.bias", vec![d], 0.2),
+            ("projector.0.weight", vec![out, d], 0.3),
+            ("projector.0.bias", vec![out], 0.2),
+        ] {
+            w.insert(name.to_string(), rand(&dims, scale)?);
+        }
+        let audio = rand(&[1, mels, frames], 1.0)?;
+
+        let g = |n: &str| w[n].clone();
+        let l = |n: &str| w[&format!("audio.layers.0.{n}")].clone();
+        let dense = |x: &Tensor, wt: Tensor, b: Tensor| -> Result<Tensor> { Ok(x.matmul(&wt.t()?.contiguous()?)?.broadcast_add(&b)?) };
+        let norm = |x: &Tensor, wt: Tensor, b: Tensor| -> Result<Tensor> {
+            let c = x.broadcast_sub(&x.mean_keepdim(D::Minus1)?)?;
+            let sd = (c.sqr()?.mean_keepdim(D::Minus1)? + 1e-5)?.sqrt()?;
+            Ok(c.broadcast_div(&sd)?.broadcast_mul(&wt)?.broadcast_add(&b)?)
+        };
+        let x = audio.conv1d(&g("audio.conv1.weight"), 1, 1, 1, 1)?.gelu()?;
+        let x = x.conv1d(&g("audio.conv2.weight"), 1, 2, 1, 1)?.gelu()?;
+        let x = x.squeeze(0)?.t()?.contiguous()?.add(&g("audio.pos_embed.weight"))?;
+        let n = x.dim(0)?;
+        let qkv = dense(&norm(&x, l("ln1.weight"), l("ln1.bias"))?, l("attn_qkv.weight"), l("attn_qkv.bias"))?;
+        let part = |i: usize| -> Result<Tensor> {
+            Ok(qkv.narrow(1, i * d, d)?.reshape((n, heads, d / heads))?.transpose(0, 1)?.contiguous()?)
+        };
+        let scores = (part(0)?.matmul(&part(1)?.transpose(1, 2)?.contiguous()?)? / ((d / heads) as f64).sqrt())?;
+        let ctx = candle_nn::ops::softmax(&scores, D::Minus1)?.matmul(&part(2)?)?;
+        let ctx = ctx.transpose(0, 1)?.contiguous()?.reshape((n, d))?;
+        let x = (x + dense(&ctx, l("attn_out.weight"), l("attn_out.bias"))?)?;
+        let up = dense(&norm(&x, l("ln2.weight"), l("ln2.bias"))?, l("ffn_up.weight"), l("ffn_up.bias"))?.gelu()?;
+        let x = (x + dense(&up, l("ffn_down.weight"), l("ffn_down.bias"))?)?;
+        let want = dense(&x, g("projector.0.weight"), g("projector.0.bias"))?.gelu()?;
+
+        let mut targets = vec![(Device::Cpu, DType::F32, 1e-4f32)];
+        if cfg!(feature = "cuda") {
+            if let Ok(dev) = Device::new_cuda(0) {
+                targets.push((dev, DType::F16, 0.05));
+            }
+        }
+        for (dev, dt, tol) in targets {
+            let weights = w
+                .iter()
+                .map(|(k, t)| Ok((k.clone(), t.to_device(&dev)?.to_dtype(dt)?)))
+                .collect::<Result<HashMap<_, _>>>()?;
+            let enc = AudioEncoder {
+                weights,
+                architecture: AudioArchitecture::Whisper,
+                hidden_dim: d,
+                num_layers: 1,
+                num_heads: heads,
+                projection_dim: out,
+                num_mel_bins: mels,
+                ir_graph: None,
+            };
+            let got = enc.encode(&audio.to_device(&dev)?.to_dtype(dt)?, frames)?;
+            assert_eq!(got.dims(), [1, n, out]);
+            let got = got.squeeze(0)?.to_dtype(DType::F32)?.to_device(&cpu)?;
+            let err = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(err < tol, "{dev:?} {dt:?}: error {err}, largest value {}", want.abs()?.max_all()?.to_scalar::<f32>()?);
+        }
+        Ok(())
     }
 }

@@ -4,7 +4,7 @@
 //!   returning both the residual sum and the normalized tensor.
 //!
 //! One kernel instead of 2-3 launches and one fewer full-size intermediate.
-//! CUDA (NVRTC) and Metal (MSL) kernels for F32/BF16 activations; any other
+//! CUDA (NVRTC, also F16) and Metal (MSL) kernels for F32/BF16 activations; any other
 //! device/dtype uses the exact candle composition. The choice is a pure
 //! function of device + dtype + shape, never a try-and-fall-back.
 
@@ -19,7 +19,17 @@ pub enum GateAct {
     Silu,
     GeluTanh,
     Relu2,
+    /// `x * sigmoid(1.702 * x)`.
+    GeluQuick,
 }
+
+/// Bodies converting between a stored F16 `x` and float, for CUDA sources.
+#[cfg(feature = "cuda")]
+pub(crate) const F16_LOAD: &str =
+    r#"float r; asm("{ .reg .f16 h; mov.b16 h, %1; cvt.f32.f16 %0, h; }" : "=f"(r) : "h"(x)); return r;"#;
+#[cfg(feature = "cuda")]
+pub(crate) const F16_STORE: &str =
+    r#"unsigned short r; asm("{ .reg .f16 h; cvt.rn.f16.f32 h, %1; mov.b16 %0, h; }" : "=h"(r) : "f"(x)); return r;"#;
 
 impl GateAct {
     #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -28,6 +38,7 @@ impl GateAct {
             GateAct::Silu => 0,
             GateAct::GeluTanh => 1,
             GateAct::Relu2 => 2,
+            GateAct::GeluQuick => 3,
         }
     }
     fn compose(self, gate: &Tensor) -> Result<Tensor> {
@@ -35,6 +46,7 @@ impl GateAct {
             GateAct::Silu => (gate * candle_nn::ops::sigmoid(gate)?)?,
             GateAct::GeluTanh => gate.gelu()?,
             GateAct::Relu2 => gate.relu()?.sqr()?,
+            GateAct::GeluQuick => (gate * candle_nn::ops::sigmoid(&(gate * 1.702)?)?)?,
         })
     }
 }
@@ -52,8 +64,8 @@ fn align(a: Tensor, b: Tensor) -> Result<(Tensor, Tensor)> {
     Ok((a, b.to_dtype(d)?))
 }
 
-fn kernel_dtype_ok(dt: DType) -> bool {
-    matches!(dt, DType::F32 | DType::BF16)
+fn kernel_dtype_ok(dt: DType, dev: &Device) -> bool {
+    matches!(dt, DType::F32 | DType::BF16) || (dt == DType::F16 && dev.is_cuda())
 }
 
 fn device_kernels(dev: &Device) -> bool {
@@ -68,7 +80,7 @@ fn device_kernels(dev: &Device) -> bool {
 pub fn gated_act(gate: &Tensor, up: &Tensor, act: GateAct) -> Result<Tensor> {
     let gate = act.compose_input(gate)?;
     let (gate, up) = align(gate, up.clone())?;
-    if gate.dims() == up.dims() && gate.elem_count() > 0 && kernel_dtype_ok(gate.dtype()) && device_kernels(gate.device()) {
+    if gate.dims() == up.dims() && gate.elem_count() > 0 && kernel_dtype_ok(gate.dtype(), gate.device()) && device_kernels(gate.device()) {
         return run_gated(&gate.contiguous()?, &up.contiguous()?, act);
     }
     let a = act.compose(&gate)?;
@@ -89,7 +101,7 @@ pub fn add_rms_norm(x: &Tensor, y: &Tensor, w: &Tensor, eps: f32) -> Result<(Ten
     let (x, y) = align(x.clone(), y.clone())?;
     let d = *x.dims().last().ok_or_else(|| anyhow!("add_rms_norm: scalar input"))?;
     let w = if w.dtype() == x.dtype() { w.clone() } else { w.to_dtype(x.dtype())? };
-    if x.dims() == y.dims() && d > 0 && x.elem_count() > 0 && w.elem_count() == d && kernel_dtype_ok(x.dtype()) && device_kernels(x.device()) {
+    if x.dims() == y.dims() && d > 0 && x.elem_count() > 0 && w.elem_count() == d && kernel_dtype_ok(x.dtype(), x.device()) && device_kernels(x.device()) {
         return run_add_rms(&x.contiguous()?, &y.contiguous()?, &w.contiguous()?, eps);
     }
     let sum = x.broadcast_add(&y)?;
@@ -98,15 +110,15 @@ pub fn add_rms_norm(x: &Tensor, y: &Tensor, w: &Tensor, eps: f32) -> Result<(Ten
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_source(bf16: bool) -> String {
-    let (ty, load, store) = if bf16 {
-        (
+fn cuda_source(dt: DType) -> String {
+    let (ty, load, store) = match dt {
+        DType::BF16 => (
             "unsigned short",
             "return __uint_as_float(((unsigned int)(x)) << 16);",
             "unsigned int u = __float_as_uint(x); u += 0x7FFFu + ((u >> 16) & 1u); return (unsigned short)(u >> 16);",
-        )
-    } else {
-        ("float", "return x;", "return x;")
+        ),
+        DType::F16 => ("unsigned short", F16_LOAD, F16_STORE),
+        _ => ("float", "return x;", "return x;"),
     };
     format!(
         r#"
@@ -116,6 +128,7 @@ __device__ __forceinline__ T st(float x) {{ {store} }}
 __device__ __forceinline__ float act_fn(float g, int act) {{
     if (act == 0) return g / (1.f + __expf(-g));
     if (act == 1) {{ float c = 0.7978845608f * (g + 0.044715f * g * g * g); return 0.5f * g * (1.f + tanhf(c)); }}
+    if (act == 3) return g / (1.f + __expf(-1.702f * g));
     float r = g > 0.f ? g : 0.f; return r * r;
 }}
 // Four values per thread, moved together when the buffers are aligned for it.
@@ -175,6 +188,7 @@ inline T st(float x) {{ {store} }}
 inline float act_fn(float g, int act) {{
     if (act == 0) return g / (1.f + exp(-g));
     if (act == 1) {{ float c = 0.7978845608f * (g + 0.044715f * g * g * g); return 0.5f * g * (1.f + precise::tanh(c)); }}
+    if (act == 3) return g / (1.f + exp(-1.702f * g));
     float r = g > 0.f ? g : 0.f; return r * r;
 }}
 kernel void gated_act(device const T* g [[buffer(0)]], device const T* u [[buffer(1)]], device T* o [[buffer(2)]],
@@ -236,19 +250,19 @@ mod cuda {
     use super::*;
     use candle_core::cuda_backend::cudarc::driver::{CudaView, LaunchConfig, PushKernelArg};
 
-    fn ptx(bf16: bool) -> Result<(String, String)> {
+    fn ptx(dt: DType) -> Result<(String, String)> {
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
-        static P: OnceLock<Mutex<HashMap<bool, String>>> = OnceLock::new();
-        let module = format!("llm_elem_{}", if bf16 { "bf16" } else { "f32" });
+        static P: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let module = format!("llm_elem_{}", dt.as_str());
         let mut c = P.get_or_init(|| Mutex::new(HashMap::new())).lock().map_err(|_| anyhow!("ptx cache poisoned"))?;
-        if let Some(p) = c.get(&bf16) {
+        if let Some(p) = c.get(&module) {
             return Ok((module, p.clone()));
         }
-        let p = candle_core::cuda_backend::cudarc::nvrtc::compile_ptx(cuda_source(bf16))
+        let p = candle_core::cuda_backend::cudarc::nvrtc::compile_ptx(cuda_source(dt))
             .map_err(|e| anyhow!("NVRTC compile of {module} failed: {e:?}"))?
             .to_src();
-        c.insert(bf16, p.clone());
+        c.insert(module.clone(), p.clone());
         Ok((module, p))
     }
 
@@ -258,28 +272,35 @@ mod cuda {
     }
 
     macro_rules! with_views {
-        ($bf16:expr, [$($t:ident),*], $body:expr) => {{
+        ($dt:expr, [$($t:ident),*], $body:expr) => {{
             $( let $t = $t.storage_and_layout(); )*
-            if $bf16 {
-                $( let $t = v::<half::bf16>(&$t.0, $t.1)?; )*
-                $body
-            } else {
-                $( let $t = v::<f32>(&$t.0, $t.1)?; )*
-                $body
+            match $dt {
+                DType::BF16 => {
+                    $( let $t = v::<half::bf16>(&$t.0, $t.1)?; )*
+                    $body
+                }
+                DType::F16 => {
+                    $( let $t = v::<half::f16>(&$t.0, $t.1)?; )*
+                    $body
+                }
+                _ => {
+                    $( let $t = v::<f32>(&$t.0, $t.1)?; )*
+                    $body
+                }
             }
         }};
     }
 
     pub(super) fn gated(g: &Tensor, u: &Tensor, o: &Tensor, act: GateAct) -> Result<()> {
         let Device::Cuda(cd) = g.device() else { bail!("CUDA expected") };
-        let bf16 = g.dtype() == DType::BF16;
-        let (module, p) = ptx(bf16)?;
+        let dt = g.dtype();
+        let (module, p) = ptx(dt)?;
         let func = cd.get_or_load_custom_func("gated_act", &module, &p)?;
         let n = g.elem_count() as i64;
         let a = act.id();
         let cfg = LaunchConfig { grid_dim: (((n + 1023) / 1024) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let (gg, uu, oo) = (g, u, o);
-        with_views!(bf16, [gg, uu, oo], {
+        with_views!(dt, [gg, uu, oo], {
             let mut b = func.builder();
             b.arg(&gg).arg(&uu).arg(&oo).arg(&n).arg(&a);
             // SAFETY: args match `gated_act`; buffers hold n elements (same shape, contiguous).
@@ -290,14 +311,14 @@ mod cuda {
 
     pub(super) fn add_rms(x: &Tensor, y: &Tensor, w: &Tensor, sum: &Tensor, out: &Tensor, eps: f32) -> Result<()> {
         let Device::Cuda(cd) = x.device() else { bail!("CUDA expected") };
-        let bf16 = x.dtype() == DType::BF16;
-        let (module, p) = ptx(bf16)?;
+        let dt = x.dtype();
+        let (module, p) = ptx(dt)?;
         let func = cd.get_or_load_custom_func("add_rms", &module, &p)?;
         let d = *x.dims().last().ok_or_else(|| anyhow!("scalar"))? as i32;
         let rows = (x.elem_count() / d as usize) as u32;
         let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let (xx, yy, ww, ss, oo) = (x, y, w, sum, out);
-        with_views!(bf16, [xx, yy, ww, ss, oo], {
+        with_views!(dt, [xx, yy, ww, ss, oo], {
             let mut b = func.builder();
             b.arg(&xx).arg(&yy).arg(&ww).arg(&ss).arg(&oo).arg(&d).arg(&eps);
             // SAFETY: args match `add_rms`; rows*D elements per buffer, w has D.
@@ -417,7 +438,7 @@ mod tests {
         let g = Tensor::randn(0f32, 2.0, (3, 37), &Device::Cpu)?;
         let u = Tensor::randn(0f32, 1.0, (3, 37), &Device::Cpu)?;
         for dev in devices() {
-            for act in [GateAct::Silu, GateAct::GeluTanh, GateAct::Relu2] {
+            for act in [GateAct::Silu, GateAct::GeluTanh, GateAct::Relu2, GateAct::GeluQuick] {
                 let want = act.compose(&g)?.mul(&u)?;
                 let got = gated_act(&g.to_device(&dev)?, &u.to_device(&dev)?, act)?.to_device(&Device::Cpu)?;
                 let err = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;

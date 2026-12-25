@@ -13,7 +13,7 @@ impl CandleBackend {
         op: &Operator,
     ) -> Result<()> {
         let Step { batch, meta, dev, image_seqs, audio_seqs, media_pre_divide, .. } = *st;
-        let RangeState { local_cache, visual_segs, audio_segs, media_spans, .. } = rs;
+        let RangeState { local_cache, visual_segs, visual_grids, audio_segs, media_spans, .. } = rs;
         match op {
             Operator::Embed { input_ids, weight, output } => {
                 let ids = ctx.get(input_ids)?;
@@ -44,15 +44,16 @@ impl CandleBackend {
                 let hidden = meta.hidden_dim;
                 if visual_segs.is_empty() && !image_seqs.is_empty() {
                     let enc = self.vision_encoder_on_device()?;
+                    let sizing = meta.image_sizing.ok_or_else(|| anyhow!("this model takes no images"))?;
                     for (si, sources) in image_seqs {
                         let mut encoded = Vec::with_capacity(sources.len());
                         for src in sources.iter() {
-                            let px = crate::backends::vision::load_image_with_norm(
-                                src, enc.image_size, enc.image_mean, enc.image_std, &dev,
-                            )
-                            .with_context(|| format!("sequence {}: failed to load image {}", batch.seq_ids[*si], src.describe()))?
-                            .to_dtype(self.compute_dtype)?;
-                            encoded.push(enc.encode(&px)?);
+                            let img = crate::backends::vision::decode_image(src)
+                                .with_context(|| format!("sequence {}", batch.seq_ids[*si]))?;
+                            let (w, h) = (img.width() as usize, img.height() as usize);
+                            let px = crate::backends::vision::image_tensor(&img, sizing.target(w, h), enc.image_mean, enc.image_std, &dev)?;
+                            encoded.push(enc.encode(&px.to_dtype(self.compute_dtype)?)?);
+                            visual_grids.push(sizing.grid(w, h));
                         }
                         visual_segs.push((*si, encoded));
                     }
@@ -71,17 +72,14 @@ impl CandleBackend {
                 )?;
                 if self.mrope.is_some() {
                     let mut grids = self.image_grids.lock();
-                    for (si, _) in visual_segs.iter() {
+                    let mut sizes = visual_grids.iter();
+                    for (si, images) in visual_segs.iter() {
                         let (lo, hi) = (batch.cu_seqlens[*si] as usize, batch.cu_seqlens[*si + 1] as usize);
                         let offset = st.kv_cache.get_seq_len(batch.seq_ids[*si]);
                         let of_seq = spans.iter().filter(|(start, _)| (lo..hi).contains(start));
-                        let of_seq = of_seq.map(|&(start, n)| {
-                            // Every image is resized to a square.
-                            let side = n.isqrt();
-                            if side * side != n {
-                                return Err(anyhow!("cannot place {n} image embeddings on a square grid"));
-                            }
-                            Ok(crate::backends::attention::ImageGrid { start: offset + start - lo, rows: side, cols: side })
+                        let of_seq = of_seq.zip(sizes.by_ref().take(images.len())).map(|(&(start, n), size)| {
+                            let (rows, cols) = size.filter(|(r, c)| r * c == n).ok_or_else(|| anyhow!("{n} image embeddings form no grid"))?;
+                            Ok(crate::backends::attention::ImageGrid { start: offset + start - lo, rows, cols })
                         });
                         let new: Vec<_> = of_seq.collect::<Result<_>>()?;
                         // Keep images of earlier steps of this sequence.

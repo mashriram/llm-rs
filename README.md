@@ -72,9 +72,12 @@ At 64 requests Qwen2-0.5B reaches **5,283** / 1,951 tok/s (2.71x).
 
 | Model | `llm-rs` | `llama.cpp` |
 |---|---:|---:|
-| Granite Vision 3.3 2B | **369 ms** (one 384 px tile) | 1,386 ms (tiled, 3,697 prompt tokens) |
-| Gemma-4-E2B | 356 ms | **108 ms** |
-| Qwen3.5-2B | 440 ms | **229 ms** |
+| Gemma-4-E2B | 110 ms | 112 ms |
+| Qwen3.5-2B | 233 ms | 231 ms |
+
+Granite Vision runs here in 310 ms, but is not compared: we encode one 384 px
+view where the model's own processor also adds detail tiles, and this
+llama.cpp build answers it with repeated digits.
 
 **What this shows:**
 
@@ -85,9 +88,8 @@ At 64 requests Qwen2-0.5B reaches **5,283** / 1,951 tok/s (2.71x).
 - vLLM is ahead of `llm-rs` in throughput: by up to 17% on BF16 and by
   18-66% on AWQ. Time to first token of one request is shorter here
   (9.4 vs 18.5 ms on Qwen2-0.5B, 22.4 vs 31.5 ms on Qwen2-1.5B).
-- Images: `llm-rs` scales every image to a fixed square, so it encodes more
-  patches than llama.cpp for this size and is slower on two of three models.
-  Granite is not like for like, because llama.cpp also encodes tiles.
+- Images: level with llama.cpp to the first token; both encode the image at
+  the same size. llama.cpp then generates faster for a single request.
 - Single-request results move by about 6% between runs with the laptop's
   clocks.
 
@@ -141,8 +143,9 @@ Reproduce: start any engine's server, then
   or via `LLM_USE_ATEN_IR=1`).
 - **Multimodal:** images on Granite Vision, Gemma-4 and Qwen3.5 (shapes,
   colours, positions, two images per prompt) and speech on Gemma-4 are
-  verified on real checkpoints. Known limits: every image is scaled to a
-  fixed square, audio past 30 s is dropped with a warning, and models whose
+  verified on real checkpoints. Gemma-4 and Qwen3.5 see images at their own
+  size and shape. Known limits: Granite Vision sees one 384 px square (no
+  detail tiles), audio past 30 s is dropped with a warning, and models whose
   image tokens attend to each other in both directions (Gemma 3, the larger
   Gemma 4) are not supported with images.
 - **Vulkan (`--features vulkan`):** real WGSL GPU compute shaders (`matmul`, `rmsnorm`, `silu`, `softmax`) in `llm-kernel` via `wgpu` — live-verified on GPU; full transformer serving path via Vulkan is in progress.
@@ -205,6 +208,7 @@ Useful environment variables:
 | `LLM_EXPLICIT_DEQUANTIZE` | Same as `--explicit-dequantize`: dequantize GGUF weights eagerly instead of on-demand. |
 | `LLM_USE_VRAM_EMBEDDINGS` | Same as `--use-vram-embeddings`: keep embedding tables on GPU instead of system RAM. |
 | `LLM_KV_DTYPE` | KV-cache storage dtype (`f16`, `q8`, `q4`). |
+| `LLM_IMAGE_MAX_TOKENS` | Most embeddings one image may take on models that see images at their own size. Lower is faster and uses less context. |
 | `LLM_ALLOW_CPU_FALLBACK` | Opt into a silent CPU fallback instead of erroring on a backend/kernel mismatch. |
 | `LLM_PROFILE_STEP=1` | Print a per-operator-category timing breakdown for one forward pass (matmul/norm/rope/attention/...) — used throughout this project's own perf work. |
 

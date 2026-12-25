@@ -41,6 +41,119 @@ pub fn is_gemma_arch(arch_or_model_type: &str, architectures: &[String]) -> bool
         || architectures.iter().any(|a| a.contains("Gemma"))
 }
 
+/// How a vision encoder sizes its input images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageSizing {
+    /// Every image is scaled to a `side x side` square and becomes `tokens`
+    /// embeddings: the encoder's position table covers one grid only.
+    Fixed { side: usize, tokens: usize },
+    /// An image keeps its shape. Both sides become multiples of `align`
+    /// pixels, and every `align x align` square becomes one embedding.
+    Native { align: usize, min_tokens: usize, max_tokens: usize },
+}
+
+impl ImageSizing {
+    /// `(width, height)` in pixels a `width x height` image is scaled to: the
+    /// nearest multiple of `align`, or as close to the original shape as the
+    /// token limits allow.
+    pub fn target(self, width: usize, height: usize) -> (usize, usize) {
+        let (align, min_tokens, max_tokens) = match self {
+            ImageSizing::Fixed { side, .. } => return (side, side),
+            ImageSizing::Native { align, min_tokens, max_tokens } => (align, min_tokens, max_tokens),
+        };
+        // Sides in units of `align`.
+        let (w, h) = (width.max(1) as f64 / align as f64, height.max(1) as f64 / align as f64);
+        let round = |x: f64| (x.round_ties_even() as usize).max(1);
+        let (mut cols, mut rows) = (round(w), round(h));
+        if cols * rows > max_tokens {
+            let shrink = (w * h / max_tokens as f64).sqrt();
+            let floor = |x: f64| ((x / shrink).floor() as usize).max(1);
+            (cols, rows) = (floor(w), floor(h));
+            // A very long image has its short side raised to one unit.
+            if cols >= rows {
+                cols = cols.min(max_tokens / rows);
+            } else {
+                rows = rows.min(max_tokens / cols);
+            }
+        } else if cols * rows < min_tokens {
+            let grow = (min_tokens as f64 / (w * h)).sqrt();
+            let ceil = |x: f64| ((x * grow).ceil() as usize).max(1);
+            (cols, rows) = (ceil(w), ceil(h));
+            if cols * rows > max_tokens {
+                if cols >= rows {
+                    cols = (max_tokens / rows).max(1);
+                } else {
+                    rows = (max_tokens / cols).max(1);
+                }
+            }
+        }
+        (cols * align, rows * align)
+    }
+
+    /// Embeddings of a `width x height` image.
+    pub fn tokens(self, width: usize, height: usize) -> usize {
+        match self {
+            ImageSizing::Fixed { tokens, .. } => tokens,
+            ImageSizing::Native { align, .. } => {
+                let (w, h) = self.target(width, height);
+                (w / align) * (h / align)
+            }
+        }
+    }
+
+    /// `(rows, columns)` those embeddings form, `None` if they form no grid.
+    pub fn grid(self, width: usize, height: usize) -> Option<(usize, usize)> {
+        match self {
+            ImageSizing::Fixed { tokens, .. } => {
+                let side = tokens.isqrt();
+                (side * side == tokens).then_some((side, side))
+            }
+            ImageSizing::Native { align, .. } => {
+                let (w, h) = self.target(width, height);
+                Some((h / align, w / align))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod image_sizing_tests {
+    use super::ImageSizing;
+
+    #[test]
+    fn native_sizes_keep_the_shape_within_the_limits() {
+        let s = ImageSizing::Native { align: 32, min_tokens: 8, max_tokens: 2116 };
+        assert_eq!(s.target(672, 672), (672, 672));
+        assert_eq!(s.target(1000, 500), (992, 512));
+        assert_eq!((s.tokens(1000, 500), s.grid(1000, 500)), (31 * 16, Some((16, 31))));
+        // Small ones grow, large ones shrink, both without changing shape much.
+        assert_eq!(s.target(20, 20), (96, 96));
+        let (w, h) = s.target(8000, 4000);
+        assert!(w * h <= 2116 * 32 * 32 && w * h > 2000 * 32 * 32 && (w as f64 / h as f64 - 2.0).abs() < 0.1, "{w}x{h}");
+    }
+
+    #[test]
+    fn token_limits_hold_for_every_shape() {
+        for (min_tokens, max_tokens) in [(8, 2116), (70, 280), (280, 280), (1, 1)] {
+            let s = ImageSizing::Native { align: 48, min_tokens, max_tokens };
+            for w in [1, 7, 47, 48, 200, 999, 5000, 60000] {
+                for h in [1, 30, 48, 131, 1024, 60000] {
+                    let (tw, th) = s.target(w, h);
+                    assert!(tw >= 48 && th >= 48 && tw % 48 == 0 && th % 48 == 0, "{w}x{h} -> {tw}x{th}");
+                    assert!(s.tokens(w, h) <= max_tokens, "{w}x{h} -> {tw}x{th}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_sizes_are_square() {
+        let s = ImageSizing::Fixed { side: 384, tokens: 729 };
+        assert_eq!((s.target(100, 900), s.tokens(100, 900), s.grid(100, 900)), ((384, 384), 729, Some((27, 27))));
+        assert_eq!(ImageSizing::Fixed { side: 384, tokens: 730 }.grid(1, 1), None);
+    }
+}
+
 /// Static metadata extracted from a model's config file.
 /// Populated once at load time; never mutated during inference.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,12 +187,11 @@ pub struct ModelMeta {
     pub audio_block_count: Option<usize>,
     pub audio_embedding_length: Option<usize>,
     pub audio_num_mel_bins: Option<usize>,
-    /// Embeddings one image becomes after the vision encoder+projector -
-    /// MEASURED at load time by running the loaded encoder once (every image
-    /// is resized to the same fixed size, so this is constant per model). The
-    /// prompt must carry exactly this many image placeholder tokens per image.
+    /// The size images are scaled to and the embeddings they become, checked
+    /// at load time by running the encoder once. The prompt must carry exactly
+    /// that many image placeholder tokens per image.
     #[serde(default)]
-    pub image_token_count: Option<usize>,
+    pub image_sizing: Option<ImageSizing>,
     /// Same for one audio clip (for the probe's one-second clip where
     /// `audio_tokens_follow_length`).
     #[serde(default)]

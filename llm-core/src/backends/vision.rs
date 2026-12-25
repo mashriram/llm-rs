@@ -3,6 +3,11 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow, Context};
 use candle_core::{Tensor, Device, DType};
 
+use llm_kernel::fused_elementwise::GateAct;
+use llm_kernel::fused_step::{add_bias, clip};
+
+use crate::types::ImageSizing;
+
 /// Vision-tower FFN activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionAct {
@@ -14,6 +19,14 @@ pub enum VisionAct {
 }
 
 impl VisionAct {
+    fn gate(self) -> GateAct {
+        match self {
+            VisionAct::Gelu => GateAct::GeluTanh,
+            VisionAct::GeluQuick => GateAct::GeluQuick,
+            VisionAct::Silu => GateAct::Silu,
+        }
+    }
+
     fn apply(self, x: &Tensor) -> Result<Tensor> {
         Ok(match self {
             VisionAct::Gelu => x.gelu()?,
@@ -34,7 +47,7 @@ enum VitRope {
 }
 
 impl VitRope {
-    /// `(cos, sin)` as `[1, 1, h * w, head_dim]`.
+    /// `(cos, sin)` as `[h * w, head_dim]`.
     fn tables(self, h: usize, w: usize, head_dim: usize, device: &Device) -> Result<(Tensor, Tensor)> {
         let (half, quarter) = (head_dim / 2, head_dim / 4);
         let (VitRope::Joint { theta } | VitRope::PerAxis { theta }) = self;
@@ -49,31 +62,80 @@ impl VitRope {
                 angles.extend(axes.iter().flat_map(|&p| freq.iter().map(move |f| p as f32 * f)));
             }
         }
-        let a = Tensor::from_vec(angles, (1, 1, h * w, head_dim), device)?;
+        let a = Tensor::from_vec(angles, (h * w, head_dim), device)?;
         Ok((a.cos()?, a.sin()?))
     }
 
-    /// Rotates `t` (`[1, heads, patches, head_dim]`).
+    /// Rotates `t` (`[patches, heads, head_dim]`).
     fn apply(self, t: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<Tensor> {
-        let d = t.dim(3)?;
         let parts = match self {
             VitRope::Joint { .. } => 1,
             VitRope::PerAxis { .. } => 2,
         };
-        let half = d / parts / 2;
-        let mut turned = Vec::with_capacity(2 * parts);
-        for p in 0..parts {
-            turned.push(t.narrow(3, (2 * p + 1) * half, half)?.neg()?);
-            turned.push(t.narrow(3, 2 * p * half, half)?);
-        }
-        let turned = Tensor::cat(&turned, 3)?;
-        let (cos, sin) = (cos.to_dtype(t.dtype())?, sin.to_dtype(t.dtype())?);
-        Ok((t.broadcast_mul(&cos)? + turned.broadcast_mul(&sin)?)?)
+        llm_kernel::fused_step::rotate(t, cos, sin, parts)
     }
 }
 
-/// Soft tokens Gemma-4's processor spends on one image by default.
-const POOLED_IMAGE_TOKENS: usize = 280;
+/// Fewest and most embeddings Gemma-4's processor makes of one image by default.
+const POOLED_IMAGE_TOKENS: (usize, usize) = (70, 280);
+
+/// Fewest and most embeddings of an image where the checkpoint sets no limits.
+/// Attention cost grows with the square of the most.
+const NATIVE_IMAGE_TOKENS: (usize, usize) = (8, 46 * 46);
+
+/// Upper limit set by the operator (`LLM_IMAGE_MAX_TOKENS`).
+fn image_token_cap() -> Result<Option<usize>> {
+    match std::env::var("LLM_IMAGE_MAX_TOKENS") {
+        Ok(v) => match v.parse() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => Err(anyhow!("LLM_IMAGE_MAX_TOKENS={v}: expected a positive number")),
+        },
+        Err(_) => Ok(None),
+    }
+}
+
+/// Resamples a square table of learned positions (`[side * side, c]`) to an
+/// `h x w` grid: bilinear, corners on corners.
+fn resample_positions(table: &Tensor, h: usize, w: usize) -> Result<Tensor> {
+    let (n, c) = table.dims2()?;
+    let side = n.isqrt();
+    if side * side != n {
+        anyhow::bail!("a table of {n} positions is not square");
+    }
+    if (h, w) == (side, side) {
+        return Ok(table.clone());
+    }
+    // For every output line: the line before it, the one after, and how far
+    // it lies between them.
+    let axis = |len: usize| -> Vec<(usize, usize, f32)> {
+        let step = if len > 1 { (side - 1) as f64 / (len - 1) as f64 } else { 0.0 };
+        (0..len)
+            .map(|i| {
+                let at = i as f64 * step;
+                let lo = (at.floor() as usize).min(side - 1);
+                (lo, (lo + 1).min(side - 1), (at - lo as f64) as f32)
+            })
+            .collect()
+    };
+    let (rows, cols) = (axis(h), axis(w));
+    let t = table.to_dtype(DType::F32)?;
+    let mut sum = Tensor::zeros((h * w, c), DType::F32, table.device())?;
+    for (low, right) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut index, mut weight) = (Vec::with_capacity(h * w), Vec::with_capacity(h * w));
+        for &(r0, r1, fr) in &rows {
+            for &(c0, c1, fc) in &cols {
+                let (r, wr) = if low { (r1, fr) } else { (r0, 1.0 - fr) };
+                let (c, wc) = if right { (c1, fc) } else { (c0, 1.0 - fc) };
+                index.push((r * side + c) as u32);
+                weight.push(wr * wc);
+            }
+        }
+        let index = Tensor::from_vec(index, h * w, table.device())?;
+        let weight = Tensor::from_vec(weight, (h * w, 1), table.device())?;
+        sum = (sum + t.index_select(&index, 0)?.broadcast_mul(&weight)?)?;
+    }
+    Ok(sum.to_dtype(table.dtype())?)
+}
 
 pub struct VisionEncoder {
     weights: HashMap<String, Tensor>,
@@ -83,7 +145,10 @@ pub struct VisionEncoder {
     rope: Option<VitRope>,
     /// Side of the patch square averaged into one embedding (1: no pooling).
     pool: usize,
+    /// Side images are scaled to where `native` is `None`.
     pub image_size: usize,
+    /// Set when the tower takes images of any shape.
+    pub native: Option<ImageSizing>,
     pub patch_size: usize,
     pub hidden_dim: usize,
     pub num_layers: usize,
@@ -125,30 +190,13 @@ pub struct VisionEncoder {
 /// fixed for the main decoder's RMSNorm and the audio encoder's softplus),
 /// silently producing `Inf`/`NaN` instead of a real normalized value.
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let orig_dtype = x.dtype();
-    let x_f32 = if orig_dtype == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
-    let s = x_f32.sqr()?;
-    let sum = s.sum_keepdim(candle_core::D::Minus1)?;
-    let last_dim = x_f32.dim(candle_core::D::Minus1)?;
-    let mean = (sum / (last_dim as f64))?;
-    let norm = (mean + eps)?.sqrt()?;
-    let x_normed = x_f32.broadcast_div(&norm)?;
-    let x_normed = if orig_dtype == DType::F32 { x_normed } else { x_normed.to_dtype(orig_dtype)? };
-    let weight = if weight.dtype() != x_normed.dtype() { weight.to_dtype(x_normed.dtype())? } else { weight.clone() };
-    Ok(x_normed.broadcast_mul(&weight)?)
+    let weight = weight.to_dtype(x.dtype())?.flatten_all()?.contiguous()?;
+    Ok(candle_nn::ops::rms_norm(&x.contiguous()?, &weight, eps as f32)?)
 }
 
-/// Parameterless RMSNorm (`x / sqrt(mean(x^2) + eps)`), computed in F32 to avoid F16 overflow.
 fn rms_norm_no_scale(x: &Tensor, eps: f64) -> Result<Tensor> {
-    let orig_dtype = x.dtype();
-    let x_f32 = if orig_dtype == DType::F32 { x.clone() } else { x.to_dtype(DType::F32)? };
-    let s = x_f32.sqr()?;
-    let sum = s.sum_keepdim(candle_core::D::Minus1)?;
-    let last_dim = x_f32.dim(candle_core::D::Minus1)?;
-    let mean = (sum / (last_dim as f64))?;
-    let norm = (mean + eps)?.sqrt()?;
-    let x_normed = x_f32.broadcast_div(&norm)?;
-    if orig_dtype == DType::F32 { Ok(x_normed) } else { Ok(x_normed.to_dtype(orig_dtype)?) }
+    let ones = Tensor::ones(x.dim(candle_core::D::Minus1)?, x.dtype(), x.device())?;
+    rms_norm(x, &ones, eps)
 }
 
 /// An exported vision graph: `path` itself (`*.ir.json`), or `vision.ir.json`
@@ -176,6 +224,7 @@ impl VisionEncoder {
                 rope: None,
                 pool: 1,
                 image_size,
+                native: None,
                 patch_size: 0,
                 hidden_dim: 0,
                 num_layers: 0,
@@ -214,6 +263,8 @@ impl VisionEncoder {
         let mut feature_layers: Option<Vec<usize>> = None;
         let mut clamps: HashMap<String, [f32; 4]> = HashMap::new();
         let mut pool_factor = 3;
+        // Pixel limits for one image, where the checkpoint declares them.
+        let (mut min_pixels, mut max_pixels) = (None, None);
 
         let is_gguf = path.is_file() && path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_lowercase() == "gguf").unwrap_or(false);
 
@@ -246,6 +297,9 @@ impl VisionEncoder {
             if let Some(v) = get_metadata_u32("clip.vision.spatial_merge_size") { spatial_merge_size = v as usize; }
 
             if let Some(v) = get_metadata_u32("clip.vision.projector.scale_factor") { pool_factor = (v as usize).max(1); }
+
+            min_pixels = get_metadata_u32("clip.vision.image_min_pixels").map(|v| v as usize);
+            max_pixels = get_metadata_u32("clip.vision.image_max_pixels").map(|v| v as usize);
 
             let get_metadata_f32_3 = |key: &str| -> Option<[f32; 3]> {
                 match model.metadata.get(key) {
@@ -411,6 +465,13 @@ impl VisionEncoder {
                     if let Some(s) = parse_f32_3("image_std") { image_std = Some(s); }
                 }
                 if !is_gguf {
+                    // Processors of towers with native sizes store pixel
+                    // counts here, whatever the names say.
+                    let pixels = |direct: &str, edge: &str| {
+                        cfg.get(direct).or_else(|| cfg.get("size")?.get(edge)).and_then(|v| v.as_u64()).map(|v| v as usize)
+                    };
+                    min_pixels = pixels("min_pixels", "shortest_edge");
+                    max_pixels = pixels("max_pixels", "longest_edge");
                     if let Some(sz) = cfg.get("size") {
                         let parsed = sz.as_u64()
                             .or_else(|| sz.get("height").and_then(|v| v.as_u64()))
@@ -459,11 +520,10 @@ impl VisionEncoder {
             None
         };
         let pool = if per_axis_table && num_layers > 0 { pool_factor } else { 1 };
-        if pool > 1 {
-            // `image_size` in these files is a placeholder: the processor
-            // sizes an image by its token budget. Largest square within it.
-            image_size = POOLED_IMAGE_TOKENS.isqrt() * pool * patch_size;
-        }
+        // Rotary and per-axis positions reach any grid, and a square table can
+        // be resampled next to them.
+        let any_grid = rope.is_some()
+            && pos.is_none_or(|p| per_axis_table || p.dims2().is_ok_and(|(n, _)| n.isqrt() * n.isqrt() == n));
 
         // Shape-driven CLIP/SigLIP GGUF MLP orientation fix:
         // `llama.cpp`'s CLIP GGUF converter names `fc1` (hidden -> inter) as
@@ -546,6 +606,17 @@ impl VisionEncoder {
             }
         }
 
+        let native = if any_grid {
+            let align = patch_size * if pool > 1 { pool } else { spatial_merge_size.max(1) };
+            let (fewest, most) = if pool > 1 { POOLED_IMAGE_TOKENS } else { NATIVE_IMAGE_TOKENS };
+            let tokens = |pixels: usize| pixels / (align * align);
+            let most = image_token_cap()?.unwrap_or_else(|| max_pixels.map_or(most, |p| tokens(p).min(most))).max(1);
+            let fewest = min_pixels.map_or(fewest, tokens).clamp(1, most);
+            Some(ImageSizing::Native { align, min_tokens: fewest, max_tokens: most })
+        } else {
+            None
+        };
+
         // `linear()`'s shape-only orientation heuristic (`[out,in]` vs
         // `[in,out]`) is fundamentally ambiguous for a SQUARE weight matrix
         // (both dims equal `in_dim`) - confirmed real, not theoretical: this
@@ -585,13 +656,14 @@ impl VisionEncoder {
         // a square Q/K/V weight) and for the real bug this fixes (a
         // hardcoded dim-1 concat silently produced garbage for any file
         // using the `[out,in]` convention).
-        let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
         for layer_idx in 0..num_layers {
             let q_key = format!("vision.layers.{}.attn_q.weight", layer_idx);
             let k_key = format!("vision.layers.{}.attn_k.weight", layer_idx);
             let v_key = format!("vision.layers.{}.attn_v.weight", layer_idx);
-            // Clipped projections have their own limits and stay separate.
-            if clamps.contains_key(&format!("vision.layers.{layer_idx}.attn_q")) {
+            // One projection can stand in for the three only where their
+            // inputs are limited alike; each keeps its own output limits.
+            let limits = |n: &str| clamps.get(&format!("vision.layers.{layer_idx}.attn_{n}")).map(|c| [c[0], c[1]]);
+            if limits("q") != limits("k") || limits("q") != limits("v") {
                 continue;
             }
             if let (Some(q), Some(k), Some(v)) = (weights.get(&q_key), weights.get(&k_key), weights.get(&v_key)) {
@@ -607,17 +679,6 @@ impl VisionEncoder {
                 weights.remove(&q_key);
                 weights.remove(&k_key);
                 weights.remove(&v_key);
-
-                // A missing fused bias (not every checkpoint has one) needs
-                // a correctly-shaped zero vector - `out_dim` is on whichever
-                // axis is the output axis, same logic as the weight merge.
-                let bias_key = format!("vision.layers.{}.attn_qkv.bias", layer_idx);
-                if !weights.contains_key(&bias_key) {
-                    let qkv_w = weights.get(&format!("vision.layers.{}.attn_qkv.weight", layer_idx))
-                        .ok_or_else(|| anyhow!("attn_qkv.weight for layer {} was just inserted but is missing", layer_idx))?;
-                    let out_dim = qkv_w.dim(concat_axis)?;
-                    weights.insert(bias_key, Tensor::zeros(out_dim, vision_dtype, device)?);
-                }
             }
         }
 
@@ -627,6 +688,7 @@ impl VisionEncoder {
             rope,
             pool,
             image_size,
+            native,
             patch_size,
             hidden_dim,
             num_layers,
@@ -649,8 +711,24 @@ impl VisionEncoder {
         let Some([in_min, in_max, out_min, out_max]) = self.clamps.get(key) else {
             return linear(x, weight, self.transpose_square_weights);
         };
-        let y = linear(&x.clamp(*in_min, *in_max)?, weight, self.transpose_square_weights)?;
-        Ok(y.clamp(*out_min, *out_max)?)
+        let y = linear(&clip(x, (*in_min, *in_max))?, weight, self.transpose_square_weights)?;
+        clip(&y, (*out_min, *out_max))
+    }
+
+    /// The fused Q/K/V projection of block `i`: bias, split and each part's
+    /// output limits in one pass over the product.
+    fn project_qkv(&self, x: &Tensor, weight: &Tensor, i: usize) -> Result<Vec<Tensor>> {
+        let limits: Vec<[f32; 4]> =
+            ["q", "k", "v"].iter().filter_map(|n| self.clamps.get(&format!("vision.layers.{i}.attn_{n}")).copied()).collect();
+        let qkv = match limits.first() {
+            Some(l) => linear(&clip(x, (l[0], l[1]))?, weight, self.transpose_square_weights)?,
+            None => linear(x, weight, self.transpose_square_weights)?,
+        };
+        let n = qkv.dim(2)?;
+        let bias = self.weights.get(&format!("vision.layers.{i}.attn_qkv.bias"));
+        let bias = bias.map(|b| b.to_dtype(qkv.dtype())?.flatten_all()).transpose()?;
+        let out: Vec<(f32, f32)> = limits.iter().map(|l| (l[2], l[3])).collect();
+        llm_kernel::fused_step::split_clip(&qkv.reshape(((), n))?, bias.as_ref(), &[n / 3; 3], &out)
     }
 
     /// Averages every `pool x pool` square of the `h x w` patch grid and
@@ -752,6 +830,8 @@ impl VisionEncoder {
                 x = x.broadcast_add(&pos_to_add)?;
             } else if pos_shape.dims().len() >= 2 && pos_shape.dim(pos_shape.rank() - 1).unwrap_or(0) == c {
                 // 1D learned absolute position embedding table [N, hidden_dim]
+                let resampled = if self.native.is_some() { resample_positions(pos_emb, h, w)? } else { pos_emb.clone() };
+                let pos_emb = &resampled;
                 let pos_len = pos_emb.dim(0)?;
                 let pos_to_add = if pos_len > num_patches {
                     pos_emb.narrow(0, 0, num_patches)?
@@ -817,22 +897,16 @@ impl VisionEncoder {
                 rms_norm(&x, ln1_w, 1e-6)?
             };
 
-            // Self attention: one fused projection, or three clipped ones.
-            let split = |t: &Tensor| -> Result<Tensor> {
-                Ok(t.reshape((1, num_patches, self.num_heads, head_dim))?.permute((0, 2, 1, 3))?)
-            };
+            // Self attention: one fused projection, or three limited ones.
+            let split = |t: &Tensor| t.reshape((num_patches, self.num_heads, head_dim));
             let [mut q, mut k, mut v] = if let Some(qkv_w) = self.weights.get(&format!("vision.layers.{i}.attn_qkv.weight")) {
-                let mut qkv = linear(&x_ln1, qkv_w, self.transpose_square_weights)?;
-                if let Some(bias) = self.weights.get(&format!("vision.layers.{i}.attn_qkv.bias")) {
-                    qkv = qkv.broadcast_add(bias)?;
-                }
-                let c = qkv.chunk(3, 2)?;
-                [split(&c[0])?, split(&c[1])?, split(&c[2])?]
+                let p = self.project_qkv(&x_ln1, qkv_w, i)?;
+                [split(&p[0])?, split(&p[1])?, split(&p[2])?]
             } else {
                 let project = |name: &str| -> Result<Tensor> {
                     let key = format!("vision.layers.{i}.{name}");
                     let w = self.weights.get(&format!("{key}.weight")).ok_or_else(|| anyhow!("{key}.weight not found"))?;
-                    split(&self.lin(&x_ln1, w, &key)?)
+                    Ok(split(&self.lin(&x_ln1, w, &key)?)?)
                 };
                 [project("attn_q")?, project("attn_k")?, project("attn_v")?]
             };
@@ -853,9 +927,8 @@ impl VisionEncoder {
                 k = r.apply(&k, tables)?;
             }
 
-            let attn_out = llm_kernel::flash_paged::full_attention(&q, &k, &v, scale)?;
-
-            let attn_out = attn_out.permute((0, 2, 1, 3))?.contiguous()?.reshape((1, num_patches, self.hidden_dim))?;
+            let attn_out = llm_kernel::flash_paged::full_attention(&q.unsqueeze(0)?, &k.unsqueeze(0)?, &v.unsqueeze(0)?, scale)?;
+            let attn_out = attn_out.reshape((1, num_patches, self.hidden_dim))?;
 
             // Output projection
             let out_w = self.weights.get(&format!("vision.layers.{}.attn_out.weight", i))
@@ -863,7 +936,7 @@ impl VisionEncoder {
             let out_b = self.weights.get(&format!("vision.layers.{}.attn_out.bias", i));
             let mut attn_out_proj = self.lin(&attn_out, out_w, &format!("vision.layers.{i}.attn_out"))?.to_dtype(work_dtype)?;
             if let Some(bias) = out_b {
-                attn_out_proj = attn_out_proj.broadcast_add(&bias.to_dtype(work_dtype)?)?;
+                attn_out_proj = add_bias(&attn_out_proj, &bias.to_dtype(work_dtype)?)?;
             }
 
             // Apply post-attention norm if present (Gemma-4 style)
@@ -898,8 +971,7 @@ impl VisionEncoder {
                 // Gated MLP (GeGLU)
                 let up = add_bias_if_matching(self.lin(&x_ln2, ffn_up_w, &format!("vision.layers.{i}.ffn_up"))?, ffn_up_b, "ffn_up")?;
                 let gate = add_bias_if_matching(self.lin(&x_ln2, gate_w, &format!("vision.layers.{i}.ffn_gate"))?, ffn_gate_b, "ffn_gate")?;
-                let gate_act = self.ffn_act.apply(&gate)?;
-                (gate_act * up)?
+                llm_kernel::fused_elementwise::gated_act(&gate, &up, self.ffn_act.gate())?
             } else {
                 // Standard MLP
                 let up = add_bias_if_matching(self.lin(&x_ln2, ffn_up_w, &format!("vision.layers.{i}.ffn_up"))?, ffn_up_b, "ffn_up")?;
@@ -925,7 +997,7 @@ impl VisionEncoder {
 
             // DeepStack integration
             if self.is_deepstack_layers.get(i).copied().unwrap_or(false) {
-                let merged = spatial_merge(&x, self.spatial_merge_size)?;
+                let merged = spatial_merge(&x, (h, w), self.spatial_merge_size)?;
                 
                 let ds_norm_w = self.weights.get(&format!("deepstack.{}.norm.weight", i))
                     .ok_or_else(|| anyhow!("deepstack.{}.norm.weight not found", i))?;
@@ -982,7 +1054,8 @@ impl VisionEncoder {
         .to_dtype(work_dtype)?;
 
         // Spatial Merge final output
-        let merged = spatial_merge(&x_ln, self.spatial_merge_size)?;
+        // A pooled tower has averaged its patches already.
+        let merged = if self.pool > 1 { x_ln } else { spatial_merge(&x_ln, (h, w), self.spatial_merge_size)? };
 
         // Main Projector (supports both 1-layer and 2-layer MLP projectors)
         let mm_0_w = self.weights.get("projector.0.weight")
@@ -1027,17 +1100,16 @@ fn clamp_slot(name: &str) -> Option<(String, usize)> {
     Some((base, slot))
 }
 
-fn spatial_merge(x: &Tensor, merge_size: usize) -> Result<Tensor> {
+/// Joins every `merge_size x merge_size` square of the `h x w` patch grid.
+fn spatial_merge(x: &Tensor, (h, w): (usize, usize), merge_size: usize) -> Result<Tensor> {
     if merge_size <= 1 {
         return Ok(x.clone());
     }
-    let (b, n_patches, dim) = x.dims3()?;
-    let grid_size = (n_patches as f64).sqrt() as usize;
-    let new_grid_size = grid_size / merge_size;
-
-    let x_reshaped = x.reshape((b, new_grid_size, merge_size, new_grid_size, merge_size, dim))?;
+    let (b, _, dim) = x.dims3()?;
+    let (rows, cols) = (h / merge_size, w / merge_size);
+    let x_reshaped = x.reshape((b, rows, merge_size, cols, merge_size, dim))?;
     let x_permuted = x_reshaped.permute((0, 1, 3, 2, 4, 5))?;
-    let merged = x_permuted.reshape((b, new_grid_size * new_grid_size, merge_size * merge_size * dim))?;
+    let merged = x_permuted.reshape((b, rows * cols, merge_size * merge_size * dim))?;
     Ok(merged)
 }
 
@@ -1258,59 +1330,48 @@ fn normalize_vision_tensors(
     Ok(normalized)
 }
 
-pub fn load_image(path: &Path, image_size: usize, device: &Device) -> Result<Tensor> {
-    let src = crate::types::MediaSource::Path(path.to_path_buf());
-    load_image_with_norm(&src, image_size, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], device)
+/// Decodes an image file; its format is read from the content.
+pub fn decode_image(source: &crate::types::MediaSource) -> Result<image::DynamicImage> {
+    let decoded = match source {
+        crate::types::MediaSource::Path(p) => image::ImageReader::open(p)
+            .with_context(|| format!("cannot open {}", p.display()))?
+            .with_guessed_format()?
+            .decode(),
+        crate::types::MediaSource::Bytes(b) => {
+            image::ImageReader::new(std::io::Cursor::new(&b[..])).with_guessed_format()?.decode()
+        }
+    };
+    decoded.map_err(|e| anyhow!("image {} could not be decoded: {e}", source.describe()))
 }
 
-pub fn load_image_with_norm(
-    source: &crate::types::MediaSource,
-    image_size: usize,
-    image_mean: [f32; 3],
-    image_std: [f32; 3],
+/// `img` scaled to `width x height` and normalized, as `[1, 3, height, width]`.
+pub fn image_tensor(
+    img: &image::DynamicImage,
+    (width, height): (usize, usize),
+    mean: [f32; 3],
+    std: [f32; 3],
     device: &Device,
 ) -> Result<Tensor> {
-    tracing::info!(
-        "Loading image from {} resized to {} (mean={:?}, std={:?})",
-        source.describe(), image_size, image_mean, image_std
-    );
-
-    let decoded = match source {
-        crate::types::MediaSource::Path(p) => image::ImageReader::open(p)?
-            .with_guessed_format()?
-            .decode(),
-        crate::types::MediaSource::Bytes(b) => image::ImageReader::new(std::io::Cursor::new(&b[..]))
-            .with_guessed_format()?
-            .decode(),
+    let rgb = if (img.width() as usize, img.height() as usize) == (width, height) {
+        img.to_rgb8()
+    } else {
+        img.resize_exact(width as u32, height as u32, image::imageops::FilterType::CatmullRom).to_rgb8()
     };
-    let img = decoded
-        .with_context(|| format!("Failed to decode image {}", source.describe()))?
-        .resize_exact(image_size as u32, image_size as u32, image::imageops::FilterType::CatmullRom);
-
-    let rgb = img.to_rgb8();
-    let mut data = vec![0.0f32; 3 * image_size * image_size];
-    let safe_std = [
-        if image_std[0].abs() > 1e-12 { image_std[0] } else { 1.0 },
-        if image_std[1].abs() > 1e-12 { image_std[1] } else { 1.0 },
-        if image_std[2].abs() > 1e-12 { image_std[2] } else { 1.0 },
-    ];
-
-    for y in 0..image_size {
-        for x in 0..image_size {
-            let pixel = rgb.get_pixel(x as u32, y as u32);
-            let plane = image_size * image_size;
-            data[y * image_size + x] = ((pixel[0] as f32 / 255.0) - image_mean[0]) / safe_std[0];
-            data[plane + y * image_size + x] = ((pixel[1] as f32 / 255.0) - image_mean[1]) / safe_std[1];
-            data[2 * plane + y * image_size + x] = ((pixel[2] as f32 / 255.0) - image_mean[2]) / safe_std[2];
+    let plane = width * height;
+    let mut data = vec![0.0f32; 3 * plane];
+    for (c, out) in data.chunks_exact_mut(plane.max(1)).enumerate() {
+        let std = if std[c].abs() > 1e-12 { std[c] } else { 1.0 };
+        for (o, px) in out.iter_mut().zip(rgb.pixels()) {
+            *o = (px[c] as f32 / 255.0 - mean[c]) / std;
         }
     }
-
-    let t = Tensor::from_vec(data, (1, 3, image_size, image_size), device)?;
-    Ok(t)
+    Ok(Tensor::from_vec(data, (1, 3, height, width), device)?)
 }
 
 fn matmul_3d_2d(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    Ok(lhs.contiguous()?.matmul(&rhs.unsqueeze(0)?.contiguous()?)?)
+    let (b, n, k) = lhs.dims3()?;
+    // A transposed weight is read as it lies, not copied into order first.
+    Ok(lhs.reshape((b * n, k))?.matmul(rhs)?.reshape((b, n, ()))?)
 }
 
 /// `x @ weight`, auto-detecting whether `weight` is stored `[out, in]`
@@ -1388,7 +1449,7 @@ fn add_bias_if_matching(x: Tensor, bias: Option<&Tensor>, what: &str) -> Result<
         );
         return Ok(x);
     }
-    Ok(x.broadcast_add(bias)?)
+    add_bias(&x, bias)
 }
 
 
@@ -1401,10 +1462,10 @@ mod tests {
     fn rope_turns_each_patch_by_its_row_and_column() -> Result<()> {
         let dev = Device::Cpu;
         // Head of 4: one frequency (1.0) per axis, so angles are positions.
-        let t = Tensor::ones((1, 1, 6, 4), DType::F32, &dev)?;
+        let t = Tensor::ones((6, 1, 4), DType::F32, &dev)?;
         let at = |rope: VitRope, patch: usize| -> Result<Vec<f32>> {
             let out = rope.apply(&t, &rope.tables(2, 3, 4, &dev)?)?;
-            Ok(out.i((0, 0, patch))?.to_vec1()?)
+            Ok(out.i((patch, 0))?.to_vec1()?)
         };
         // Patch 5 of a 2x3 grid is row 1, column 2.
         let (r, c) = (1f32, 2f32);
@@ -1416,6 +1477,30 @@ mod tests {
             }
             assert_eq!(at(rope, 0)?, [1.0; 4]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn positions_resample_between_the_corners() -> Result<()> {
+        // A plane: the value at (row, column) of a 4x4 table is 10 row + column.
+        let table: Vec<f32> = (0..16).map(|i| (10 * (i / 4) + i % 4) as f32).collect();
+        let table = Tensor::from_vec(table, (16, 1), &Device::Cpu)?;
+        let got = resample_positions(&table, 7, 3)?.flatten_all()?.to_vec1::<f32>()?;
+        for (i, v) in got.iter().enumerate() {
+            let want = 10.0 * (i / 3) as f32 * 0.5 + (i % 3) as f32 * 1.5;
+            assert!((v - want).abs() < 1e-4, "{i}: {v} vs {want}");
+        }
+        assert_eq!(resample_positions(&table, 4, 4)?.to_vec2::<f32>()?, table.to_vec2::<f32>()?);
+        assert_eq!(resample_positions(&table, 1, 1)?.to_vec2::<f32>()?, [[0.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn merging_joins_neighbours_of_a_wide_grid() -> Result<()> {
+        // 2 rows, 6 columns: the first square is patches 0, 1, 6 and 7.
+        let x = Tensor::arange(0f32, 12.0, &Device::Cpu)?.reshape((1, 12, 1))?;
+        let got = spatial_merge(&x, (2, 6), 2)?.squeeze(0)?.to_vec2::<f32>()?;
+        assert_eq!(got, [[0., 1., 6., 7.], [2., 3., 8., 9.], [4., 5., 10., 11.]]);
         Ok(())
     }
 

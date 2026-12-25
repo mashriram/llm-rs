@@ -5,7 +5,7 @@
 //!   cargo run --release --example dump_vision -- <mmproj.gguf> <image> <out_prefix>
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
-use llm_core::backends::vision::{load_image_with_norm, VisionEncoder};
+use llm_core::backends::vision::{decode_image, image_tensor, VisionEncoder};
 use llm_core::types::MediaSource;
 use std::io::Write;
 
@@ -28,7 +28,12 @@ fn main() -> Result<()> {
     let dev = Device::Cpu;
     let enc = VisionEncoder::load(std::path::Path::new(mmproj), &dev)?;
     let src = MediaSource::Path(image.into());
-    let px = load_image_with_norm(&src, enc.image_size, enc.image_mean, enc.image_std, &dev)?;
+    let img = decode_image(&src)?;
+    let size = match enc.native {
+        Some(native) => native.target(img.width() as usize, img.height() as usize),
+        None => (enc.image_size, enc.image_size),
+    };
+    let px = image_tensor(&img, size, enc.image_mean, enc.image_std, &dev)?;
     dump(&format!("{out}.pixels.f32"), &px)?;
     let emb = enc.encode(&px)?;
     dump(&format!("{out}.embeds.f32"), &emb)?;
