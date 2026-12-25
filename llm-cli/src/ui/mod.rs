@@ -10,6 +10,7 @@
 //! It starts programs, so it listens on this machine only and refuses
 //! requests other web sites could make a browser send (see `guard`).
 
+mod mcp;
 mod store;
 
 use std::collections::VecDeque;
@@ -31,7 +32,8 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
-use store::Store;
+use mcp::Tools;
+use store::{Message, Store};
 
 const HUB: &str = "https://huggingface.co";
 const LOG_LINES: usize = 200;
@@ -61,6 +63,7 @@ pub struct Ui {
     server: Mutex<Option<Running>>,
     jobs: Mutex<Vec<Job>>,
     store: Mutex<Store>,
+    tools: Tools,
 }
 
 type Shared = Arc<Ui>;
@@ -390,17 +393,11 @@ async fn chat(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>) -> Answer {
     Ok(Json(json!(ui.store.lock().messages(id)?)))
 }
 
-#[derive(Deserialize)]
-struct NewMessage {
-    role: String,
-    content: String,
-}
-
-async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(m): Json<NewMessage>) -> Answer {
-    if !matches!(m.role.as_str(), "user" | "assistant" | "system") {
+async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(m): Json<Message>) -> Answer {
+    if !matches!(m.role.as_str(), "user" | "assistant" | "system" | "tool") {
         return Err(refuse("unknown role"));
     }
-    if !ui.store.lock().add(id, &m.role, &m.content)? {
+    if !ui.store.lock().add(id, &m)? {
         return Err(Failure(StatusCode::NOT_FOUND, "no such chat".into()));
     }
     Ok(Json(json!({})))
@@ -409,6 +406,58 @@ async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(m
 async fn delete_chat(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>) -> Answer {
     ui.store.lock().delete(id)?;
     Ok(Json(json!({})))
+}
+
+async fn tools(State(ui): State<Shared>) -> Answer {
+    Ok(Json(ui.tools.view()?))
+}
+
+/// A mistake in what the user asked for, not a fault here.
+fn told(r: Result<()>) -> Answer {
+    r.map(|()| Json(json!({}))).map_err(|e| refuse(format!("{e:#}")))
+}
+
+#[derive(Deserialize)]
+struct AddTool {
+    id: String,
+    folder: Option<String>,
+}
+
+async fn add_tool(State(ui): State<Shared>, Json(a): Json<AddTool>) -> Answer {
+    told(ui.tools.add(&a.id, a.folder.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct SetTool {
+    name: String,
+    /// Absent: remove it.
+    on: Option<bool>,
+}
+
+async fn set_tool(State(ui): State<Shared>, Json(s): Json<SetTool>) -> Answer {
+    told(ui.tools.set(&s.name, s.on))
+}
+
+#[derive(Deserialize)]
+struct ToolConfig {
+    text: String,
+}
+
+async fn tool_config(State(ui): State<Shared>, Json(c): Json<ToolConfig>) -> Answer {
+    told(ui.tools.replace(&c.text))
+}
+
+#[derive(Deserialize)]
+struct CallTool {
+    server: String,
+    tool: String,
+    arguments: Value,
+}
+
+async fn call_tool(State(ui): State<Shared>, Json(c): Json<CallTool>) -> Answer {
+    // A failure is an answer too: the model reads it and can try again.
+    let (text, failed) = ui.tools.call(&c.server, &c.tool, c.arguments).await.unwrap_or_else(|e| (format!("{e:#}"), true));
+    Ok(Json(json!({ "text": text, "failed": failed })))
 }
 
 /// Lets through what this page itself sends. The host must be this machine by
@@ -431,15 +480,21 @@ async fn guard(req: Request, next: axum::middleware::Next) -> Response {
     }
 }
 
-/// The page and its API, over models in `dirs` and chats in the file `chats`.
+/// The page and its API, over models in `dirs` and chats in the file
+/// `chats_file`, next to `mcp.json` with the tools.
 pub fn router(dirs: Vec<PathBuf>, chats_file: &Path) -> Result<Router> {
+    let http = reqwest::Client::new();
     let ui = Arc::new(Ui {
         dirs,
-        http: reqwest::Client::new(),
+        tools: Tools::new(chats_file.with_file_name("mcp.json"), http.clone()),
+        http,
         server: Mutex::new(None),
         jobs: Mutex::new(Vec::new()),
         store: Mutex::new(Store::open(chats_file)?),
     });
+    if let Err(e) = ui.tools.sync() {
+        println!("Tools are off: {e:#}");
+    }
     Ok(Router::new()
         .route("/", get(|| async { Html(include_str!("page.html")) }))
         .route("/api/state", get(state))
@@ -451,6 +506,11 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path) -> Result<Router> {
         .route("/api/stop", post(stop))
         .route("/api/chats", get(chats).post(new_chat))
         .route("/api/chats/{id}", get(chat).post(add_message).delete(delete_chat))
+        .route("/api/tools", get(tools))
+        .route("/api/tools/add", post(add_tool))
+        .route("/api/tools/set", post(set_tool))
+        .route("/api/tools/config", post(tool_config))
+        .route("/api/tools/call", post(call_tool))
         .route("/v1/{*path}", get(forward).post(forward))
         .route("/metrics", get(forward))
         .route("/dashboard", get(forward))
@@ -471,7 +531,8 @@ pub struct UiArgs {
     #[arg(short, long, default_value_t = 8090)]
     pub port: u16,
 
-    /// SQLite file chats are kept in (default: the user's data folder).
+    /// SQLite file chats are kept in, next to `mcp.json` with the tools
+    /// (default: the user's data folder).
     #[arg(long)]
     pub chats: Option<PathBuf>,
 

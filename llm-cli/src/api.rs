@@ -195,6 +195,8 @@ pub struct ModelObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub capabilities: Capabilities,
+    /// Tokens one conversation can hold; 0 if unknown.
+    pub max_model_len: usize,
 }
 
 /// What the model's chat template supports.

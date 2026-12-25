@@ -248,6 +248,7 @@ pub async fn models(
         owned_by: "llm-rs".to_string(),
         parent: None,
         capabilities,
+        max_model_len: state.meta.max_seq_len,
     }];
     data.extend(state.engine.adapter_names().into_iter().map(|id| ModelObject {
         id,
@@ -256,6 +257,7 @@ pub async fn models(
         owned_by: "llm-rs".to_string(),
         parent: Some(state.model_name.clone()),
         capabilities,
+        max_model_len: state.meta.max_seq_len,
     }));
     Json(ModelsResponse { object: "list".to_string(), data })
 }
