@@ -145,6 +145,30 @@ pub fn release_freed_memory() {
     }
 }
 
+/// Returns the memory of dropped tensors to the device. CUDA frees into a
+/// pool that lets go of a block only when nothing in it is in use: call this
+/// right after dropping something large, before the next allocation moves in.
+pub fn release_device_memory(device: &Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(d) = device {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        device.synchronize()?;
+        let stream = d.cuda_stream();
+        let context = stream.context();
+        context.bind_to_thread()?;
+        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+        // SAFETY: the context is current and its device valid; `pool` is
+        // written before it is read, and trimming only releases memory that
+        // no allocation uses.
+        unsafe {
+            sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device()).result()?;
+            sys::cuMemPoolTrimTo(pool, 0).result()?;
+        }
+    }
+    let _ = device;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -137,6 +137,10 @@ impl CandleBackend {
                 }
             } else {
                 println!("Eagerly caching quantized weights and dequantizing embedding/norm weights...");
+                let multiplied: std::collections::HashSet<String> = self.graph.iter().flat_map(|g| &g.ops).filter_map(|op| match op {
+                    Operator::MatMul { weight, .. } => Some(weight.clone()),
+                    _ => None,
+                }).collect();
                 let mut local_deq = HashMap::new();
                 let mut local_qmatmul = HashMap::new();
                 
@@ -167,6 +171,19 @@ impl CandleBackend {
                             });
                             match deq_res {
                                 Ok(t) => {
+                                    // Looked-up rows go to the compute dtype
+                                    // anyway; a table kept in F32 would take
+                                    // more device memory than the layers of a
+                                    // small model. One that is multiplied too
+                                    // gets its dtype in `densify_unquantized_matmuls`.
+                                    let t = if is_embedding && !multiplied.contains(&name) && !t.device().is_cpu() {
+                                        let half = t.to_dtype(self.compute_dtype)?;
+                                        drop(t);
+                                        llm_kernel::weight_view::release_device_memory(&self.device)?;
+                                        half
+                                    } else {
+                                        t
+                                    };
                                     local_deq.insert(name.clone(), t);
                                 }
                                 Err(e) => {

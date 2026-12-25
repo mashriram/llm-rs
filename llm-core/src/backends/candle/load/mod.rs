@@ -80,6 +80,8 @@ impl CandleBackend {
 
         self.prepare_quantized_weights()?;
         self.merge_sibling_matmuls()?;
+        // Before the KV cache and activations are allocated in between.
+        llm_kernel::weight_view::release_device_memory(&self.device)?;
         self.plan_execution()?;
         self.attach_media_encoders(path, &mut meta)?;
         self.meta = Some(meta.clone());

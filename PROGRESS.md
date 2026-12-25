@@ -1,5 +1,21 @@
 # Progress
 
+## Memory and start-up (2026-12-25)
+
+- GGUF weights are read in place from the mapped file; safetensors layers are
+  decoded a few at a time on several threads. Same tokens as before on seven
+  safetensors models and eight model families.
+- Qwen3.5-4B load, before -> now: FP8 38.0 -> 7.1 s, AWQ 21.9 -> 7.6 s, GPTQ
+  17.0 -> 6.7 s, W4A16 11.2 -> 4.5 s.
+- Embedding tables used only for lookups are kept in the compute dtype instead
+  of F32, and memory freed during a load goes back to the device at once:
+  0.2-1.3 GB less VRAM on seven of eight GGUF models, MoE unchanged.
+- Open: VRAM is still above llama.cpp on every model (look rows up in the
+  quantized table next); three 4B safetensors loads are over 5 s; the vision
+  encoder probe fails on Qwen3.5-4B safetensors; W4A16/AWQ group kernel is
+  slower than Q4_0 blocks for one request in state-space layers; soak test
+  and truncated-GGUF load tests.
+
 ## Full comparison against llama.cpp and vLLM, 2026-12-25
 
 All tables in README's head-to-head section were measured again on commit
