@@ -1,0 +1,28 @@
+# Builds the .deb, .rpm and Arch packages (https://nfpm.goreleaser.com).
+name: llm-rs
+arch: ${PKG_ARCH}
+version: ${VERSION}
+version_schema: none
+release: 1
+section: science
+maintainer: llm-rs developers <noreply@github.com>
+description: |
+  Runs large language models on this computer.
+  Command line, OpenAI-compatible server and a local web page.
+homepage: https://github.com/mashriram/llm-rs
+license: MIT
+contents:
+  - src: dist/llm
+    dst: /usr/bin/llm
+    file_info: { mode: 0755 }
+  - src: LICENSE
+    dst: /usr/share/doc/llm-rs/LICENSE
+  - src: README.md
+    dst: /usr/share/doc/llm-rs/README.md
+overrides:
+  deb:
+    depends: [ca-certificates, libc6, libgcc-s1, libstdc++6]
+  rpm:
+    depends: [ca-certificates, glibc, libgcc_s.so.1()(64bit), libstdc++.so.6()(64bit)]
+  archlinux:
+    depends: [ca-certificates, glibc, gcc-libs]

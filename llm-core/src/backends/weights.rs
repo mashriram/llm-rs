@@ -48,6 +48,10 @@ impl ExecContext {
     pub fn remove(&mut self, name: &str) {
         self.activations.remove(name);
     }
+
+    pub fn activations_mut(&mut self) -> &mut HashMap<String, Tensor> {
+        &mut self.activations
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -66,6 +70,8 @@ pub(crate) struct WeightStore<'a> {
     pub deq_cache: &'a parking_lot::Mutex<HashMap<String, Tensor>>,
     /// Still-quantized GGUF projection weights; lazily dequantized via qmatmul.
     pub quantized_weights: &'a HashMap<String, candle_core::quantized::QTensor>,
+    /// Embedding tables still in their mapped file.
+    pub host_tables: &'a HashMap<String, crate::loader::gguf_map::HostTable>,
     /// Running byte count of GPU-cached tensors.
     pub gpu_cache_bytes: &'a std::sync::atomic::AtomicU64,
     /// Maximum bytes to keep in GPU dequant cache.
@@ -106,6 +112,18 @@ impl<'a> WeightStore<'a> {
                 return Ok(t.clone());
             }
         }
+        // A lookup reads single rows of a mapped table; anything else needs
+        // all of it.
+        let whole_table = |n: &str| -> Result<Option<Tensor>> {
+            let Some(table) = self.host_tables.get(n) else { return Ok(None) };
+            let t = table.to_qtensor()?.dequantize(&Device::Cpu)?;
+            self.deq_cache.lock().insert(n.to_string(), t.clone());
+            Ok(Some(t))
+        };
+        if let Some(t) = whole_table(name)? {
+            local_cache.insert(name.to_string(), t.clone());
+            return Ok(t);
+        }
         // 4. On-demand dequantization of remaining QTensors
         if let Some(qt) = self.quantized_weights.get(name) {
             let tensor_bytes = qt.shape().elem_count() as u64 * 4; // f32 = 4 bytes
@@ -140,21 +158,27 @@ impl<'a> WeightStore<'a> {
                 Ok(t)
             }
         }
-        // 5. Tied-embedding fallback: lm_head.weight → model.embed_tokens.weight
-        else if name == "lm_head.weight" {
-            let embed = "model.embed_tokens.weight";
-            if let Some(t) = self.weights.get(embed) {
-                let t = t.to_device(self.device)?;
-                local_cache.insert(name.to_string(), t.clone());
-                return Ok(t);
+        // 5. Tied-embedding & embedding alias fallback (exact match only — no
+        // fuzzy substring matching, which risks silently substituting the
+        // wrong tensor for architectures with similarly-named norm/proj weights).
+        else if name == "lm_head.weight" || name == "model.embed_tokens.weight" || name == "token_embd.weight" {
+            for candidate in &["token_embd.weight", "model.embed_tokens.weight", "lm_head.weight", "output.weight"] {
+                if let Some(t) = self.weights.get(*candidate) {
+                    let t = t.to_device(self.device)?;
+                    local_cache.insert(name.to_string(), t.clone());
+                    return Ok(t);
+                }
+                let cached = self.deq_cache.lock().get(*candidate).cloned();
+                if let Some(t) = match cached {
+                    Some(t) => Some(t),
+                    None => whole_table(candidate)?,
+                } {
+                    let t = t.to_device(self.device)?;
+                    local_cache.insert(name.to_string(), t.clone());
+                    return Ok(t);
+                }
             }
-            let cache = self.deq_cache.lock();
-            if let Some(t) = cache.get(embed) {
-                let t = t.to_device(self.device)?;
-                local_cache.insert(name.to_string(), t.clone());
-                return Ok(t);
-            }
-            Err(anyhow!("Weight '{}' not found (tried tied-embedding alias '{}')", name, embed))
+            Err(anyhow!("Weight '{}' not found (tried embedding aliases 'token_embd.weight', 'model.embed_tokens.weight', 'lm_head.weight')", name))
         } else {
             Err(anyhow!("Weight '{}' not found", name))
         }
@@ -202,6 +226,18 @@ pub(crate) fn meta_f32(metadata: &GgufMeta, key: &str) -> Option<f32> {
         }),
         _ => None,
     }
+}
+
+/// A whole array of non-negative integers.
+pub(crate) fn meta_usizes(metadata: &GgufMeta, key: &str) -> Option<Vec<usize>> {
+    let Some(GgufValue::Array(arr)) = metadata.get(key) else { return None };
+    arr.iter().map(|v| match v {
+        GgufValue::U32(v) => Some(*v as usize),
+        GgufValue::I32(v) => usize::try_from(*v).ok(),
+        GgufValue::U64(v) => usize::try_from(*v).ok(),
+        GgufValue::I64(v) => usize::try_from(*v).ok(),
+        _ => None,
+    }).collect()
 }
 
 /// Find the full key in `metadata` that ends with `.suffix` or equals `suffix`.

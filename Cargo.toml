@@ -7,39 +7,56 @@ members = [
     "llm-cluster",
     "llm-ffi",
     "llm-tests",
+    "llm-py",
 ]
 resolver = "2"
 
 [workspace.dependencies]
-cubecl = { version = "0.6" }
-cubecl-cuda = "0.6"
-cubecl-wgpu = "0.6"
-candle-core = { version = "0.9" }
-candle-nn = "0.9"
-safetensors = "0.5"
+wgpu = "25"
+bytemuck = { version = "1", features = ["derive"] }
+candle-core = { version = "0.11" }
+candle-nn = "0.11"
+# CUDA-only (requires nvcc at build time - see llm-core/Cargo.toml's `cuda`
+# feature, which marks this `dep:` optional so non-CUDA builds never touch
+# it). Provides the fused, batched, paged-KV-cache attention kernel that
+# replaces PagedAttention's per-sequence host loop - see candle.rs's
+# `flash_paged` module for why that loop is the real concurrency-scaling
+# bottleneck (confirmed via LLM_PROFILE_STEP=1, PROGRESS.md "Phase 3").
+candle-flash-attn = "0.11"
+safetensors = "0.8"
 memmap2 = "0.9"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-axum = { version = "0.7", features = ["tokio"] }
-crossbeam = "0.8"
-crossbeam-channel = "0.5"
-dashmap = "6"
+axum = { version = "0.8", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokenizers = "0.20"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = "0.23"
 anyhow = "1"
-thiserror = "1"
+thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rand = "0.8"
-half = "2.4"
+rand = "0.10"
+half = "2.7"
 clap = { version = "4", features = ["derive"] }
-sysinfo = "0.29"
+sysinfo = "0.40"
 tower = { version = "0.5", features = ["util"] }
-http = "1.1"
-image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
-minijinja = { version = "2", features = ["loader"] }
-minijinja-contrib = { version = "2", features = ["pycompat"] }
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "isomp4"] }
-parking_lot = "0.12"
+http = "1.5"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Tool lists keep the key order clients send, as Hugging Face renders them.
+minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "isomp4", "pcm"] }
+parking_lot = "0.13"
+tower-http = { version = "0.7", features = ["limit"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "rustls"] }
+futures-util = "0.3"
+
+[profile.release]
+# Inference-engine-appropriate release settings. Deliberately keep
+# panic = "unwind" (the default): llm-ffi's extern "C" boundary relies on
+# std::panic::catch_unwind to avoid UB from unwinding across the FFI
+# boundary, which requires unwind panics to be available.
+lto = "thin"
+codegen-units = 1
+opt-level = 3
 

@@ -15,7 +15,7 @@
 use std::process::Command;
 use std::sync::OnceLock;
 use tracing::{info, warn};
-use sysinfo::{System, SystemExt};
+use sysinfo::System;
 
 // ---------------------------------------------------------------------------
 // BackendChoice
@@ -25,6 +25,7 @@ use sysinfo::{System, SystemExt};
 pub enum BackendChoice {
     Cuda,
     Metal,
+    Vulkan,
     Cpu,
 }
 
@@ -103,11 +104,24 @@ impl HardwareProfile {
     }
 
     fn detect() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        // Only memory and the CPU list: a full refresh also walks every process
+        // of the machine, which takes longer than reading a small model.
+        // A hardware-detection failure is a loud, clear error here
+        // (no silent fallback to guessed values), not a panic-free default.
+        let mut sys = System::new()
+            .expect("sysinfo: failed to detect system hardware (RAM/CPU) - cannot proceed without basic hardware info");
+        sys.refresh_memory();
+        sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
 
         let system_ram_total_bytes = sys.total_memory();
-        let system_ram_free_bytes = sys.free_memory();
+        // `free_memory()` (Linux's MemFree) excludes reclaimable page cache/
+        // buffers, which can read as only a few hundred MB on a long-running
+        // box with a warm cache even with tens of GB practically available -
+        // a real, confirmed bug: it made the OOM guard below reject loads
+        // that would have fit. `available_memory()` (Linux's MemAvailable)
+        // is the kernel's own estimate of what a new allocation can actually
+        // get, which is what this guard needs.
+        let system_ram_free_bytes = sys.available_memory();
         let cpu_cores = sys.cpus().len();
         let simd = CpuSimdCaps::detect();
         simd.log();
@@ -140,7 +154,7 @@ impl HardwareProfile {
                     "CUDA is available but nvidia-smi query and CUDA driver API both failed. \
                      Cannot determine free VRAM safely. Falling back to CPU. Set LLM_FORCE_CUDA=1 to override (risk: OOM)."
                 );
-                if std::env::var("LLM_FORCE_CUDA").is_ok() {
+                if !matches!(std::env::var("LLM_FORCE_CUDA").as_deref(), Err(_) | Ok("") | Ok("0") | Ok("false")) {
                     // User explicitly opts in; assume conservative 4 GB.
                     gpu_vram_total_bytes = Some(4 * 1024 * 1024 * 1024);
                     gpu_vram_free_bytes = Some(3 * 1024 * 1024 * 1024);
@@ -157,6 +171,9 @@ impl HardwareProfile {
                 total as f64 / 1024.0 / 1024.0,
                 free as f64 / 1024.0 / 1024.0
             );
+        } else if let Some(vk) = llm_kernel::VulkanContext::detect_adapter() {
+            backend = BackendChoice::Vulkan;
+            info!("GPU: {} ({}, vendor 0x{:04x}) via Vulkan/WGSL", vk.name, vk.backend, vk.vendor);
         } else {
             info!("Running on CPU.");
         }
@@ -178,14 +195,59 @@ impl HardwareProfile {
     /// long sequences. On CUDA, checks free VRAM. On CPU, checks free RAM and
     /// refuses to load if the model would OOM (clean error > OS kill).
     pub fn choose_device(&self, estimated_bytes: u64) -> Result<BackendChoice, String> {
+        if !matches!(std::env::var("LLM_FORCE_CPU").as_deref(), Err(_) | Ok("") | Ok("0") | Ok("false")) {
+            info!("LLM_FORCE_CPU is set → forcing CPU execution.");
+            return Ok(BackendChoice::Cpu);
+        }
+
+        if !matches!(std::env::var("LLM_FORCE_VULKAN").as_deref(), Err(_) | Ok("") | Ok("0") | Ok("false")) {
+            if let Some(vk) = llm_kernel::VulkanContext::detect_adapter() {
+                info!("LLM_FORCE_VULKAN is set → forcing Vulkan GPU ({}).", vk.name);
+                return Ok(BackendChoice::Vulkan);
+            }
+            warn!("LLM_FORCE_VULKAN is set but no Vulkan adapter was detected (was llm-rs built with --features vulkan?).");
+        }
+
         // 15% headroom for KV cache growth and fragmentation.
         let required = (estimated_bytes as f64 * 1.15) as u64;
 
+        let force_cuda = !matches!(
+            std::env::var("LLM_FORCE_CUDA").as_deref(),
+            Err(_) | Ok("") | Ok("0") | Ok("false")
+        );
+
         if self.backend == BackendChoice::Cuda || self.backend == BackendChoice::Metal {
             if let Some(free_bytes) = self.gpu_vram_free_bytes {
-                if required < free_bytes {
-                    info!(
-                        "Model: {:.2} MB (with 15% headroom: {:.2} MB). Free VRAM/Unified Memory: {:.2} MB. → {:?}.",
+                if required < free_bytes || (force_cuda && self.backend == BackendChoice::Cuda) {
+                    if required >= free_bytes {
+                        warn!(
+                            "Model: {:.2} MB (with 15% headroom: {:.2} MB) exceeds free VRAM ({:.2} MB), \
+                             but LLM_FORCE_CUDA is set → using hybrid GPU + host layer streaming.",
+                            mb(estimated_bytes), mb(required), mb(free_bytes)
+                        );
+                    } else {
+                        info!(
+                            "Model: {:.2} MB (with 15% headroom: {:.2} MB). Free VRAM/Unified Memory: {:.2} MB. → {:?}.",
+                            mb(estimated_bytes), mb(required), mb(free_bytes), self.backend
+                        );
+                    }
+                    return Ok(self.backend);
+                }
+                // Larger than VRAM: still run on the accelerator and keep the
+                // overflow in host RAM (weight placement fills VRAM first, in
+                // execution order) - partial offload beats CPU-only. Only when
+                // host RAM can't hold the overflow either do we fall through.
+                // Apple Silicon's GPU memory IS host RAM: there is no separate
+                // pool to spill into, so a model that overflows it can't be
+                // partially offloaded.
+                let separate_host_pool = self.backend != BackendChoice::Metal;
+                if separate_host_pool
+                    && required.saturating_sub(free_bytes) < self.system_ram_free_bytes
+                    && !matches!(std::env::var("LLM_NO_OFFLOAD").as_deref(), Ok("1") | Ok("true"))
+                {
+                    warn!(
+                        "Model: {:.2} MB (with 15% headroom: {:.2} MB) exceeds free VRAM ({:.2} MB) → {:?} with \
+                         the overflow in host RAM (set LLM_NO_OFFLOAD=1 for CPU-only).",
                         mb(estimated_bytes), mb(required), mb(free_bytes), self.backend
                     );
                     return Ok(self.backend);
@@ -206,7 +268,23 @@ impl HardwareProfile {
             ));
         }
 
+        if self.backend == BackendChoice::Vulkan {
+            return Ok(BackendChoice::Vulkan);
+        }
+
         Ok(BackendChoice::Cpu)
+    }
+
+    /// Resolve a `candle_core::Device` using the hardware-aware memory budget
+    /// across CUDA, Metal (Apple Silicon), and CPU (x86 AVX2/AVX-512, ARM64 NEON).
+    pub fn choose_candle_device(&self, estimated_bytes: u64) -> Result<candle_core::Device, String> {
+        match self.choose_device(estimated_bytes)? {
+            BackendChoice::Cuda => crate::backends::cuda_graph::open_cuda(0)
+                .map_err(|e| format!("CUDA device 0 init failed: {e}")),
+            BackendChoice::Metal => candle_core::Device::new_metal(0)
+                .map_err(|e| format!("Metal device 0 init failed: {e}")),
+            BackendChoice::Vulkan | BackendChoice::Cpu => Ok(candle_core::Device::Cpu),
+        }
     }
 }
 
@@ -221,14 +299,18 @@ fn query_nvidia_smi() -> Option<(u64, u64)> {
         .output()
         .ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().next()?;
-    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-    if parts.len() != 2 {
-        return None;
+    let mut best: Option<(u64, u64)> = None;
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() == 2 {
+            if let (Ok(total), Ok(free)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                if best.map(|(_, best_free)| free > best_free).unwrap_or(true) {
+                    best = Some((total, free));
+                }
+            }
+        }
     }
-    let total = parts[0].parse::<u64>().ok()?;
-    let free = parts[1].parse::<u64>().ok()?;
-    Some((total, free))
+    best
 }
 
 fn mb(bytes: u64) -> f64 {
@@ -250,6 +332,32 @@ fn query_cuda_driver() -> Option<(u64, u64)> {
     None
 }
 
+/// Free memory on `device` right now, if it can be measured: CUDA (driver,
+/// on the device's own context), Metal (recommended working set minus what
+/// is allocated - unified memory), CPU (Linux `MemAvailable`).
+pub fn device_free_bytes(device: &candle_core::Device) -> Option<u64> {
+    match device {
+        #[cfg(feature = "cuda")]
+        candle_core::Device::Cuda(cd) => {
+            use candle_core::cuda_backend::cudarc::driver::result::mem_get_info;
+            cd.cuda_stream().context().bind_to_thread().ok()?;
+            mem_get_info().ok().map(|(free, _)| free as u64)
+        }
+        candle_core::Device::Cpu => linux_mem_available(),
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        candle_core::Device::Metal(_) => query_metal_vram().map(|(_, free)| free),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+fn linux_mem_available() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn query_metal_vram() -> Option<(u64, u64)> {
     if candle_core::Device::new_metal(0).is_ok() {
@@ -269,4 +377,38 @@ fn query_metal_vram() -> Option<(u64, u64)> {
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 fn query_metal_vram() -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    fn profile(backend: BackendChoice, vram_free: u64, ram_free: u64) -> HardwareProfile {
+        HardwareProfile {
+            gpu_vram_total_bytes: Some(vram_free),
+            gpu_vram_free_bytes: Some(vram_free),
+            system_ram_total_bytes: ram_free,
+            system_ram_free_bytes: ram_free,
+            cpu_cores: 8,
+            backend,
+            simd: CpuSimdCaps::detect(),
+        }
+    }
+
+    #[test]
+    fn discrete_gpu_offloads_overflow_to_host_ram() {
+        let p = profile(BackendChoice::Cuda, 8 * GB, 64 * GB);
+        assert_eq!(p.choose_device(10 * GB), Ok(BackendChoice::Cuda));
+    }
+
+    #[test]
+    fn unified_memory_is_not_counted_twice() {
+        // Metal's "VRAM" is the same RAM: 10 GB does not fit 8 GB free by
+        // spilling into the (same) 64 GB, so the accelerator is not chosen.
+        let p = profile(BackendChoice::Metal, 8 * GB, 64 * GB);
+        assert_ne!(p.choose_device(10 * GB), Ok(BackendChoice::Metal));
+        assert_eq!(p.choose_device(4 * GB), Ok(BackendChoice::Metal));
+    }
 }

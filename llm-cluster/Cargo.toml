@@ -5,9 +5,7 @@ edition = "2021"
 
 [dependencies]
 llm-core = { path = "../llm-core" }
-llm-scheduler = { path = "../llm-scheduler" }
 tokio = { workspace = true }
-axum = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }

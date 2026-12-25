@@ -10,7 +10,7 @@
 
 use llm_core::types::{
     ModelMeta, WeightDtype, SampleParams, KvCacheConfig, KvDtype,
-    TokenId, BatchInput, BatchOutput, InferRequest,
+    TokenId, BatchInput, BatchOutput,
 };
 
 use llm_core::conv_template::Conversation;
@@ -18,13 +18,11 @@ use llm_core::backend::LlmBackend;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::metadata::parse_metadata;
 use llm_core::sampler;
-use llm_scheduler::prefix_cache::PrefixCache;
 use llm_scheduler::engine::ServingEngine;
 use llm_cluster::tensor_parallel::{shard_col_parallel, shard_row_parallel};
 use candle_core::{Tensor, Device};
 use std::sync::Arc;
 use anyhow::Result;
-use http_body_util::BodyExt;
 
 // ============================================================================
 // TEST INFRASTRUCTURE
@@ -50,6 +48,24 @@ fn assert_slice_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
             label, i, a, e, (a - e).abs()
         );
     }
+}
+
+fn load_test_tokenizer() -> Arc<LlmTokenizer> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let candidates = [
+        manifest_dir.parent().unwrap().join("qwen2.5-0.5b/tokenizer.json"),
+        manifest_dir.parent().unwrap().join("smollm3_tokenizer.json"),
+        manifest_dir.parent().unwrap().parent().unwrap().join("smollm3_tokenizer.json"),
+        manifest_dir.parent().unwrap().join("gemma4_tokenizer.json"),
+        manifest_dir.parent().unwrap().parent().unwrap().join("gemma4_tokenizer.json"),
+    ];
+    let tokenizer_inst = candidates.iter().find_map(|path| {
+        LlmTokenizer::from_file(path).ok()
+    }).unwrap_or_else(|| {
+        let fallback_json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"BPE","dropout":null,"unk_token":"<unk>","continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"vocab":{"<unk>":0,"<s>":1,"</s>":2},"merges":[]}}"#;
+        LlmTokenizer::from_str(fallback_json).expect("valid fallback tokenizer")
+    });
+    Arc::new(tokenizer_inst)
 }
 
 // ============================================================================
@@ -94,6 +110,9 @@ impl DummyBackend {
                 audio_block_count: None,
                 audio_embedding_length: None,
                 audio_num_mel_bins: None,
+                image_sizing: None,
+                audio_token_count: None,
+                audio_tokens_follow_length: false,
                 shared_kv_layers: None,
                 sliding_window_pattern: None,
                 sliding_window: None,
@@ -104,9 +123,16 @@ impl DummyBackend {
                 is_gemma: false,
                 ple_dim: None,
                 embed_scale: None,
+        residual_scale: None,
+        attention_scale: None,
+        logit_scale: None,
+        num_experts_per_tok: None,
+        norm_topk_prob: true,
                 arch: "dummy".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                add_bos_token: false,
+                bos_token_id: None,
             },
             call_count: std::sync::atomic::AtomicU32::new(0),
         }
@@ -206,7 +232,8 @@ fn write_dummy_config(path: &std::path::Path, vocab_size: usize, n_layers: usize
         "intermediate_size": 11008,
         "max_position_embeddings": 2048,
         "rope_theta": 10000.0,
-        "torch_dtype": "float16"
+        "torch_dtype": "float16",
+        "hidden_act": "silu"
     }}"#);
     std::fs::write(path, json).unwrap();
 }
@@ -490,6 +517,9 @@ fn test_weight_dtype_q4k_matches_variant() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_sizing: None,
+        audio_token_count: None,
+        audio_tokens_follow_length: false,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -500,9 +530,16 @@ fn test_weight_dtype_q4k_matches_variant() {
         is_gemma: false,
         ple_dim: None,
         embed_scale: None,
+        residual_scale: None,
+        attention_scale: None,
+        logit_scale: None,
+        num_experts_per_tok: None,
+        norm_topk_prob: true,
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::Q4_K));
     // Must NOT match F16
@@ -535,6 +572,9 @@ fn test_weight_dtype_f16_matches_variant() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_sizing: None,
+        audio_token_count: None,
+        audio_tokens_follow_length: false,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -545,9 +585,16 @@ fn test_weight_dtype_f16_matches_variant() {
         is_gemma: false,
         ple_dim: None,
         embed_scale: None,
+        residual_scale: None,
+        attention_scale: None,
+        logit_scale: None,
+        num_experts_per_tok: None,
+        norm_topk_prob: true,
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::F16));
     assert!(!matches!(meta.weight_dtype, WeightDtype::Q8_0));
@@ -619,7 +666,7 @@ fn test_q8_block_parse_scale_is_f16() {
     block[1] = bytes[1];
     for i in 0..32usize { block[2 + i] = i as u8; }
 
-    let (parsed_scale, _) = llm_core::quantization::parse_q8_0_block(&block);
+    let (parsed_scale, _) = llm_core::quantization::parse_q8_0_block(&block).unwrap();
     assert_close(parsed_scale, 0.5f32, 1e-3, "q8 block scale (f16 precision)");
 }
 
@@ -837,6 +884,11 @@ fn test_backend_forward_pass_returns_one_token_per_sequence() {
         cu_seqlens: vec![0, 1, 2, 3],
         block_tables: vec![vec![], vec![], vec![]],
         is_prefill: vec![true, true, true],
+        media: Vec::new(),
+        need_logits: Vec::new(),
+        sampling: Vec::new(),
+        penalty_tokens: Vec::new(),
+        adapters: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.next_tokens.len(), 3, "one output token per sequence");
@@ -853,6 +905,11 @@ fn test_backend_forward_pass_seq_ids_match_output() {
         cu_seqlens: vec![0, 1, 2],
         block_tables: vec![vec![], vec![]],
         is_prefill: vec![false, false],
+        media: Vec::new(),
+        need_logits: Vec::new(),
+        sampling: Vec::new(),
+        penalty_tokens: Vec::new(),
+        adapters: Vec::new(),
     };
     let output = backend.forward_pass(&batch).unwrap();
     assert_eq!(output.seq_ids, seq_ids, "output seq_ids must match input seq_ids");
@@ -868,6 +925,11 @@ fn test_backend_forward_pass_called_correct_number_of_times() {
             cu_seqlens: vec![0, 1],
             block_tables: vec![vec![]],
             is_prefill: vec![false],
+            media: Vec::new(),
+            need_logits: Vec::new(),
+            sampling: Vec::new(),
+            penalty_tokens: Vec::new(),
+            adapters: Vec::new(),
         };
         backend.forward_pass(&batch).unwrap();
     }
@@ -887,72 +949,6 @@ fn test_backend_kv_cache_config_block_size_is_power_of_two() {
     let backend = DummyBackend::new();
     let cfg = backend.kv_cache_config();
     assert!(cfg.block_size.is_power_of_two(), "block_size must be a power of two, got {}", cfg.block_size);
-}
-
-// ============================================================================
-// 9. PREFIX CACHE
-// ============================================================================
-
-#[test]
-fn test_prefix_cache_insert_and_exact_match() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[10u32, 20, 30], -1);
-    let result = cache.insert_sequence(2, &[10u32, 20, 30], -1);
-    assert_eq!(result.matched_offset, 3, "exact prefix match must return full length 3");
-}
-
-#[test]
-fn test_prefix_cache_no_match_returns_zero() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2, 3], -1);
-    let result = cache.insert_sequence(2, &[4u32, 5, 6], -1);
-    assert_eq!(result.matched_offset, 0, "non-overlapping prefix must have matched_offset=0");
-}
-
-#[test]
-fn test_prefix_cache_partial_match() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2, 3], -1);
-    // Insert sequence sharing first 2 tokens
-    let result = cache.insert_sequence(2, &[1u32, 2, 99], -1);
-    assert_eq!(result.matched_offset, 2, "shared prefix of length 2 must be returned");
-}
-
-#[test]
-fn test_prefix_cache_fork_sibling_shares_prefix() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[10u32, 20], -1);
-    // Extend seq 1
-    cache.insert_sequence(1, &[10u32, 20, 30], -1);
-    // Fork: seq 2 and seq 3 both start with [10, 20]
-    let r2 = cache.insert_sequence(2, &[10u32, 20, 30, 40], -1);
-    let r3 = cache.insert_sequence(3, &[10u32, 20, 30, 50], -1);
-    assert_eq!(r2.matched_offset, 3, "seq 2 should match [10,20,30] from seq 1");
-    assert_eq!(r3.matched_offset, 3, "seq 3 should match [10,20,30] from seq 1");
-}
-
-#[test]
-fn test_prefix_cache_remove_allows_gc() {
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2, 3], -1);
-    cache.remove_sequence(1);
-    // After removal, inserting a different sequence with same prefix should not match
-    // (the cache may have evicted the entry)
-    let result = cache.insert_sequence(2, &[1u32, 2, 3, 4], -1);
-    // matched_offset may be 0 if the entry was evicted, or 3 if it was retained.
-    // What we assert: it must NOT be 4 (can't match tokens never seen under a live sequence)
-    assert!(result.matched_offset <= 3, "removed sequence's prefix must not produce match > 3");
-}
-
-#[test]
-fn test_prefix_cache_deep_fork_chain() {
-    // seq1: [1,2]  seq2: [1,2,3]  seq3: [1,2,3,4]
-    let mut cache = PrefixCache::new(16);
-    cache.insert_sequence(1, &[1u32, 2], -1);
-    let r2 = cache.insert_sequence(2, &[1u32, 2, 3], -1);
-    let r3 = cache.insert_sequence(3, &[1u32, 2, 3, 4], -1);
-    assert_eq!(r2.matched_offset, 2, "seq2 matches first 2 tokens from seq1");
-    assert_eq!(r3.matched_offset, 3, "seq3 matches first 3 tokens from seq2");
 }
 
 // ============================================================================
@@ -1143,17 +1139,17 @@ async fn test_http_chat_completions_returns_200() {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    let backend = Box::new(DummyBackend::new());
+    let dummy = DummyBackend::new();
+    let meta = std::sync::Arc::new(dummy.meta.clone());
+    let backend = Box::new(dummy);
     let engine = Arc::new(ServingEngine::new(backend, 16));
-    let tokenizer_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("qwen2.5-0.5b/tokenizer.json");
-    let tokenizer = Arc::new(llm_core::tokenizer::LlmTokenizer::from_file(tokenizer_path).unwrap());
+    let tokenizer = load_test_tokenizer();
     let state = Arc::new(llm_cli::AppState {
         engine,
         model_name: "test-model".to_string(),
         tokenizer,
+        meta: meta.clone(),
+        max_tokens_limit: 4096,
     });
     let app = llm_cli::create_router(state);
 
@@ -1167,6 +1163,12 @@ async fn test_http_chat_completions_returns_200() {
         temperature: Some(0.5),
         top_p: Some(0.9),
         max_tokens: Some(5),
+        top_k: None,
+        repetition_penalty: None,
+        ignore_eos: false,
+        stop: None,
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -1191,17 +1193,17 @@ async fn test_http_chat_completions_response_has_choices() {
     use tower::ServiceExt;
     use http_body_util::BodyExt;
 
-    let backend = Box::new(DummyBackend::new());
+    let dummy = DummyBackend::new();
+    let meta = std::sync::Arc::new(dummy.meta.clone());
+    let backend = Box::new(dummy);
     let engine = Arc::new(ServingEngine::new(backend, 16));
-    let tokenizer_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("qwen2.5-0.5b/tokenizer.json");
-    let tokenizer = Arc::new(llm_core::tokenizer::LlmTokenizer::from_file(tokenizer_path).unwrap());
+    let tokenizer = load_test_tokenizer();
     let state = Arc::new(llm_cli::AppState {
         engine,
         model_name: "test-model".to_string(),
         tokenizer,
+        meta: meta.clone(),
+        max_tokens_limit: 4096,
     });
     let app = llm_cli::create_router(state);
 
@@ -1215,6 +1217,12 @@ async fn test_http_chat_completions_response_has_choices() {
         temperature: None,
         top_p: None,
         max_tokens: Some(3),
+        top_k: None,
+        repetition_penalty: None,
+        ignore_eos: false,
+        stop: None,
+        tools: None,
+        tool_choice: None,
     };
 
     let response = app
@@ -1243,17 +1251,17 @@ async fn test_http_health_endpoint_returns_200() {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    let backend = Box::new(DummyBackend::new());
+    let dummy = DummyBackend::new();
+    let meta = std::sync::Arc::new(dummy.meta.clone());
+    let backend = Box::new(dummy);
     let engine = Arc::new(ServingEngine::new(backend, 16));
-    let tokenizer_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("qwen2.5-0.5b/tokenizer.json");
-    let tokenizer = Arc::new(llm_core::tokenizer::LlmTokenizer::from_file(tokenizer_path).unwrap());
+    let tokenizer = load_test_tokenizer();
     let state = Arc::new(llm_cli::AppState {
         engine,
         model_name: "test-model".to_string(),
         tokenizer,
+        meta: meta.clone(),
+        max_tokens_limit: 4096,
     });
     let app = llm_cli::create_router(state);
 
@@ -1278,15 +1286,13 @@ async fn test_http_models_endpoint_lists_model() {
     use tower::ServiceExt;
     use http_body_util::BodyExt;
 
-    let backend = Box::new(DummyBackend::new());
+    let dummy = DummyBackend::new();
+    let meta = std::sync::Arc::new(dummy.meta.clone());
+    let backend = Box::new(dummy);
     let engine = Arc::new(ServingEngine::new(backend, 16));
     let model_name = "my-test-model".to_string();
-    let tokenizer_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("qwen2.5-0.5b/tokenizer.json");
-    let tokenizer = Arc::new(llm_core::tokenizer::LlmTokenizer::from_file(tokenizer_path).unwrap());
-    let state = Arc::new(llm_cli::AppState { engine, model_name: model_name.clone(), tokenizer });
+    let tokenizer = load_test_tokenizer();
+    let state = Arc::new(llm_cli::AppState { engine, model_name: model_name.clone(), tokenizer, meta: meta.clone(), max_tokens_limit: 4096 });
     let app = llm_cli::create_router(state);
 
     let response = app
@@ -1302,7 +1308,7 @@ async fn test_http_models_endpoint_lists_model() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    let _json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
     let body_str = std::str::from_utf8(&body_bytes).unwrap();
     assert!(
         body_str.contains(&model_name),
@@ -1316,16 +1322,16 @@ async fn test_http_missing_content_type_returns_415() {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    let backend = Box::new(DummyBackend::new());
+    let dummy = DummyBackend::new();
+    let meta = std::sync::Arc::new(dummy.meta.clone());
+    let backend = Box::new(dummy);
     let engine = Arc::new(ServingEngine::new(backend, 16));
-    let tokenizer_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("qwen2.5-0.5b/tokenizer.json");
-    let tokenizer = Arc::new(llm_core::tokenizer::LlmTokenizer::from_file(tokenizer_path).unwrap());
+    let tokenizer = load_test_tokenizer();
     let state = Arc::new(llm_cli::AppState {
         engine, model_name: "m".to_string(),
         tokenizer,
+        meta: meta.clone(),
+        max_tokens_limit: 4096,
     });
     let app = llm_cli::create_router(state);
 

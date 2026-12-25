@@ -1,9 +1,25 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use anyhow::{Result, anyhow, Context};
+use tracing::error;
 use llm_core::backend::LlmBackend;
 use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
-use crate::prefix_cache::PrefixCache;
+use crate::prefix_cache::{PrefixCache, Registered};
+
+/// Typed per-sequence outcome from a single scheduler step.
+#[derive(Debug, Clone)]
+pub enum StepOutcome {
+    Token {
+        seq_id: SeqId,
+        token_id: TokenId,
+        is_eos: bool,
+        finish_reason: Option<String>,
+    },
+    Error {
+        seq_id: SeqId,
+        message: String,
+    },
+}
 
 /// Represents an active, running sequence in the scheduler.
 #[derive(Debug, Clone)]
@@ -15,30 +31,159 @@ pub struct ActiveSequence {
     pub max_new_tokens: usize,
     pub tokens_generated: usize,
     pub is_prefill: bool,
+    /// Images/audio for the prompt; handed to the backend on the prefill
+    /// step only, then dropped (decode never re-splices).
+    pub media: std::sync::Arc<MediaInputs>,
+    /// Prompt tokens already prefilled (chunked prefill progress).
+    pub prefill_pos: usize,
+    /// Tokens whose KV is in this sequence's blocks.
+    pub kv_len: usize,
+    /// Prefix-cache registration progress; `None` when this sequence's
+    /// blocks are not cached (media prompt, cache off, or its prefix was
+    /// cached concurrently by another sequence).
+    pub cache_chain: Option<CacheChain>,
+    /// Fine-tuning adapter this sequence generates with.
+    pub adapter: Option<llm_core::adapter::AdapterId>,
+}
+
+/// How far a sequence's full blocks have been offered to the prefix cache.
+#[derive(Debug, Clone, Default)]
+pub struct CacheChain {
+    /// Last registered block (the next one's parent).
+    pub parent: Option<BlockId>,
+    /// Leading blocks already registered.
+    pub registered: usize,
+}
+
+/// Fixed prefill tokens per step from `LLM_MAX_PREFILL_TOKENS`, if set.
+fn prefill_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LLM_MAX_PREFILL_TOKENS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0))
+}
+
+/// Prefill tokens to process in one step across all prefilling sequences.
+/// Bigger chunks use a fast device better; smaller ones keep running
+/// sequences from stalling. So the chunk is what the device was measured to
+/// prefill in a bounded time, shorter while sequences are decoding.
+fn prefill_budget(tokens_per_sec: Option<f64>, decoding: bool) -> usize {
+    const MIN: usize = 512;
+    const MAX: usize = 2048;
+    let bound_secs = if decoding { 0.05 } else { 0.1 };
+    tokens_per_sec.map_or(MIN, |r| ((r * bound_secs) as usize).clamp(MIN, MAX))
 }
 
 pub struct Scheduler {
     backend: Box<dyn LlmBackend>,
     block_allocator: BlockAllocator,
-    prefix_cache: PrefixCache,
     waiting_queue: VecDeque<InferRequest>,
     running_queue: Vec<ActiveSequence>,
     block_size: usize,
+    /// Cached once at construction (doesn't change afterward) - avoids a
+    /// `Vec<u32>` allocation/clone via `backend.eos_token_ids()` on every
+    /// single decode step for every sequence.
+    eos_token_ids: Vec<u32>,
+    /// Outcomes for requests already removed from the waiting queue (admission
+    /// rejections) whose step then failed. They are delivered by
+    /// [`Self::take_undelivered`] or at the start of the next step, never dropped.
+    undelivered: Vec<StepOutcome>,
+    /// Measured prefill speed (tokens per second), see [`prefill_budget`].
+    prefill_rate: Option<f64>,
+    /// Block-level prefix cache; `None` when the backend can't start a
+    /// sequence on shared blocks or `LLM_PREFIX_CACHE=0`.
+    prefix_cache: Option<PrefixCache>,
+    prompt_tokens_seen: u64,
+    prompt_tokens_cached: u64,
+}
+
+/// Drops one reference per block; blocks that reach zero go back to the
+/// pool and the backend drops their KV.
+fn release_blocks(alloc: &mut BlockAllocator, backend: &dyn LlmBackend, blocks: &[BlockId]) -> Result<()> {
+    let mut freed = Vec::new();
+    for &b in blocks {
+        if alloc.free(b)? {
+            freed.push(b);
+        }
+    }
+    if !freed.is_empty() {
+        backend.release_blocks(&freed);
+    }
+    Ok(())
+}
+
+/// Evicts unused cached blocks until `n` blocks are free. `false` when that
+/// is impossible right now (the rest are in use).
+fn make_room(
+    alloc: &mut BlockAllocator,
+    cache: &mut Option<PrefixCache>,
+    backend: &dyn LlmBackend,
+    n: usize,
+) -> Result<bool> {
+    while alloc.free_blocks() < n {
+        let Some(c) = cache.as_mut() else { return Ok(false) };
+        let Some(b) = c.evict(|b| alloc.ref_count(b) == 1) else { return Ok(false) };
+        release_blocks(alloc, backend, &[b])?;
+    }
+    Ok(true)
+}
+
+/// Offers `seq`'s newly completed full blocks to the cache (the cache takes
+/// one reference on each block it keeps).
+fn register_blocks(cache: &mut PrefixCache, alloc: &mut BlockAllocator, seq: &mut ActiveSequence, bs: usize) -> Result<()> {
+    let Some(mut chain) = seq.cache_chain.take() else { return Ok(()) };
+    while (chain.registered + 1) * bs <= seq.kv_len {
+        let i = chain.registered;
+        let Some(&block) = seq.block_table.get(i) else { break };
+        match cache.register(chain.parent, seq.adapter.unwrap_or(0), &seq.token_history[i * bs..(i + 1) * bs], block) {
+            Registered::Inserted => alloc.increment_ref(block)?,
+            Registered::AlreadyCached => {}
+            Registered::Duplicate => return Ok(()),
+        }
+        chain.parent = Some(block);
+        chain.registered += 1;
+    }
+    seq.cache_chain = Some(chain);
+    Ok(())
 }
 
 impl Scheduler {
-    pub fn new(backend: Box<dyn LlmBackend>, block_pool_size: usize) -> Self {
+    pub fn new(backend: Box<dyn LlmBackend>, block_pool_size: usize) -> Result<Self> {
         let kv_config = backend.kv_cache_config();
         let block_size = kv_config.block_size;
-        
-        Self {
+
+        // `block_size` comes straight from the backend's reported KV cache
+        // config and is used as a division denominator below (needed_blocks
+        // computation, capacity math). A backend that reports 0 would cause
+        // a panic on every step(); fail loudly at construction time instead.
+        if block_size == 0 {
+            return Err(anyhow!(
+                "Backend reported a KV cache block_size of 0, which is invalid \
+                 (would cause a division by zero in the scheduler)"
+            ));
+        }
+
+        let eos_token_ids = backend.eos_token_ids();
+        let prefix_cache = if std::env::var("LLM_PREFIX_CACHE").as_deref() == Ok("0") {
+            tracing::info!("prefix cache off (LLM_PREFIX_CACHE=0)");
+            None
+        } else if backend.supports_prefix_reuse() {
+            Some(PrefixCache::new())
+        } else {
+            tracing::info!("prefix cache off: backend {} keeps per-sequence state outside KV blocks", backend.name());
+            None
+        };
+        Ok(Self {
             backend,
             block_allocator: BlockAllocator::new(block_pool_size),
-            prefix_cache: PrefixCache::new(64), // Max 64 recycling sequences
+            prefix_cache,
+            prompt_tokens_seen: 0,
+            prompt_tokens_cached: 0,
             waiting_queue: VecDeque::new(),
             running_queue: Vec::new(),
             block_size,
-        }
+            eos_token_ids,
+            undelivered: Vec::new(),
+            prefill_rate: None,
+        })
     }
 
     /// Add a new inference request to the scheduler's waiting queue.
@@ -46,15 +191,91 @@ impl Scheduler {
         self.waiting_queue.push_back(request);
     }
 
-    /// Execute a single serving engine step.
-    /// Prefills waiting requests if blocks are available, and runs decode for running requests.
+    /// Execute a single serving engine step (legacy tuple API; delegates to `step_events`).
     pub fn step(&mut self) -> Result<Vec<(SeqId, TokenId, bool)>> {
+        let events = self.step_events()?;
+        Ok(events
+            .into_iter()
+            .map(|ev| match ev {
+                StepOutcome::Token { seq_id, token_id, is_eos, .. } => (seq_id, token_id, is_eos),
+                StepOutcome::Error { seq_id, .. } => (seq_id, 0, true),
+            })
+            .collect())
+    }
 
+    /// Execute a single serving engine step returning typed `StepOutcome` events
+    /// so admission rejections, sampling failures, and KV-cache exhaustion are
+    /// distinguished cleanly from normal EOS tokens.
+    pub fn step_events(&mut self) -> Result<Vec<StepOutcome>> {
+        let mut admission_results: Vec<StepOutcome> = std::mem::take(&mut self.undelivered);
+
+        // Backend-reported capacity (recurrent state memory): admit no more
+        // running sequences than it can hold; the rest wait in the queue.
+        let max_running = self.backend.max_running_sequences().unwrap_or(usize::MAX);
         while let Some(req) = self.waiting_queue.front() {
+            if self.running_queue.len() >= max_running {
+                break;
+            }
             let prompt_len = req.prompt_tokens.len();
+            if prompt_len == 0 {
+                let req = self
+                    .waiting_queue
+                    .pop_front()
+                    .expect("waiting_queue was just observed non-empty via front()");
+                admission_results.push(StepOutcome::Error {
+                    seq_id: req.seq_id,
+                    message: "prompt must contain at least 1 token".to_string(),
+                });
+                continue;
+            }
             let needed_blocks = (prompt_len + self.block_size - 1) / self.block_size;
 
-            if self.block_allocator.free_blocks() >= needed_blocks {
+            if needed_blocks > self.block_allocator.capacity() {
+                let req = self
+                    .waiting_queue
+                    .pop_front()
+                    .expect("waiting_queue was just observed non-empty via front()");
+                let msg = format!(
+                    "prompt requires {} KV blocks ({} tokens) but pool capacity is only {} blocks",
+                    needed_blocks, prompt_len, self.block_allocator.capacity()
+                );
+                error!("Rejecting request {}: {}", req.seq_id, msg);
+                admission_results.push(StepOutcome::Error {
+                    seq_id: req.seq_id,
+                    message: msg,
+                });
+                continue;
+            }
+
+            if req.max_new_tokens == 0 {
+                let req = self
+                    .waiting_queue
+                    .pop_front()
+                    .expect("waiting_queue was just observed non-empty via front()");
+                // No token exists to report; a placeholder id would be decoded as text.
+                admission_results.push(StepOutcome::Error {
+                    seq_id: req.seq_id,
+                    message: "max_new_tokens must be at least 1".to_string(),
+                });
+                continue;
+            }
+
+            // Leading full blocks already cached for this prompt (a media
+            // prompt's placeholder tokens don't identify its content).
+            let hits = match self.prefix_cache.as_mut() {
+                Some(c) if req.media.is_empty() => c.lookup(&req.prompt_tokens, self.block_size, req.adapter.unwrap_or(0)),
+                _ => Vec::new(),
+            };
+            for &b in &hits {
+                self.block_allocator.increment_ref(b)?;
+            }
+            let room = make_room(
+                &mut self.block_allocator,
+                &mut self.prefix_cache,
+                self.backend.as_ref(),
+                needed_blocks - hits.len(),
+            )?;
+            if room {
                 // `waiting_queue.front()` returned `Some` above and `&mut self` gives
                 // us exclusive access with no intervening mutation, so the queue is
                 // still non-empty here.
@@ -62,16 +283,23 @@ impl Scheduler {
                     .waiting_queue
                     .pop_front()
                     .expect("waiting_queue was just observed non-empty via front()");
-                
-                // Allocate blocks
-                let mut block_table = Vec::with_capacity(needed_blocks);
-                for _ in 0..needed_blocks {
+
+                let cached_tokens = hits.len() * self.block_size;
+                let mut block_table = hits;
+                while block_table.len() < needed_blocks {
                     block_table.push(self.block_allocator.allocate()?);
                 }
-
-                // Check prefix cache for matching blocks (Radix reuse)
-                let _match_res = self.prefix_cache.insert_sequence(req.seq_id, &req.prompt_tokens, -1);
-                // In a production backend, we would reuse blocks from match_res.reuse_seq_id here.
+                if let Err(e) = self.backend.begin_sequence(req.seq_id, cached_tokens) {
+                    release_blocks(&mut self.block_allocator, self.backend.as_ref(), &block_table)?;
+                    admission_results.push(StepOutcome::Error { seq_id: req.seq_id, message: format!("{e:#}") });
+                    continue;
+                }
+                self.prompt_tokens_seen += prompt_len as u64;
+                self.prompt_tokens_cached += cached_tokens as u64;
+                let cache_chain = (self.prefix_cache.is_some() && req.media.is_empty()).then(|| CacheChain {
+                    parent: block_table[..cached_tokens / self.block_size].last().copied(),
+                    registered: cached_tokens / self.block_size,
+                });
 
                 let active_seq = ActiveSequence {
                     seq_id: req.seq_id,
@@ -81,16 +309,26 @@ impl Scheduler {
                     max_new_tokens: req.max_new_tokens,
                     tokens_generated: 0,
                     is_prefill: true,
+                    media: std::sync::Arc::new(req.media),
+                    prefill_pos: cached_tokens,
+                    kv_len: cached_tokens,
+                    cache_chain,
+                    adapter: req.adapter,
                 };
                 self.running_queue.push(active_seq);
             } else {
-                // Not enough blocks; stop prefilling new requests to avoid thrashing
+                release_blocks(&mut self.block_allocator, self.backend.as_ref(), &hits)?;
+                // Not enough blocks *right now*; stop prefilling new requests to
+                // avoid thrashing. Requests that can never fit were already
+                // rejected above, so this can no longer permanently stall the
+                // queue -- it will be retried on a subsequent step() once blocks
+                // free up.
                 break;
             }
         }
 
         if self.running_queue.is_empty() {
-            return Ok(Vec::new());
+            return Ok(admission_results);
         }
 
         // 2. Construct BatchInput
@@ -99,25 +337,46 @@ impl Scheduler {
         let mut cu_seqlens = vec![0];
         let mut block_tables = Vec::new();
         let mut is_prefill = Vec::new();
+        let mut media = Vec::new();
+        let any_media = self.running_queue.iter().any(|s| s.is_prefill && !s.media.is_empty());
+        let no_media = std::sync::Arc::new(MediaInputs::default());
+
+        // Which sequences run this step, and how many tokens each.
+        // (running_queue index, first token, token count, completes prompt)
+        let decoding = self.running_queue.iter().any(|s| !s.is_prefill);
+        let mut budget = prefill_override().unwrap_or_else(|| prefill_budget(self.prefill_rate, decoding));
+        let mut parts: Vec<(usize, usize, usize, bool)> = Vec::with_capacity(self.running_queue.len());
+        for (qi, seq) in self.running_queue.iter().enumerate() {
+            if !seq.is_prefill {
+                parts.push((qi, seq.token_history.len() - 1, 1, true));
+                continue;
+            }
+            let remaining = seq.token_history.len() - seq.prefill_pos;
+            // Media placeholder runs must not be split across chunks.
+            let take = if !seq.media.is_empty() { remaining } else { remaining.min(budget) };
+            if take == 0 {
+                continue;
+            }
+            budget = budget.saturating_sub(take);
+            parts.push((qi, seq.prefill_pos, take, seq.prefill_pos + take == seq.token_history.len()));
+        }
 
         let mut curr_offset = 0;
-        for seq in &self.running_queue {
+        for &(qi, start, len, _) in &parts {
+            let seq = &self.running_queue[qi];
             seq_ids.push(seq.seq_id);
             block_tables.push(seq.block_table.clone());
             is_prefill.push(seq.is_prefill);
-
-            if seq.is_prefill {
-                // Prefill: process all prompt tokens
-                token_ids.extend_from_slice(&seq.token_history);
-                curr_offset += seq.token_history.len() as u32;
-            } else {
-                // Decode: process only the last generated token
-                let last_token = *seq.token_history.last().ok_or_else(|| anyhow!("Empty token history"))?;
-                token_ids.push(last_token);
-                curr_offset += 1;
+            if any_media {
+                media.push(if seq.is_prefill { seq.media.clone() } else { no_media.clone() });
             }
+            token_ids.extend_from_slice(&seq.token_history[start..start + len]);
+            curr_offset += len as u32;
             cu_seqlens.push(curr_offset);
         }
+        let in_batch: Vec<&ActiveSequence> = parts.iter().map(|p| &self.running_queue[p.0]).collect();
+        let chunk_state: HashMap<SeqId, (usize, bool)> =
+            parts.iter().map(|&(qi, _, len, done)| (self.running_queue[qi].seq_id, (len, done))).collect();
 
         let batch_input = BatchInput {
             seq_ids,
@@ -125,51 +384,165 @@ impl Scheduler {
             cu_seqlens,
             block_tables,
             is_prefill,
+            media,
+            // Every sequence is decided on the device: greedy -> argmax,
+            // otherwise the backend's batched sampler. No logits cross over.
+            need_logits: vec![false; in_batch.len()],
+            sampling: in_batch.iter()
+                .map(|s| (!is_greedy(&s.sample_params)).then(|| s.sample_params.clone()))
+                .collect(),
+            penalty_tokens: in_batch.iter()
+                .map(|s| {
+                    let p = s.sample_params.repetition_penalty;
+                    if p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
+                })
+                .collect(),
+            adapters: if in_batch.iter().any(|s| s.adapter.is_some()) {
+                in_batch.iter().map(|s| s.adapter).collect()
+            } else {
+                Vec::new()
+            },
         };
 
+        // Nothing to run this step (e.g. every prefill chunk deferred).
+        if batch_input.seq_ids.is_empty() {
+            return Ok(admission_results);
+        }
+
         // 3. Execute Forward Pass
-        let batch_output = self.backend.forward_pass(&batch_input)
-            .context("Backend forward pass failed in Scheduler")?;
+        // Out of device memory: the failed step may already have advanced
+        // in-place recurrent state for some layers, so it must NOT be retried
+        // (that would apply those updates twice). Release rebuildable caches
+        // (CUDA graphs, retired buffers) so later steps fit, and fail this
+        // batch explicitly.
+        let started = std::time::Instant::now();
+        let batch_output = match self.backend.forward_pass(&batch_input) {
+            Ok(o) => o,
+            Err(e) => {
+                if format!("{e:?}").contains("OUT_OF_MEMORY") {
+                    tracing::warn!("forward pass ran out of device memory; releasing cached device memory");
+                    self.backend.release_cached_memory();
+                }
+                self.undelivered = admission_results;
+                return Err(e).context("Backend forward pass failed in Scheduler");
+            }
+        };
+
+        // Steps dominated by prefill tell how fast the device prefills. Media
+        // steps also run an encoder, so they do not.
+        let step_tokens = batch_input.token_ids.len();
+        if step_tokens >= 256 && step_tokens >= 4 * batch_input.seq_ids.len() && !any_media {
+            let rate = step_tokens as f64 / started.elapsed().as_secs_f64().max(1e-6);
+            self.prefill_rate = Some(self.prefill_rate.map_or(rate, |r| 0.7 * r + 0.3 * rate));
+        }
 
         // 4. Post-process and update sequence states
-        let mut step_results = Vec::new();
+        let mut step_results = admission_results;
         let mut finished_seqs = Vec::new();
+
+        // Index running_queue by seq_id once up front instead of doing an
+        // O(n) linear `iter_mut().find()` scan per sequence per step (which
+        // made this loop O(n^2) in the batch size).
+        let mut index: HashMap<SeqId, usize> = HashMap::with_capacity(self.running_queue.len());
+        for (idx, seq) in self.running_queue.iter().enumerate() {
+            index.insert(seq.seq_id, idx);
+        }
+
+        // This step's tokens now have KV; offer newly full blocks to the cache.
+        for (seq_id, &(len, _)) in &chunk_state {
+            let Some(&pos) = index.get(seq_id) else { continue };
+            let seq = &mut self.running_queue[pos];
+            seq.kv_len += len;
+            if let Some(cache) = self.prefix_cache.as_mut() {
+                register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
+            }
+        }
 
         for (i, seq_id) in batch_output.seq_ids.iter().enumerate() {
             // Find the active sequence in our running queue
-            if let Some(seq) = self.running_queue.iter_mut().find(|s| s.seq_id == *seq_id) {
-                let next_token = if let Some(ref logits_vec) = batch_output.logits {
-                    self.backend.sample(&logits_vec[i], &seq.sample_params, &seq.token_history)?
-                } else {
-                    batch_output.next_tokens[i]
-                };
-                // Append next token to history
-                seq.token_history.push(next_token);
-                seq.tokens_generated += 1;
+            let Some(&pos) = index.get(seq_id) else { continue };
+            let seq = &mut self.running_queue[pos];
+            // Mid-prompt chunk: KV for these tokens is now cached; nothing
+            // to sample until the prompt's last chunk has run.
+            if let Some(&(len, done)) = chunk_state.get(seq_id) {
+                if !done {
+                    seq.prefill_pos += len;
+                    continue;
+                }
+            }
 
-                let is_eos = next_token == self.backend.eos_token_id();
-                let reached_max = seq.tokens_generated >= seq.max_new_tokens;
-
-                step_results.push((*seq_id, next_token, is_eos || reached_max));
-
-                if is_eos || reached_max {
-                    finished_seqs.push(*seq_id);
-                } else {
-                    // Transition from prefill to decode
-                    seq.is_prefill = false;
-
-                    // Allocate a new KV block if we exceeded the capacity of our current block table
-                    let total_tokens = seq.token_history.len();
-                    let capacity = seq.block_table.len() * self.block_size;
-                    if total_tokens >= capacity {
-                        if self.block_allocator.free_blocks() > 0 {
-                            let new_block = self.block_allocator.allocate()?;
-                            seq.block_table.push(new_block);
-                        } else {
-                            // Out of memory: preempt this sequence (abort it for reference simplicity)
-                            finished_seqs.push(*seq_id);
-                        }
+            // Sampling (or any other per-sequence post-processing) failing
+            // for ONE sequence must never take down every other concurrent
+            // request being served in this batch. Isolate the failure to
+            // just this sequence: log it, send it a terminal event, abort
+            // only it, and keep processing the rest of the batch normally.
+            let row = batch_output.logits.as_ref().and_then(|l| l.get(i)).filter(|r| !r.is_empty());
+            let next_token = if let Some(row) = row {
+                match self.backend.sample(row, &seq.sample_params, &seq.token_history) {
+                    Ok(token) => token,
+                    Err(e) => {
+                        let msg = format!("Sampling failed for seq {}: {}", seq_id, e);
+                        error!("{} (isolating failure to this sequence only)", msg);
+                        step_results.push(StepOutcome::Error {
+                            seq_id: *seq_id,
+                            message: msg,
+                        });
+                        finished_seqs.push(*seq_id);
+                        continue;
                     }
+                }
+            } else {
+                batch_output.next_tokens[i]
+            };
+            // Append next token to history
+            seq.token_history.push(next_token);
+            seq.tokens_generated += 1;
+
+            let is_eos = !seq.sample_params.ignore_eos && self.eos_token_ids.contains(&next_token);
+            let reached_max = seq.tokens_generated >= seq.max_new_tokens;
+
+            if is_eos || reached_max {
+                step_results.push(StepOutcome::Token {
+                    seq_id: *seq_id,
+                    token_id: next_token,
+                    is_eos: true,
+                    finish_reason: Some(if is_eos { "stop" } else { "length" }.to_string()),
+                });
+                finished_seqs.push(*seq_id);
+            } else {
+                seq.is_prefill = false;
+                // Release decoded image/audio bytes once prefill consumed them.
+                seq.media = Default::default();
+
+                let total_tokens = seq.token_history.len();
+                let capacity = seq.block_table.len() * self.block_size;
+                if total_tokens >= capacity {
+                    if make_room(&mut self.block_allocator, &mut self.prefix_cache, self.backend.as_ref(), 1)? {
+                        let new_block = self.block_allocator.allocate()?;
+                        seq.block_table.push(new_block);
+                        step_results.push(StepOutcome::Token {
+                            seq_id: *seq_id,
+                            token_id: next_token,
+                            is_eos: false,
+                            finish_reason: None,
+                        });
+                    } else {
+                        // Out of KV blocks: emit the last valid token with finish_reason="length"
+                        step_results.push(StepOutcome::Token {
+                            seq_id: *seq_id,
+                            token_id: next_token,
+                            is_eos: true,
+                            finish_reason: Some("length".to_string()),
+                        });
+                        finished_seqs.push(*seq_id);
+                    }
+                } else {
+                    step_results.push(StepOutcome::Token {
+                        seq_id: *seq_id,
+                        token_id: next_token,
+                        is_eos: false,
+                        finish_reason: None,
+                    });
                 }
             }
         }
@@ -178,10 +551,7 @@ impl Scheduler {
         for seq_id in finished_seqs {
             if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
                 let seq = self.running_queue.remove(pos);
-                for block in seq.block_table {
-                    self.block_allocator.free(block)?;
-                }
-                self.prefix_cache.recycle_sequence(seq_id);
+                release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table)?;
                 self.backend.clear_sequence(seq_id);
             }
         }
@@ -189,14 +559,55 @@ impl Scheduler {
         Ok(step_results)
     }
 
+    /// Cancel a single waiting or running sequence, immediately freeing its KV
+    /// blocks and backend-side sequence state (e.g. when an HTTP client disconnects).
+    /// Loads (`Some(path)`) or unloads (`None`) adapter `id` on the backend.
+    /// Unloading is refused while a queued or running request uses it.
+    pub fn adapter_command(&mut self, id: llm_core::adapter::AdapterId, path: Option<&std::path::Path>) -> Result<()> {
+        match path {
+            Some(p) => self.backend.load_adapter(id, p),
+            None => {
+                let busy = self.running_queue.iter().filter(|s| s.adapter == Some(id)).count()
+                    + self.waiting_queue.iter().filter(|r| r.adapter == Some(id)).count();
+                if busy > 0 {
+                    return Err(anyhow!("adapter is in use by {busy} request(s)"));
+                }
+                self.backend.unload_adapter(id);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn cancel_sequence(&mut self, seq_id: SeqId) {
+        self.waiting_queue.retain(|r| r.seq_id != seq_id);
+        if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
+            let seq = self.running_queue.remove(pos);
+            let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
+            self.backend.clear_sequence(seq_id);
+        }
+    }
+
     /// Abort all currently running sequences, freeing their allocated blocks.
     pub fn abort_all_running(&mut self) {
-        for seq in self.running_queue.drain(..) {
-            for block in seq.block_table {
-                let _ = self.block_allocator.free(block);
-            }
-            self.prefix_cache.recycle_sequence(seq.seq_id);
+        for seq in std::mem::take(&mut self.running_queue) {
+            let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
+            // Same cleanup as the normal per-sequence-completion path (above):
+            // without this, the backend's own per-sequence state (GPU KV-cache
+            // blocks, KV-history cache, and any recurrent/matrix-memory state a
+            // future architecture adds) never gets freed for an aborted
+            // sequence - a real, confirmed bug found via this project's own
+            // concurrency benchmarking: a single real OOM at one concurrency
+            // level left enough backend-side state behind to make every
+            // subsequent (even much smaller) concurrency level unusable in the
+            // same long-lived engine, cascading one real failure into a
+            // seemingly-permanent one.
+            self.backend.clear_sequence(seq.seq_id);
         }
+    }
+
+    /// Admission outcomes held back by a failed step (see `undelivered`).
+    pub fn take_undelivered(&mut self) -> Vec<StepOutcome> {
+        std::mem::take(&mut self.undelivered)
     }
 
     pub fn running_sequence_ids(&self) -> Vec<SeqId> {
@@ -209,5 +620,44 @@ impl Scheduler {
 
     pub fn waiting_tasks(&self) -> usize {
         self.waiting_queue.len()
+    }
+
+    pub fn kv_blocks_capacity(&self) -> usize {
+        self.block_allocator.capacity()
+    }
+
+    /// `(prompt tokens admitted, of which served from the prefix cache,
+    /// blocks currently cached)`.
+    pub fn device_memory(&self) -> Option<(u64, u64)> {
+        self.backend.device_memory()
+    }
+
+    pub fn prefix_cache_stats(&self) -> (u64, u64, usize) {
+        (self.prompt_tokens_seen, self.prompt_tokens_cached, self.prefix_cache.as_ref().map_or(0, PrefixCache::len))
+    }
+
+    pub fn kv_blocks_used(&self) -> usize {
+        self.block_allocator
+            .capacity()
+            .saturating_sub(self.block_allocator.free_blocks())
+    }
+}
+
+/// Greedy decoding: the backend's device-side argmax is the exact answer, so
+/// the full logits row never has to leave the device.
+fn is_greedy(p: &SampleParams) -> bool {
+    p.temperature <= 1e-5 && (p.repetition_penalty - 1.0).abs() < 1e-6
+}
+
+#[cfg(test)]
+mod prefill_budget_tests {
+    use super::prefill_budget;
+
+    #[test]
+    fn chunk_follows_device_speed_and_running_streams() {
+        assert_eq!(prefill_budget(None, false), 512);
+        assert_eq!(prefill_budget(Some(300.0), true), 512); // slow CPU
+        assert_eq!(prefill_budget(Some(22_000.0), true), 1100);
+        assert_eq!(prefill_budget(Some(22_000.0), false), 2048);
     }
 }

@@ -1,0 +1,323 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use clap::Args;
+use tracing::info;
+
+use llm_scheduler::engine::ServingEngine;
+use llm_cluster::collective::{Control, TcpGroup};
+use llm_cluster::tp_backend::{run_worker, TpLeader};
+use llm_cluster::tensor_parallel::TensorParallelConfig;
+use llm_cli::{
+    create_router_with_config, log_compiled_backend_support, load_candle_backend_on_device_tp,
+    resolve_tokenizer_path, AppState, ServerConfig, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_TOKENS_LIMIT,
+};
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Name of a model, as `llm list` shows it, or the path of a GGUF file or safetensors folder.
+    #[arg(value_name = "MODEL")]
+    pub model_path: String,
+
+    /// Interface address to bind to.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// TCP port to listen on.
+    #[arg(short, long, default_value_t = 8080)]
+    pub port: u16,
+
+    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    #[arg(long = "tokenizer", alias = "tokenizer-path")]
+    pub tokenizer_path: Option<String>,
+
+    /// Number of KV-cache blocks to preallocate in the scheduler pool.
+    #[arg(long, default_value_t = 1024)]
+    pub block_pool_size: usize,
+
+    /// Tokens of context to make room for, over all running requests (e.g.
+    /// 131072). Sets the block pool and, unless LLM_KV_DTYPE says otherwise,
+    /// picks the widest KV format that fits this device's free memory.
+    #[arg(long, conflicts_with = "block_pool_size")]
+    pub context: Option<usize>,
+
+    /// Reject (400 Bad Request) any request whose `max_tokens` exceeds this limit.
+    #[arg(long, default_value_t = DEFAULT_MAX_TOKENS_LIMIT)]
+    pub max_tokens_limit: usize,
+
+    /// Reject request bodies larger than this many bytes.
+    #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
+    pub max_body_bytes: usize,
+
+    /// Explicit dequantize mode (slower, uses F16 weights).
+    #[arg(long, default_value_t = false)]
+    pub explicit_dequantize: bool,
+
+    /// Force embedding tables to VRAM (GPU) instead of CPU system RAM.
+    #[arg(long, default_value_t = false)]
+    pub use_vram_embeddings: bool,
+
+    /// Explicit path to multimodal projector (mmproj) GGUF file.
+    #[arg(long = "mmproj", alias = "mmproj-path")]
+    pub mmproj_path: Option<String>,
+
+    /// API key required on /v1/*, /metrics and the dashboard (also reads LLM_API_KEY env var).
+    /// A browser asks for it as a password.
+    #[arg(long)]
+    pub api_key: Option<String>,
+
+    /// Per-request generation timeout in seconds (default: 300).
+    #[arg(long, default_value_t = 300)]
+    pub request_timeout_secs: u64,
+
+    /// Tensor-parallel world size (number of GPUs/ranks; default: 1).
+    #[arg(long, default_value_t = 1)]
+    pub tp_size: usize,
+
+    /// Tensor-parallel rank of this server process in `0..tp_size` (default: 0).
+    #[arg(long, default_value_t = 0)]
+    pub tp_rank: usize,
+
+    /// Comma-separated `host:port` ring addresses for all `tp_size` ranks
+    /// (required when `--tp-size > 1`, e.g. `127.0.0.1:29500,127.0.0.1:29501`).
+    #[arg(long, value_delimiter = ',')]
+    pub tp_peers: Vec<SocketAddr>,
+
+    /// Explicit CUDA GPU ordinal to bind this rank to (defaults to `--tp-rank`).
+    #[arg(long)]
+    pub gpu_id: Option<usize>,
+
+    /// Fine-tuning adapter to serve, as NAME=PATH (PEFT directory or
+    /// llama.cpp LoRA .gguf); repeatable. Requests select it with
+    /// `"model": "NAME"`.
+    #[arg(long = "lora", value_name = "NAME=PATH")]
+    pub lora: Vec<String>,
+
+    /// Directory clients may load adapters from at run time through
+    /// `POST /v1/load_lora_adapter` (disabled when unset).
+    #[arg(long)]
+    pub lora_dir: Vec<std::path::PathBuf>,
+
+    /// How exactly the context is kept in GPU memory; smaller types hold a
+    /// longer one. `auto` picks what the model tolerates.
+    #[arg(long, value_parser = ["auto", "full", "int8", "int4"])]
+    pub kv_cache: Option<String>,
+
+    /// Run on the CPU even if there is a GPU.
+    #[arg(long)]
+    pub cpu: bool,
+}
+
+pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
+    info!("Starting llm serve with args: {:?}", args);
+    log_compiled_backend_support();
+
+    let api_key = args
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("LLM_API_KEY").ok().filter(|s| !s.is_empty()));
+    if api_key.is_some() {
+        info!(
+            "Bearer API-key authentication enabled on /v1/* (max_tokens={}, max_body_bytes={}, timeout={}s).",
+            args.max_tokens_limit, args.max_body_bytes, args.request_timeout_secs
+        );
+    } else {
+        tracing::warn!(
+            "no --api-key configured on this server; pass --api-key or LLM_API_KEY before exposing \
+             to untrusted networks (max_tokens={}, max_body_bytes={}, timeout={}s).",
+            args.max_tokens_limit, args.max_body_bytes, args.request_timeout_secs
+        );
+    }
+
+    // Before anything looks at the devices or the model.
+    if let Some(kv) = &args.kv_cache {
+        let name = match kv.as_str() {
+            "int8" => "q8",
+            "int4" => "q4",
+            "full" => "f16",
+            _ => "auto",
+        };
+        std::env::set_var("LLM_KV_DTYPE", name);
+    }
+    if args.cpu {
+        std::env::set_var("LLM_FORCE_CPU", "1");
+    }
+    args.model_path = llm_cli::models::resolve(&args.model_path)?;
+    let path = std::path::Path::new(&args.model_path);
+    if !path.exists() {
+        anyhow::bail!(
+            "model file not found at {}: pass a valid --model-path",
+            args.model_path
+        );
+    }
+
+    let gpu_id = args.gpu_id.unwrap_or(args.tp_rank);
+    let tp_cfg = TensorParallelConfig::new(
+        args.tp_size,
+        args.tp_rank,
+        gpu_id,
+        args.tp_peers.clone(),
+    )?;
+    let (tp_group, control) = if tp_cfg.is_distributed() {
+        info!(
+            "Tensor parallel: rank {}/{} on GPU {}; waiting for peers {:?}...",
+            tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.device_id, tp_cfg.peers
+        );
+        let (rank, peers) = (tp_cfg.tp_rank, tp_cfg.peers.clone());
+        let (g, c) = tokio::task::spawn_blocking(move || TcpGroup::connect(rank, &peers)).await??;
+        info!("Tensor parallel: all {} ranks connected", tp_cfg.tp_size);
+        (Some(g as Arc<dyn llm_core::tp::Collective>), c)
+    } else {
+        (None, Control::Single)
+    };
+
+    // Read next to the weights: a large vocabulary takes over half a second.
+    let (given, model) = (args.tokenizer_path.map(std::path::PathBuf::from), path.to_path_buf());
+    let tokenizer = std::thread::spawn(move || -> anyhow::Result<_> {
+        let file = match given {
+            Some(p) => p,
+            None => resolve_tokenizer_path(&model)?,
+        };
+        if !file.exists() {
+            anyhow::bail!(
+                "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
+                file.display()
+            );
+        }
+        let t = llm_core::tokenizer::LlmTokenizer::from_file(&file)
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", file.display(), e))?;
+        Ok((t, file))
+    });
+
+    if let Some(tokens) = args.context {
+        std::env::set_var("LLM_KV_TARGET_TOKENS", tokens.to_string());
+    }
+    info!("Loading weights from {} (gpu_id={})...", args.model_path, gpu_id);
+    let loaded = load_candle_backend_on_device_tp(
+        path,
+        args.explicit_dequantize,
+        args.use_vram_embeddings,
+        args.mmproj_path.map(std::path::PathBuf::from),
+        gpu_id,
+        tp_group,
+    );
+    let (backend, meta) = match control {
+        // Worker ranks serve no HTTP: they run rank 0's commands until it exits.
+        Control::Worker(ctl) => {
+            let backend = loaded.map(|(b, _)| b);
+            tokio::task::spawn_blocking(move || run_worker(backend, ctl)).await??;
+            info!("Tensor parallel: rank 0 shut the group down");
+            return Ok(());
+        }
+        Control::Leader(workers) => {
+            let (b, m) = loaded?;
+            let leader = tokio::task::spawn_blocking(move || TpLeader::new(b, workers)).await??;
+            (Box::new(leader) as Box<dyn llm_core::backend::LlmBackend>, m)
+        }
+        Control::Single => loaded?,
+    };
+    info!(
+        "Weights loaded successfully. arch: {} | hidden: {} | layers: {}",
+        meta.arch, meta.hidden_dim, meta.n_layers
+    );
+
+    // Initialize the serving engine
+    let blocks = match args.context {
+        Some(tokens) => tokens.div_ceil(backend.kv_cache_config().block_size.max(1)),
+        None => args.block_pool_size,
+    };
+    let engine = Arc::new(ServingEngine::new(backend, blocks));
+    if !args.lora_dir.is_empty() {
+        engine.enable_adapter_serving();
+    }
+    for spec in &args.lora {
+        let (name, p) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--lora expects NAME=PATH, got {spec:?}"))?;
+        let (name, p, eng) = (name.to_string(), std::path::PathBuf::from(p), Arc::clone(&engine));
+        let shown = p.display().to_string();
+        let n2 = name.clone();
+        tokio::task::spawn_blocking(move || eng.load_named_adapter(&n2, p))
+            .await?
+            .map_err(|e| anyhow::anyhow!("--lora {name}={shown}: {e:#}"))?;
+        info!("Adapter {name} loaded from {shown}");
+    }
+    let model_name = path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("llama-model")
+        .to_string();
+
+    let (tokenizer, tokenizer_path) = tokenizer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the tokenizer loader stopped unexpectedly"))??;
+    let tokenizer = Arc::new(tokenizer);
+    info!("Tokenizer loaded successfully from {}.", tokenizer_path.display());
+
+    let engine_for_shutdown = Arc::clone(&engine);
+    let state = Arc::new(AppState {
+        engine,
+        model_name,
+        tokenizer,
+        meta: Arc::new(meta),
+        max_tokens_limit: args.max_tokens_limit,
+    });
+
+    let app = create_router_with_config(
+        state,
+        ServerConfig {
+            max_body_bytes: args.max_body_bytes,
+            api_key,
+            request_timeout_secs: args.request_timeout_secs,
+            lora_dir: args.lora_dir.clone(),
+            sampling: llm_cli::models::Sampling::of(path),
+        },
+    );
+
+    let addr = format!("{}:{}", args.host, args.port).parse::<SocketAddr>().map_err(|e| {
+        anyhow::anyhow!("invalid --host/--port combination ({}:{}): {}", args.host, args.port, e)
+    })?;
+    info!("Server listening on http://{} (endpoints: /health, /ready, /metrics, /v1/models, /v1/chat/completions)", addr);
+    info!("Dashboard: http://{}/dashboard", addr);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        anyhow::anyhow!("failed to bind {}: {} (is the port already in use?)", addr, e)
+    })?;
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    engine_for_shutdown.shutdown();
+    info!("Server and engine thread shut down cleanly.");
+    Ok(())
+}
+
+/// Resolves once Ctrl-C (or, on Unix, SIGTERM) is received, letting
+/// `axum::serve`'s graceful shutdown drain in-flight requests instead of
+/// killing the process mid-request.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("failed to install SIGTERM handler: {}", e);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received, draining in-flight requests...");
+}

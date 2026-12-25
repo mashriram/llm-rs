@@ -30,12 +30,87 @@ pub trait LlmBackend: Send + Sync {
     /// Backend name for logging/metrics.
     fn name(&self) -> &str;
 
-    /// Clean up any resources associated with the sequence.
+    /// `(in use, reserved)` bytes on the accelerator, where it reports them.
+    fn device_memory(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Clean up any resources associated with the sequence (not its KV
+    /// blocks: those are released by [`Self::release_blocks`]).
     fn clear_sequence(&self, _seq_id: SeqId) {}
 
-    /// Get the EOS token ID for this backend.
-    fn eos_token_id(&self) -> u32 {
-        2
+    /// Whether a new sequence may start on full KV blocks that another
+    /// sequence filled (prefix caching). Requires every layer's per-sequence
+    /// state to live in the KV blocks (no recurrent state).
+    fn supports_prefix_reuse(&self) -> bool {
+        false
+    }
+
+    /// Declares, before `seq_id`'s first forward pass, that its first
+    /// `cached_tokens` tokens already have KV in the leading blocks of its
+    /// block table. Its first step then starts at that position.
+    fn begin_sequence(&self, seq_id: SeqId, cached_tokens: usize) -> Result<()> {
+        if cached_tokens == 0 {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("backend {} cannot start sequence {seq_id} on cached KV blocks", self.name()))
+        }
+    }
+
+    /// KV blocks the scheduler returned to its free pool: their contents
+    /// will not be read again and may be dropped.
+    fn release_blocks(&self, _blocks: &[BlockId]) {}
+
+    /// Whether this backend can apply fine-tuning adapters per request.
+    fn supports_adapters(&self) -> bool {
+        false
+    }
+
+    /// Loads a fine-tuning adapter (PEFT directory or llama.cpp LoRA GGUF)
+    /// under `id`; sequences select it through `BatchInput::adapters`.
+    fn load_adapter(&self, id: crate::adapter::AdapterId, path: &std::path::Path) -> Result<()> {
+        let _ = (id, path);
+        Err(anyhow::anyhow!("backend {} does not support fine-tuning adapters", self.name()))
+    }
+
+    /// Drops adapter `id` (no-op if unknown).
+    fn unload_adapter(&self, _id: crate::adapter::AdapterId) {}
+
+    /// Upper bound on concurrently running sequences this backend can hold
+    /// right now (e.g. per-sequence recurrent state vs. free device memory).
+    /// The scheduler queues requests beyond it instead of failing the batch.
+    /// `None` = no backend-imposed limit (the KV block pool still applies).
+    fn max_running_sequences(&self) -> Option<usize> {
+        None
+    }
+
+    /// Free caches that can be rebuilt (captured graphs, retired buffers)
+    /// after a step ran out of device memory. Must not drop request state.
+    fn release_cached_memory(&self) {}
+
+    /// Get the EOS token ID for this backend, if one could be determined.
+    ///
+    /// Returns `None` rather than guessing when no EOS id can be resolved from
+    /// GGUF metadata (`tokenizer.ggml.eos_token_id`), HF config
+    /// (`eos_token_id`), or a best-effort tokenizer lookup — silently assuming
+    /// Llama's `2` is correct for every model is wrong for many non-Llama
+    /// tokenizers and causes generation to never stop correctly. Callers must
+    /// handle `None` explicitly (e.g. rely on `max_new_tokens` alone, or
+    /// resolve additional EOS candidates via the tokenizer as `chat.rs` does).
+    fn eos_token_id(&self) -> Option<u32> {
+        None
+    }
+
+    /// Get EVERY EOS token id this model's own config/metadata declares as
+    /// valid, not just one. Real HF checkpoints commonly declare
+    /// `eos_token_id` as a LIST (e.g. Gemma/Llama-3/Qwen often ship both a
+    /// pretraining EOS and a chat-template turn-end id this way) - treating
+    /// only the first/a single value as "the" EOS silently misses the
+    /// others. Default implementation degrades to the single-value method
+    /// (existing backends that only ever had one real id keep working
+    /// unchanged); `CandleBackend` overrides this with the real full list.
+    fn eos_token_ids(&self) -> Vec<u32> {
+        self.eos_token_id().into_iter().collect()
     }
 
     /// Set whether the backend should explicitly dequantize weights to F16.
@@ -89,6 +164,9 @@ impl DummyBackend {
                 audio_block_count: None,
                 audio_embedding_length: None,
                 audio_num_mel_bins: None,
+                image_sizing: None,
+                audio_token_count: None,
+                audio_tokens_follow_length: false,
                 shared_kv_layers: None,
                 sliding_window_pattern: None,
                 sliding_window: None,
@@ -99,9 +177,16 @@ impl DummyBackend {
                 is_gemma: false,
                 ple_dim: None,
                 embed_scale: None,
+                residual_scale: None,
+                attention_scale: None,
+                logit_scale: None,
+                num_experts_per_tok: None,
+                norm_topk_prob: true,
                 arch: "llama".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                add_bos_token: false,
+                bos_token_id: None,
             }
         }
     }

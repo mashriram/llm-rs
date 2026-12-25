@@ -59,6 +59,9 @@ fn test_loader_parity() {
         audio_block_count: None,
         audio_embedding_length: None,
         audio_num_mel_bins: None,
+        image_sizing: None,
+        audio_token_count: None,
+        audio_tokens_follow_length: false,
         shared_kv_layers: None,
         sliding_window_pattern: None,
         sliding_window: None,
@@ -69,9 +72,16 @@ fn test_loader_parity() {
         is_gemma: false,
         ple_dim: None,
         embed_scale: None,
+        residual_scale: None,
+        attention_scale: None,
+        logit_scale: None,
+        num_experts_per_tok: None,
+        norm_topk_prob: true,
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        add_bos_token: false,
+        bos_token_id: None,
     };
 
     assert_eq!(meta.vocab_size, 32000);

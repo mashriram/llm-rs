@@ -1,0 +1,80 @@
+//! Per-sequence attention with explicit masks: the path for devices with no
+//! fused kernel for this KV dtype (e.g. Metal with quantized KV).
+
+use super::super::super::*;
+use super::kv_store::SeqHistory;
+use super::LayerAttn;
+
+impl CandleBackend {
+    /// Attends each sequence's queries over its history; returns `(tokens, n_heads * d)`.
+    pub(super) fn reference_attention(
+        &self,
+        la: &LayerAttn,
+        meta: &ModelMeta,
+        batch: &BatchInput,
+        q_4d: &Tensor,
+        per_seq_hist: &[SeqHistory],
+        dev: &Device,
+    ) -> Result<Tensor> {
+        let n_rep = la.n_heads / la.n_kv_heads;
+        let mut att_outputs = Vec::with_capacity(per_seq_hist.len());
+        for (i, (k_hist, v_hist, total_seq_len)) in per_seq_hist.iter().cloned().enumerate() {
+            let tok_start = batch.cu_seqlens[i] as usize;
+            let this_seq_len = (batch.cu_seqlens[i + 1] - batch.cu_seqlens[i]) as usize;
+            // History is token-major `[total, n_kv, d]`; this path works head-major.
+            let k_hist = k_hist.transpose(0, 1)?.contiguous()?;
+            let v_hist = v_hist.transpose(0, 1)?.contiguous()?;
+
+            // The window is applied to a local view only; the cache keeps the
+            // full history. Narrowing to one shared window is exact only for a
+            // single query token (decode). A multi-token chunk keeps the full
+            // history and the mask applies each query's own causal + window bound
+            // (narrowing would drop valid history for the chunk's earlier tokens).
+            let (k_hist, v_hist, total_seq_len, mask_window) = match la.window_len {
+                Some(w) if total_seq_len > w && this_seq_len == 1 => {
+                    let start = total_seq_len - w;
+                    (k_hist.narrow(1, start, w)?, v_hist.narrow(1, start, w)?, w, None)
+                }
+                Some(w) if total_seq_len > w => (k_hist, v_hist, total_seq_len, Some(w)),
+                _ => (k_hist, v_hist, total_seq_len, None),
+            };
+
+            // Expand KV heads to query heads after windowing (smaller tensor).
+            let k_hist = repeat_kv(k_hist, n_rep)?.contiguous()?;
+            let v_hist = repeat_kv(v_hist, n_rep)?.contiguous()?;
+
+            let q_i = q_4d.narrow(1, tok_start, this_seq_len)?.squeeze(0)?;
+            let q_i = q_i.transpose(0, 1)?.contiguous()?; // (n_heads, this_seq_len, head_dim)
+            let k_hist = k_hist.to_dtype(q_i.dtype())?;
+
+            let scores = q_i.matmul(&k_hist.transpose(1, 2)?.contiguous()?)?;
+            // f64 scale (the f32 `softmax_scale` exists for the flash kernel only).
+            let scores = if let Some(s) = meta.attention_scale {
+                (scores * (s as f64))?
+            } else if meta.ple_dim.is_some() {
+                scores
+            } else {
+                (scores / (la.head_dim as f64).sqrt())?
+            };
+
+            // Never underflows: narrowed branch guards `w >= this_seq_len`;
+            // otherwise `total_seq_len - this_seq_len = offset`.
+            let seq_len_before = total_seq_len - this_seq_len;
+            let scores = if this_seq_len > 1 || mask_window.is_some() {
+                let mask = self.get_causal_mask(this_seq_len, total_seq_len, seq_len_before, mask_window, scores.dtype(), dev)?;
+                scores.broadcast_add(&mask)?
+            } else {
+                scores
+            };
+
+            let probs = candle_nn::ops::softmax(&scores, candle_core::D::Minus1)?;
+            // Softmax may upcast (Metal F16 -> F32); align V to it.
+            let v_hist = v_hist.to_dtype(probs.dtype())?;
+            let out_i = probs.matmul(&v_hist)?.transpose(0, 1)?.contiguous()?;
+            att_outputs.push(out_i.reshape((this_seq_len, la.n_heads * la.head_dim))?);
+        }
+        // Concatenate along the token axis: lengths differ per sequence, and
+        // `cu_seqlens` order restores the packed layout.
+        Ok(Tensor::cat(&att_outputs, 0)?)
+    }
+}

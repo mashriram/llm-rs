@@ -6,8 +6,6 @@ edition = "2021"
 [dependencies]
 llm-core = { path = "../llm-core" }
 tokio = { workspace = true }
-dashmap = { workspace = true }
-crossbeam-channel = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
