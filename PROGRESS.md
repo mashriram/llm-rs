@@ -1,5 +1,24 @@
 # Progress
 
+## v2026.12.25 is published, 2026-12-26
+
+https://github.com/mashriram/llm-rs/releases/tag/v2026.12.25 and
+https://mashriram.github.io/llm-rs/. PR #1 is merged; `master` is current.
+
+- All CI builds and install tests pass. The published files match their
+  checksums, and every download link on the site works.
+- The CUDA package, installed with the public `install.sh`, was run on an
+  RTX 2000 Ada. A CI build of it gave the same tokens as a local build at
+  94-100% of the speed. It has not been run on an RTX 50 card.
+- A folder path given to `run`, `chat`, `serve` or `bench` stands for the
+  GGUF file in it.
+- The release's check for portable GPU code failed on good builds
+  (`grep -q` with `pipefail`); fixed.
+
+Tests: CPU 428, CUDA 230.
+
+Next: adapter blending, step 1 of `docs/adapters-plan.md`.
+
 ## Page and command line on par, 2026-12-26
 
 Part of v2026.12.25.
@@ -23,8 +42,6 @@ Part of v2026.12.25.
 
 Checked: CPU 427 tests and CUDA 229 tests pass; the page in a real browser,
 with tools, with adapters and at phone width.
-
-Next: publish v2026.12.25, then adapter blending (`docs/adapters-plan.md`).
 
 ## Release fixes from an outside audit, and the download site, 2026-12-26
 
