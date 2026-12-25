@@ -114,9 +114,23 @@ pub fn find(dirs: &[PathBuf], name: &str) -> Result<Model> {
     }
 }
 
-/// `given` as a path if there is something, else the model of that name.
+/// `given` as a path if there is something, else the model of that name. A
+/// folder without safetensors stands for the GGUF file in it.
 pub fn resolve(given: &str) -> Result<String> {
-    if Path::new(given).exists() {
+    let path = Path::new(given);
+    if path.is_dir() {
+        let files: Vec<_> = std::fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
+        let mut ggufs: Vec<_> = files.iter().filter(|p| is_gguf(&name_of(p))).map(|p| p.display().to_string()).collect();
+        if ggufs.is_empty() || files.iter().any(|p| is_weights(&name_of(p))) {
+            return Ok(given.to_string());
+        }
+        if ggufs.len() == 1 {
+            return Ok(ggufs.remove(0));
+        }
+        ggufs.sort();
+        bail!("{given} holds several models; give one of them: {}", ggufs.join(", "));
+    }
+    if path.exists() {
         return Ok(given.to_string());
     }
     Ok(find(&folders(Vec::new())?, given)?.path.to_string_lossy().to_string())
@@ -218,6 +232,18 @@ mod tests {
         assert_eq!(adapters(&dirs), [("ad".to_string(), d.join("ad"))]);
         assert_eq!(find(&dirs, "A")?.name, "a.gguf");
         assert!(find(&dirs, "b").is_err());
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_stands_for_its_only_gguf() -> Result<()> {
+        let d = at("folder", &["one/a.gguf", "one/mmproj-a.gguf", "one/graph.ir.constants.safetensors", "two/a.gguf", "two/b.gguf", "hf/model.safetensors", "hf/a.gguf"])?;
+        let get = |f: &str| resolve(&d.join(f).to_string_lossy());
+        assert_eq!(Path::new(&get("one")?), d.join("one/a.gguf"));
+        assert!(get("two").is_err_and(|e| e.to_string().contains("b.gguf")));
+        assert_eq!(Path::new(&get("hf")?), d.join("hf"));
+        assert_eq!(Path::new(&get("two/a.gguf")?), d.join("two/a.gguf"));
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }
