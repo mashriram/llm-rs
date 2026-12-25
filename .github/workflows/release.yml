@@ -78,7 +78,8 @@ jobs:
       - name: Archive
         run: |
           if [ -n "${{ matrix.suffix }}" ]; then
-            cuobjdump --list-ptx target/release/llm | grep -q ptx || { echo "::error::no portable GPU code"; exit 1; }
+            # Not `grep -q`: it stops reading early, which pipefail counts as a failure.
+            cuobjdump --list-ptx target/release/llm | grep ptx > /dev/null || { echo "::error::no portable GPU code"; exit 1; }
           fi
           name=llm-rs-linux-${{ matrix.arch }}${{ matrix.suffix }}
           mkdir -p out "$name"
