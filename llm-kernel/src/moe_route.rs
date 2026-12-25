@@ -48,6 +48,10 @@ extern "C" __global__ void moe_route(const float* __restrict__ x, unsigned int* 
             for (int h = NT / 2; h > 0; h >>= 1) { if (t < h) part[t] += part[t + h]; __syncthreads(); }
             sum = part[0];
         }
+        // Nothing compares above -inf when a row is all NaN: name a real
+        // expert, so that the lookup stays in bounds and the NaN shows.
+        if (t == 0 && red[0].e >= n) red[0].e = c;
+        __syncthreads();
         const float p = __expf(red[0].v - top) / sum;
         kept += p;
         if (t == 0) { chosen[c] = red[0].e; oi[c] = (unsigned int)red[0].e; ow[c] = p; }

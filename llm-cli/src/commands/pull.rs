@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -302,7 +302,11 @@ async fn fetch_tree(client: &reqwest::Client, repo: &str) -> Result<Vec<TreeEntr
         .json()
         .await
         .context("failed to parse huggingface.co file-listing response")?;
-    Ok(entries.into_iter().filter(|e| e.kind == "file").collect())
+    let files: Vec<TreeEntry> = entries.into_iter().filter(|e| e.kind == "file").collect();
+    if let Some(bad) = files.iter().find(|e| !stays_inside(&e.path)) {
+        bail!("{repo} lists {:?}, which would be saved outside the download folder", bad.path);
+    }
+    Ok(files)
 }
 
 /// Extract a human-readable quant label (Q4_K_M, Q8_0, F16, IQ4_XS, ...)
@@ -449,6 +453,14 @@ fn print_hardware_summary(profile: &HardwareProfile) {
     );
 }
 
+/// Whether a file name from the hub stays below the folder it is joined to.
+fn stays_inside(name: &str) -> bool {
+    let plain = |c| matches!(c, std::path::Component::Normal(_));
+    // Backslashes and colons are separators and drives on Windows only, so
+    // `components` does not see them elsewhere.
+    !name.is_empty() && !name.contains(['\\', ':']) && std::path::Path::new(name).components().all(plain)
+}
+
 async fn download_file(
     client: &reqwest::Client,
     repo: &str,
@@ -456,6 +468,7 @@ async fn download_file(
     output_dir: &std::path::Path,
     force: bool,
 ) -> Result<()> {
+    ensure!(stays_inside(filename), "{filename:?} would be saved outside the download folder");
     let dest = output_dir.join(filename);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -631,4 +644,17 @@ fn urlencode(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_files_stay_in_the_download_folder() {
+        assert!(stays_inside("model.gguf") && stays_inside("sub/model-00001-of-2.safetensors"));
+        for bad in ["", "/etc/x", "../x", "a/../../x", "..\\x", "C:\\x", "C:x"] {
+            assert!(!stays_inside(bad), "{bad}");
+        }
+    }
 }

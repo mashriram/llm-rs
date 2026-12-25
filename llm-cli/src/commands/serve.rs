@@ -61,7 +61,8 @@ pub struct ServeArgs {
     #[arg(long = "mmproj", alias = "mmproj-path")]
     pub mmproj_path: Option<String>,
 
-    /// Optional Bearer API key required on /v1/* endpoints (also reads LLM_API_KEY env var).
+    /// API key required on /v1/*, /metrics and the dashboard (also reads LLM_API_KEY env var).
+    /// A browser asks for it as a password.
     #[arg(long)]
     pub api_key: Option<String>,
 

@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
-use super::{follow, Log};
+use super::{follow, private_file, Log};
 
 const MODERN: &str = "2026-07-28";
 /// The newest version with a session; the server may choose an older one.
@@ -31,6 +31,10 @@ const LEGACY: &str = "2025-11-25";
 /// The first start downloads the server.
 const START: Duration = Duration::from_secs(300);
 const CALL: Duration = Duration::from_secs(120);
+/// Most bytes one answer of a server may take.
+const MOST: usize = 32 << 20;
+/// Most pages of a tool list, for a server whose list never ends.
+const PAGES: usize = 100;
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub(super) struct Entry {
@@ -245,13 +249,13 @@ impl Connection {
                 let answer = id.map(|id| {
                     let (tx, rx) = oneshot::channel();
                     waiting.lock().insert(id, tx);
-                    rx
+                    (rx, Forget(waiting.clone(), id))
                 });
                 let mut stdin = stdin.lock().await;
                 stdin.write_all(format!("{message}\n").as_bytes()).await.context("the tool server has stopped")?;
                 stdin.flush().await.context("the tool server has stopped")?;
                 drop(stdin);
-                let Some(answer) = answer else { return Ok(Value::Null) };
+                let Some((answer, _forget)) = answer else { return Ok(Value::Null) };
                 answer.await.map_err(|_| anyhow!("the tool server has stopped"))?.map_err(anyhow::Error::new)
             }
             Link::Web { http, entry, session } => {
@@ -281,10 +285,16 @@ impl Connection {
                     r = r.header("mcp-session-id", s);
                 }
                 let mut r = r.send().await.with_context(|| format!("{url} does not answer"))?;
+                let mut left = MOST;
+                ensure!(!r.status().is_redirection(), "{url} sends its requests to another server; if you trust that one, enter its address");
                 ensure!(r.status() != reqwest::StatusCode::UNAUTHORIZED, "{url} wants a sign-in; put its token under \"headers\" in mcp.json");
                 if !r.status().is_success() {
                     let status = r.status();
-                    let body = serde_json::from_slice::<Value>(&r.bytes().await.unwrap_or_default()).ok();
+                    let mut body = Vec::new();
+                    while let Ok(Some(p)) = part(&mut r, &mut left).await {
+                        body.extend(p);
+                    }
+                    let body = serde_json::from_slice::<Value>(&body).ok();
                     if let Some(Err(refusal)) = body.filter(|b| b["error"].is_object()).map(result_of) {
                         return Err(refusal.into());
                     }
@@ -296,23 +306,36 @@ impl Connection {
                     *session.lock() = Some(s.to_string());
                 }
                 let Some(id) = id else { return Ok(Value::Null) };
-                // Plain JSON, or events of which one is the answer; the
-                // stream may stay open after it.
+                let events = r.headers().get("content-type").is_some_and(|t| t.as_bytes().starts_with(b"text/event-stream"));
                 let mut text = Vec::new();
+                if !events {
+                    while let Some(p) = part(&mut r, &mut left).await? {
+                        text.extend(p);
+                    }
+                    return result_of(serde_json::from_slice(&text).with_context(|| format!("{url} gave no readable answer"))?).map_err(anyhow::Error::new);
+                }
+                // One of the events is the answer; the stream may stay open
+                // after it. An event's data can take several lines.
+                let mut data = String::new();
                 loop {
-                    let part = r.chunk().await?;
-                    text.extend_from_slice(part.as_deref().unwrap_or_default());
-                    let read = String::from_utf8_lossy(&text);
-                    let ended = part.is_none();
-                    let whole = if ended { &read[..] } else { read.rsplit_once('\n').map_or("", |(done, _)| done) };
-                    for line in whole.lines().map(|l| l.strip_prefix("data:").unwrap_or(l)) {
-                        if let Some(m) = serde_json::from_str::<Value>(line).ok().filter(|m| m["id"] == id && m.get("method").is_none()) {
-                            return result_of(m).map_err(anyhow::Error::new);
+                    let p = part(&mut r, &mut left).await?;
+                    let ended = p.is_none();
+                    // A last event may lack the empty line that ends it.
+                    text.extend(p.unwrap_or_else(|| b"\n\n".to_vec()));
+                    let whole = text.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+                    for line in String::from_utf8_lossy(&text[..whole]).lines() {
+                        if let Some(d) = line.strip_prefix("data:") {
+                            data.push_str(d);
+                            data.push('\n');
+                        } else if line.is_empty() && !data.is_empty() {
+                            let m = serde_json::from_str::<Value>(&std::mem::take(&mut data)).ok();
+                            if let Some(m) = m.filter(|m| m["id"] == id && m.get("method").is_none()) {
+                                return result_of(m).map_err(anyhow::Error::new);
+                            }
                         }
                     }
-                    if ended {
-                        return result_of(serde_json::from_str(&read).with_context(|| format!("{url} gave no readable answer"))?).map_err(anyhow::Error::new);
-                    }
+                    text.drain(..whole);
+                    ensure!(!ended, "{url} ended without an answer");
                 }
             }
         }
@@ -358,7 +381,7 @@ impl Connection {
 
     async fn list(&self) -> Result<Vec<Value>> {
         let (mut tools, mut cursor) = (Vec::new(), Value::Null);
-        loop {
+        for _ in 0..PAGES {
             let params = if cursor.is_null() { json!({}) } else { json!({ "cursor": cursor }) };
             let mut page = self.request("tools/list", params).await?;
             tools.extend(page["tools"].as_array_mut().map(std::mem::take).unwrap_or_default());
@@ -428,6 +451,32 @@ fn missing(command: &str) -> String {
     }
 }
 
+/// Follows a redirect only to the same server: requests carry the user's keys
+/// and arguments, and another address could be a service on this machine.
+fn web_client() -> Result<reqwest::Client> {
+    let same = reqwest::redirect::Policy::custom(|to| {
+        let from = to.previous().first().map(reqwest::Url::origin);
+        if to.previous().len() < 5 && from == Some(to.url().origin()) { to.follow() } else { to.stop() }
+    });
+    Ok(reqwest::Client::builder().redirect(same).build()?)
+}
+
+/// Forgets a request nobody waits for any more, as after a time limit.
+struct Forget(Waiting, u64);
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
+/// The next part of an answer's body, with `left` as the bytes it may still have.
+async fn part(r: &mut reqwest::Response, left: &mut usize) -> Result<Option<Vec<u8>>> {
+    let Some(p) = r.chunk().await? else { return Ok(None) };
+    *left = left.checked_sub(p.len()).with_context(|| format!("the tool server's answer is larger than {} MB", MOST >> 20))?;
+    Ok(Some(p.to_vec()))
+}
+
 enum State {
     Starting,
     Ready { connection: Arc<Connection>, tools: Vec<Value> },
@@ -447,8 +496,8 @@ pub(super) struct Tools {
 }
 
 impl Tools {
-    pub(super) fn new(file: PathBuf, http: reqwest::Client) -> Self {
-        Self { file, http, running: Mutex::default() }
+    pub(super) fn new(file: PathBuf) -> Result<Self> {
+        Ok(Self { file, http: web_client()?, running: Mutex::default() })
     }
 
     fn config(&self) -> Result<Config> {
@@ -466,12 +515,7 @@ impl Tools {
         // It may hold keys, so only the user can read it; and it is replaced
         // whole, so it is never half written.
         let part = self.file.with_extension("json.part");
-        std::fs::write(&part, serde_json::to_string_pretty(config)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
-        }
+        std::io::Write::write_all(&mut private_file(&part)?, serde_json::to_string_pretty(config)?.as_bytes())?;
         std::fs::rename(&part, &self.file).with_context(|| format!("cannot write {}", self.file.display()))
     }
 
@@ -626,7 +670,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", post(serve))).await });
 
         let file = std::env::temp_dir().join(format!("llm_mcp_{}.json", std::process::id()));
-        let tools = Tools::new(file.clone(), reqwest::Client::new());
+        let tools = Tools::new(file.clone())?;
         assert!(tools.replace("{\"mcpServers\": {\"a\": {}}}").is_err() && tools.replace("nonsense").is_err());
         tools.replace(&json!({ "mcpServers": { "a": { "url": url, "headers": { "x-key": "k" }, "note": 1 }, "b": { "command": "no-such-program" } } }).to_string())?;
         let a = ready(&tools, "a").await;
@@ -669,11 +713,41 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let entry = Entry { url: Some(format!("http://{}/mcp", listener.local_addr()?)), ..Entry::default() };
         tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", post(serve))).await });
-        let c = Connection::open(&entry, &reqwest::Client::new(), &Log::default())?;
+        let c = Connection::open(&entry, &web_client()?, &Log::default())?;
         let tools = c.start().await?;
         assert_eq!(tools.iter().map(|t| &t["name"]).collect::<Vec<_>>(), ["ask"]);
         assert_eq!(c.call("ask", json!({ "in": { "city": "Zürich", "n": null } })).await?["content"][0]["text"], "ok");
         assert_eq!([header_text("us-west1"), header_text(" padded "), header_text("=?base64?literal?=")], ["us-west1", "=?base64?IHBhZGRlZCA=?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="]);
+        Ok(())
+    }
+
+    /// Servers that send requests elsewhere, never stop, or list for ever.
+    #[tokio::test]
+    async fn hostile_web_servers() -> Result<()> {
+        use axum::{body::Body, response::IntoResponse, routing::post, Json, Router};
+        static REACHED: AtomicU64 = AtomicU64::new(0);
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let elsewhere = format!("http://{}/", other.local_addr()?);
+        tokio::spawn(async move { axum::serve(other, Router::new().fallback(|| async { drop(REACHED.fetch_add(1, Ordering::Relaxed)) })).await });
+        let flood = || async {
+            let line = axum::body::Bytes::from(format!("data: {}\n", "x".repeat(1 << 20)));
+            let lines = futures_util::stream::repeat_with(move || Ok::<_, std::io::Error>(line.clone()));
+            ([("content-type", "text/event-stream")], Body::from_stream(lines)).into_response()
+        };
+        let endless = |Json(m): Json<Value>| async move { Json(json!({ "jsonrpc": "2.0", "id": m["id"], "result": { "tools": [], "nextCursor": "again" } })) };
+        let here = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", here.local_addr()?);
+        let app = Router::new()
+            .route("/away", post(move || async move { (axum::http::StatusCode::TEMPORARY_REDIRECT, [("location", elsewhere)]) }))
+            .route("/moved", post(|| async { (axum::http::StatusCode::TEMPORARY_REDIRECT, [("location", "/endless")]) }))
+            .route("/flood", post(flood))
+            .route("/endless", post(endless));
+        tokio::spawn(async move { axum::serve(here, app).await });
+        let open = |path: &str| Connection::open(&Entry { url: Some(format!("{base}{path}")), ..Entry::default() }, &web_client()?, &Log::default());
+        assert!(open("/away")?.list().await.is_err_and(|e| e.to_string().contains("another server")));
+        assert_eq!(REACHED.load(Ordering::Relaxed), 0);
+        assert!(open("/flood")?.list().await.is_err_and(|e| e.to_string().contains("larger than")));
+        assert!(open("/endless")?.list().await?.is_empty() && open("/moved")?.list().await?.is_empty());
         Ok(())
     }
 }

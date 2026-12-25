@@ -1,0 +1,7 @@
+The libraries in this folder (libcudart, libnvrtc, libnvrtc-builtins,
+libcurand, libcublas, libcublasLt) are unmodified parts of the NVIDIA CUDA
+Toolkit 12.4, (c) NVIDIA Corporation & affiliates. All rights reserved.
+
+They are not covered by the licence of llm-rs. They are distributed under the
+NVIDIA CUDA Toolkit End User License Agreement, for use by llm-rs only:
+https://docs.nvidia.com/cuda/eula/index.html

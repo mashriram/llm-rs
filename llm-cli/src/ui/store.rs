@@ -31,8 +31,11 @@ impl Store {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
+        if !path.exists() {
+            super::private_file(path)?;
+        }
         let db = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        // Conversations are private to the user.
+        // Conversations are private to the user, in older files too.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

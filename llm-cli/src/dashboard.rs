@@ -306,7 +306,7 @@ pub async fn frame(
 }
 
 /// Shows a server's dashboard in this terminal until `q` or Ctrl-C.
-pub async fn run_terminal(url: &str) -> anyhow::Result<()> {
+pub async fn run_terminal(url: &str, key: Option<&str>) -> anyhow::Result<()> {
     use ratatui::crossterm::event::{poll, read, Event, KeyCode, KeyModifiers};
     let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
     let target = format!("{}/metrics", url.trim_end_matches('/'));
@@ -315,9 +315,14 @@ pub async fn run_terminal(url: &str) -> anyhow::Result<()> {
     let result = async {
         loop {
             let started = Instant::now();
-            let got = async { client.get(&target).send().await?.error_for_status()?.text().await }.await;
+            let mut ask = client.get(&target);
+            if let Some(key) = key {
+                ask = ask.bearer_auth(key);
+            }
+            let got = async { ask.send().await?.error_for_status()?.text().await }.await;
             match got {
                 Ok(text) => history.push(&text, Instant::now()),
+                Err(e) if e.status() == Some(reqwest::StatusCode::UNAUTHORIZED) => history.lose(format!("{url} needs its key: --api-key")),
                 Err(_) => history.lose(format!("no answer from {url}")),
             }
             terminal.draw(|f| draw(f, &history))?;

@@ -209,6 +209,21 @@ fn find_vision_ir(path: &Path) -> Option<std::path::PathBuf> {
     dir.map(|d| d.join("vision.ir.json")).filter(|p| p.is_file())
 }
 
+/// Fewest and most pixels of an image in an image processor's configuration.
+/// Towers with native sizes store pixel counts under `shortest_edge` and
+/// `longest_edge`; others mean the edge, told apart by its size.
+fn pixel_limits(cfg: &serde_json::Value) -> (Option<usize>, Option<usize>) {
+    /// No image is limited to so few pixels (90 x 90), nor has such an edge.
+    const LONGEST_EDGE: usize = 8192;
+    let number = |v: &serde_json::Value| v.as_u64().and_then(|v| usize::try_from(v).ok());
+    let edge = |name: &str| cfg.get("size").and_then(|s| s.get(name)).and_then(number);
+    let (short, long) = (edge("shortest_edge"), edge("longest_edge"));
+    let is_edge = long.or(short).is_some_and(|v| v <= LONGEST_EDGE);
+    let area = |v: usize| if is_edge { v * v } else { v };
+    let direct = |name: &str| cfg.get(name).and_then(number);
+    (direct("min_pixels").or(short.map(area)), direct("max_pixels").or(long.map(area)))
+}
+
 impl VisionEncoder {
     pub fn load(path: &Path, device: &Device) -> Result<Self> {
         tracing::info!("Loading vision encoder mmproj / weights from {:?}", path);
@@ -477,13 +492,7 @@ impl VisionEncoder {
                     if let Some(s) = parse_f32_3("image_std") { image_std = Some(s); }
                 }
                 if !is_gguf {
-                    // Processors of towers with native sizes store pixel
-                    // counts here, whatever the names say.
-                    let pixels = |direct: &str, edge: &str| {
-                        cfg.get(direct).or_else(|| cfg.get("size")?.get(edge)).and_then(|v| v.as_u64()).map(|v| v as usize)
-                    };
-                    min_pixels = pixels("min_pixels", "shortest_edge");
-                    max_pixels = pixels("max_pixels", "longest_edge");
+                    (min_pixels, max_pixels) = pixel_limits(cfg);
                     if let Some(sz) = cfg.get("size") {
                         let parsed = sz.as_u64()
                             .or_else(|| sz.get("height").and_then(|v| v.as_u64()))
@@ -710,7 +719,8 @@ impl VisionEncoder {
             projection_dim,
             spatial_merge_size,
             is_deepstack_layers,
-            // `encode` maps [0, 1] to [-1, 1] itself for a pooled tower.
+            // `encode` maps [0, 1] to [-1, 1] itself for a pooled tower
+            // whose checkpoint asks for no normalization.
             image_mean: image_mean.unwrap_or(if pool > 1 { [0.0; 3] } else { [0.5; 3] }),
             image_std: image_std.unwrap_or(if pool > 1 { [1.0; 3] } else { [0.5; 3] }),
             transpose_square_weights,
@@ -799,7 +809,9 @@ impl VisionEncoder {
         let patch_emb_b = self.weights.get("vision.patch_embed.bias");
 
         let rescaled;
-        let pixel_values = if self.pool > 1 {
+        // Pixels normalized with the checkpoint's own mean are in [-1, 1] already.
+        let raw = self.image_mean == [0.0; 3] && self.image_std == [1.0; 3];
+        let pixel_values = if self.pool > 1 && raw {
             rescaled = ((pixel_values * 2.0)? - 1.0)?;
             &rescaled
         } else {
@@ -1547,6 +1559,17 @@ fn add_bias_if_matching(x: Tensor, bias: Option<&Tensor>, what: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_limits_are_pixels_or_edges() {
+        let of = |v: serde_json::Value| super::pixel_limits(&v);
+        let qwen = serde_json::json!({ "size": { "shortest_edge": 65536, "longest_edge": 16777216 } });
+        assert_eq!(of(qwen), (Some(65536), Some(16777216)));
+        let edges = serde_json::json!({ "size": { "shortest_edge": 384, "longest_edge": 768 } });
+        assert_eq!(of(edges), (Some(384 * 384), Some(768 * 768)));
+        let direct = serde_json::json!({ "min_pixels": 3136, "size": { "height": 224, "width": 224 } });
+        assert_eq!(of(direct), (Some(3136), None));
+    }
     use candle_core::IndexOp;
 
     #[test]

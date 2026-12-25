@@ -161,7 +161,12 @@ pub fn release_device_memory(device: &Device) -> Result<()> {
         // written before it is read, and trimming only releases memory that
         // no allocation uses.
         unsafe {
-            sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device()).result()?;
+            let found = sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device());
+            // Without pools (some Tegra and virtual GPUs) memory is freed at once.
+            if found == sys::cudaError_enum::CUDA_ERROR_NOT_SUPPORTED {
+                return Ok(());
+            }
+            found.result()?;
             sys::cuMemPoolTrimTo(pool, 0).result()?;
         }
     }

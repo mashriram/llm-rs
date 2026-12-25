@@ -205,6 +205,9 @@ pub fn matmul_t(dt: GgmlDType, w: &[u8], n: usize, k: usize, x: &[f32], m: usize
     if k % 32 != 0 || x.len() != m * k || w.len() < n * (k / 32) * bs {
         return Err(anyhow!("cpu_qgemv: bad shapes n={n} k={k} m={m} (x {}, w {} bytes)", x.len(), w.len()));
     }
+    if m == 0 || n == 0 {
+        return Ok(Vec::new());
+    }
     let nb = k / 32;
     let xq = quantize_x(x);
     let every: Vec<u32> = (0..m as u32).collect();

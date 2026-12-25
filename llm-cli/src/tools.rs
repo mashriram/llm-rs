@@ -76,6 +76,8 @@ pub(crate) const THOUGHT: &str = "a1Thought";
 pub(crate) const ANSWER: &str = "a2Answer";
 pub(crate) const NAME: &str = "a3Name";
 const QUOTE: &str = "<|\"|>";
+/// Levels of nested arguments that are read, as many as serde_json reads.
+const DEEPEST: usize = 128;
 
 /// The `<..>` or `[..]` that `text` starts with, white space aside.
 fn marker(text: &str) -> Option<&str> {
@@ -127,6 +129,30 @@ fn first(text: &str, marks: &[&str]) -> Option<(usize, usize)> {
     marks.iter().enumerate().filter_map(|(i, m)| text.find(m).map(|at| (at, i))).min()
 }
 
+/// Whether `text`, the beginning of a call's arguments, ends inside a quoted
+/// string, where a marker is only text.
+fn in_string(text: &str) -> bool {
+    if text.contains("<function=") {
+        return false; // values are not quoted
+    }
+    let (mut quoted, mut rest) = (None, text);
+    while let Some(c) = rest.chars().next() {
+        let step = if quoted != Some("\"") && rest.starts_with(QUOTE) {
+            quoted = if quoted.is_some() { None } else { Some(QUOTE) };
+            QUOTE.len()
+        } else if quoted == Some("\"") && c == '\\' {
+            1 + rest[1..].chars().next().map_or(0, char::len_utf8)
+        } else {
+            if c == '"' && quoted != Some(QUOTE) {
+                quoted = if quoted.is_some() { None } else { Some("\"") };
+            }
+            c.len_utf8()
+        };
+        rest = &rest[step..];
+    }
+    quoted.is_some()
+}
+
 /// Length of the end of `text` that could be the beginning of one of `marks`.
 fn partial(text: &str, marks: &[&str]) -> usize {
     let could = |n: &usize| marks.iter().any(|m| m.len() > *n && text.is_char_boundary(text.len() - n) && m.starts_with(&text[text.len() - n..]));
@@ -165,7 +191,8 @@ impl Splitter {
                 Mode::Bare => return out,
                 Mode::Tool(i) => {
                     let (open, close) = &calls[i];
-                    let Some(at) = self.held.find(close.as_str()) else { return out };
+                    let end = self.held.match_indices(close.as_str()).map(|(at, _)| at).find(|&at| !in_string(&self.held[..at]));
+                    let Some(at) = end else { return out };
                     let block: String = self.held.drain(..at + close.len()).collect();
                     self.finish_call(open, &block[..at], close, &mut out);
                     self.mode = Mode::Answer;
@@ -235,9 +262,18 @@ impl Splitter {
         let mut out = Vec::new();
         match self.mode {
             Mode::Tool(i) => {
-                let open = self.format.tool[i].0.clone();
+                let (open, close) = self.format.tool[i].clone();
                 let block = std::mem::take(&mut self.held);
-                self.finish_call(&open, &block, "", &mut out);
+                // A quote that never ended had hidden the end of the call.
+                match block.split_once(close.as_str()).filter(|_| parse_call(&block, &[]).is_none()) {
+                    Some((call, rest)) => {
+                        self.finish_call(&open, call, &close, &mut out);
+                        self.mode = Mode::Answer;
+                        self.held = rest.to_string();
+                        self.say(self.held.len(), &mut out);
+                    }
+                    None => self.finish_call(&open, &block, "", &mut out),
+                }
             }
             Mode::Bare => {
                 let text = std::mem::take(&mut self.held);
@@ -284,7 +320,7 @@ fn parse_call(block: &str, tools: &[Value]) -> Option<Vec<Piece>> {
     let brace = call.find('{')?;
     let name = call[..brace].trim();
     let mut rest = &call[brace..];
-    let arguments = loose_value(&mut rest)?;
+    let arguments = loose_value(&mut rest, DEEPEST)?;
     let named = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.:/".contains(c));
     (named && rest.trim().is_empty()).then(|| vec![Piece::Call { name: name.to_string(), arguments: arguments.to_string() }])
 }
@@ -320,7 +356,9 @@ fn tagged_call(f: &str, tools: &[Value]) -> Option<Piece> {
 }
 
 /// JSON with bare keys and `<|"|>` as quotes, as Gemma writes arguments.
-fn loose_value(s: &mut &str) -> Option<Value> {
+/// Refuses more than `depth` levels, which would exhaust the stack.
+fn loose_value(s: &mut &str, depth: usize) -> Option<Value> {
+    let depth = depth.checked_sub(1)?;
     *s = s.trim_start();
     if let Some(rest) = s.strip_prefix(QUOTE) {
         let (text, after) = rest.split_once(QUOTE)?;
@@ -348,7 +386,7 @@ fn loose_value(s: &mut &str) -> Option<Value> {
     while !s.starts_with(end) {
         if object {
             let key = if s.starts_with('"') || s.starts_with(QUOTE) {
-                let k = loose_value(s)?.as_str()?.to_string();
+                let k = loose_value(s, depth)?.as_str()?.to_string();
                 *s = s.trim_start().strip_prefix(':')?;
                 k
             } else {
@@ -356,9 +394,9 @@ fn loose_value(s: &mut &str) -> Option<Value> {
                 *s = rest;
                 k.trim().to_string()
             };
-            map.insert(key, loose_value(s)?);
+            map.insert(key, loose_value(s, depth)?);
         } else {
-            list.push(loose_value(s)?);
+            list.push(loose_value(s, depth)?);
         }
         *s = s.trim_start();
         match s.strip_prefix(',') {
@@ -469,8 +507,24 @@ mod tests {
     #[test]
     fn nested_loose_arguments() {
         let mut s = "{a:{b:[<|\"|>x, }<|\"|>,-1.5,true],\"c d\":null},e:[]}";
-        assert_eq!(loose_value(&mut s), Some(json!({"a": {"b": ["x, }", -1.5, true], "c d": null}, "e": []})));
+        assert_eq!(loose_value(&mut s, DEEPEST), Some(json!({"a": {"b": ["x, }", -1.5, true], "c d": null}, "e": []})));
         assert_eq!(s, "");
+        let deep = format!("<|tool_call>call:f{{a:{}<tool_call|>", "[".repeat(1 << 20));
+        let mut s = Splitter::new(Format::of(None), false, Some(&[]));
+        assert!(!s.push(&deep).iter().chain(&s.finish()).any(|p| matches!(p, Piece::Call { .. })));
+    }
+
+    #[test]
+    fn markers_inside_strings_are_text() {
+        for (text, value) in [
+            ("<|call:f{\"s\":\"a |> b\"}|>", "a |> b"),
+            ("<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"\\\"</tool_call>\"}}</tool_call>", "\"</tool_call>"),
+            ("<|tool_call>call:f{s:<|\"|>5\" <tool_call|><|\"|>}<tool_call|>", "5\" <tool_call|>"),
+        ] {
+            assert_eq!(split(text, false, Some(&[])), ("".into(), "".into(), vec![("f".into(), json!({ "s": value }))]), "{text}");
+        }
+        let broken = "<tool_call>{\"name: 1}</tool_call>after";
+        assert_eq!(split(broken, false, Some(&[])).1, broken);
     }
 
     #[test]
