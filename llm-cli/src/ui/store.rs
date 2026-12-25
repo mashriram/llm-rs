@@ -4,22 +4,26 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub struct Store(Connection);
 
 #[derive(Serialize)]
 pub struct Chat {
-    id: i64,
-    title: String,
-    model: String,
+    pub id: i64,
+    pub title: String,
+    pub model: String,
     updated: i64,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Message {
-    role: String,
-    content: String,
+    pub role: String,
+    pub content: String,
+    /// Thinking, tool calls and what they belong to, as in the chat API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
 }
 
 impl Store {
@@ -27,8 +31,11 @@ impl Store {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
+        if !path.exists() {
+            super::private_file(path)?;
+        }
         let db = Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        // Conversations are private to the user.
+        // Conversations are private to the user, in older files too.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -46,6 +53,10 @@ impl Store {
              CREATE INDEX IF NOT EXISTS messages_of_chat ON messages(chat, id);",
         )
         .with_context(|| format!("{} is not a usable chat file", path.display()))?;
+        // Files from before tools and thinking lack this column.
+        if db.prepare("SELECT extra FROM messages LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE messages ADD COLUMN extra TEXT")?;
+        }
         Ok(Self(db))
     }
 
@@ -61,18 +72,33 @@ impl Store {
     }
 
     pub fn messages(&self, chat: i64) -> Result<Vec<Message>> {
-        let mut q = self.0.prepare("SELECT role, content FROM messages WHERE chat = ?1 ORDER BY id")?;
-        let rows = q.query_map([chat], |r| Ok(Message { role: r.get(0)?, content: r.get(1)? }))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut q = self.0.prepare("SELECT role, content, extra FROM messages WHERE chat = ?1 ORDER BY id")?;
+        let rows = q.query_map([chat], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?)))?;
+        let read = |(role, content, extra): (_, _, Option<String>)| Ok(Message { role, content, extra: extra.map(|e| serde_json::from_str(&e)).transpose()? });
+        rows.map(|r| read(r?)).collect()
     }
 
     /// Whether the chat exists and the message was added.
-    pub fn add(&mut self, chat: i64, role: &str, content: &str) -> Result<bool> {
+    pub fn add(&mut self, chat: i64, m: &Message) -> Result<bool> {
         let t = self.0.transaction()?;
         if t.execute("UPDATE chats SET updated = unixepoch() WHERE id = ?1", [chat])? == 0 {
             return Ok(false);
         }
-        t.execute("INSERT INTO messages (chat, role, content) VALUES (?1, ?2, ?3)", params![chat, role, content])?;
+        t.execute("INSERT INTO messages (chat, role, content, extra) VALUES (?1, ?2, ?3, ?4)", params![chat, m.role, m.content, m.extra.as_ref().map(Value::to_string)])?;
+        t.commit()?;
+        Ok(true)
+    }
+
+    /// Puts `all` in place of a chat's messages, wholly or not at all.
+    pub fn replace(&mut self, chat: i64, all: &[Message]) -> Result<bool> {
+        let t = self.0.transaction()?;
+        if t.execute("UPDATE chats SET updated = unixepoch() WHERE id = ?1", [chat])? == 0 {
+            return Ok(false);
+        }
+        t.execute("DELETE FROM messages WHERE chat = ?1", [chat])?;
+        for m in all {
+            t.execute("INSERT INTO messages (chat, role, content, extra) VALUES (?1, ?2, ?3, ?4)", params![chat, m.role, m.content, m.extra.as_ref().map(Value::to_string)])?;
+        }
         t.commit()?;
         Ok(true)
     }
@@ -92,12 +118,24 @@ mod tests {
         let path = std::env::temp_dir().join(format!("llm_chats_{}.sqlite", std::process::id()));
         let mut s = Store::open(&path)?;
         let (a, b) = (s.create("first", "m")?, s.create("it's; DROP TABLE chats", "m")?);
-        assert!(s.add(a, "user", "hi 'there'")? && s.add(a, "assistant", "héllo\n")? && s.add(b, "user", "x")?);
-        assert!(!s.add(999, "user", "nobody")?);
+        let say = |role: &str, content: &str| Message { role: role.into(), content: content.into(), extra: None };
+        assert!(s.add(a, &say("user", "hi 'there'"))? && s.add(b, &say("user", "x"))?);
+        // As a file from before the `extra` column.
+        s.0.execute_batch("ALTER TABLE messages DROP COLUMN extra")?;
+        drop(s);
+        let mut s = Store::open(&path)?;
+        let extra = Some(serde_json::json!({ "reasoning_content": "hm" }));
+        assert!(s.add(a, &Message { extra: extra.clone(), ..say("assistant", "héllo\n") })?);
+        assert!(!s.add(999, &say("user", "nobody"))?);
         drop(s);
         let s = Store::open(&path)?;
         assert_eq!(s.chats()?.len(), 2);
         assert_eq!(s.messages(a)?.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["hi 'there'", "héllo\n"]);
+        assert_eq!(s.messages(a)?[1].extra, extra);
+        let mut s = s;
+        let new = vec![Message { extra: extra.clone(), ..say("user", "again") }, say("assistant", "yes")];
+        assert!(s.replace(a, &new)? && !s.replace(999, &new)?);
+        assert_eq!((s.messages(a)?, s.messages(b)?.len()), (new, 1));
         s.delete(a)?;
         assert_eq!((s.chats()?.len(), s.messages(a)?.len(), s.messages(b)?.len()), (1, 0, 1));
         drop(s);

@@ -73,6 +73,9 @@ pub struct ChatResponseMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// What the model thought before answering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
 }
@@ -124,6 +127,9 @@ pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    /// Not in OpenAI's API: the speed after the first token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,14 +149,24 @@ pub struct ChatCompletionResponse {
     pub usage: Usage,
 }
 
+/// A tool call in a stream: whole, with its position among the calls.
 #[derive(Debug, Serialize)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    #[serde(flatten)]
+    pub call: ToolCall,
+}
+
+#[derive(Debug, Serialize, Default)]
 pub struct DeltaMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCall>>,
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,10 +183,15 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    /// On the last chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ModelObject {
+    /// Used for what a request leaves out.
+    pub sampling: crate::models::Sampling,
     pub id: String,
     pub object: String,
     pub created: u64,
@@ -178,6 +199,18 @@ pub struct ModelObject {
     /// For an adapter: the base model it applies to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    pub capabilities: Capabilities,
+    /// Tokens one conversation can hold; 0 if unknown.
+    pub max_model_len: usize,
+}
+
+/// What the model's chat template supports.
+#[derive(Debug, Serialize, Clone, Copy)]
+pub struct Capabilities {
+    pub tools: bool,
+    /// Thinking can be switched with `chat_template_kwargs.enable_thinking`.
+    pub thinking: bool,
+    pub images: bool,
 }
 
 #[derive(Debug, Serialize)]

@@ -42,6 +42,30 @@ enum Command {
     /// Download a model from the Hugging Face Hub with hardware-aware quant selection
     Pull(commands::pull::PullArgs),
 
+    /// List the models and adapters on this computer
+    List(commands::manage::Folders),
+
+    /// Delete a model from this computer
+    Rm(commands::manage::RmArgs),
+
+    /// Search Hugging Face for models
+    Search { text: String },
+
+    /// List, print or delete the chats saved by `llm ui`
+    Chats {
+        #[command(subcommand)]
+        command: llm_cli::ui::manage::Chats,
+        /// SQLite file with the chats (default: the user's data folder)
+        #[arg(long, global = true)]
+        file: Option<std::path::PathBuf>,
+    },
+
+    /// List, add or remove the tools models can use in `llm ui`
+    Tools {
+        #[command(subcommand)]
+        command: llm_cli::ui::manage::ToolsCommand,
+    },
+
     /// Detect and display this machine's hardware profile (CUDA, Metal, CPU SIMD, RAM, VRAM)
     Devices,
 
@@ -89,7 +113,9 @@ fn main() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn run() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    // Warnings show unless RUST_LOG says otherwise, apart from the output.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     let cli = Cli::parse();
 
     match cli.command {
@@ -97,6 +123,11 @@ async fn run() -> anyhow::Result<()> {
         Command::Chat(args) => commands::chat::execute(args).await,
         Command::Run(args) => commands::run::execute(args).await,
         Command::Pull(args) => commands::pull::execute(args).await,
+        Command::List(folders) => commands::manage::list(folders),
+        Command::Rm(args) => commands::manage::rm(args),
+        Command::Search { text } => commands::manage::search(&text).await,
+        Command::Chats { command, file } => llm_cli::ui::manage::chats(command, file),
+        Command::Tools { command } => llm_cli::ui::manage::tools(command),
         Command::Devices => {
             commands::devices::execute();
             Ok(())

@@ -12,6 +12,8 @@
 //! once opened the address with the key it prints (see `guard`). Without the
 //! key, other users of a shared machine could read chats.
 
+pub mod manage;
+mod mcp;
 mod store;
 
 use std::collections::VecDeque;
@@ -20,7 +22,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -28,12 +30,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
-use store::Store;
+use mcp::Tools;
+use crate::models::{self, data_dir, Model};
+use store::{Message, Store};
 
 const HUB: &str = "https://huggingface.co";
 const LOG_LINES: usize = 200;
@@ -42,6 +46,11 @@ type Log = Arc<Mutex<VecDeque<String>>>;
 
 struct Running {
     model: String,
+    path: PathBuf,
+    /// What the server asks of every request, if anything.
+    key: Option<String>,
+    /// Whether other computers can reach it.
+    shared: bool,
     port: u16,
     child: Child,
     log: Log,
@@ -51,10 +60,24 @@ struct Running {
 struct Job {
     id: u64,
     repo: String,
+    /// `pull` or `bench`.
+    kind: &'static str,
     child: Child,
     log: Log,
     /// `None` while it runs, then whether it succeeded.
     done: Option<bool>,
+}
+
+trait Jobs {
+    fn push_job(&mut self, name: String, kind: &'static str, child: Child, log: Log) -> u64;
+}
+
+impl Jobs for Vec<Job> {
+    fn push_job(&mut self, repo: String, kind: &'static str, child: Child, log: Log) -> u64 {
+        let id = self.last().map_or(1, |j| j.id + 1);
+        self.push(Job { id, repo, kind, child, log, done: None });
+        id
+    }
 }
 
 pub struct Ui {
@@ -63,6 +86,7 @@ pub struct Ui {
     server: Mutex<Option<Running>>,
     jobs: Mutex<Vec<Job>>,
     store: Mutex<Store>,
+    tools: Tools,
 }
 
 type Shared = Arc<Ui>;
@@ -140,51 +164,9 @@ fn spawn(args: &[&std::ffi::OsStr], env: &[(&str, &str)]) -> Result<(Child, Log)
     Ok((child, log))
 }
 
-#[derive(Serialize)]
-struct Model {
-    name: String,
-    path: PathBuf,
-    format: &'static str,
-    bytes: u64,
-}
-
-/// Models in `dir` and the directories directly inside it: GGUF files, and
-/// directories with a `config.json` and safetensors files.
-fn models_in(dir: &Path, depth: usize, out: &mut Vec<Model>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let (mut weights, mut has_config) = (0u64, false);
-    for path in entries.flatten().map(|e| e.path()) {
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        if path.is_dir() {
-            if depth > 0 {
-                models_in(&path, depth - 1, out);
-            }
-            continue;
-        }
-        let bytes = path.metadata().map_or(0, |m| m.len());
-        let lower = name.to_lowercase();
-        if lower.ends_with(".gguf") && !lower.contains("mmproj") {
-            out.push(Model { name, path, format: "GGUF", bytes });
-        } else if lower.ends_with(".safetensors") && !lower.contains(".ir.") {
-            weights += bytes;
-        } else if name == "config.json" {
-            has_config = true;
-        }
-    }
-    if has_config && weights > 0 {
-        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        out.push(Model { name, path: dir.to_path_buf(), format: "safetensors", bytes: weights });
-    }
-}
-
 impl Ui {
     fn models(&self) -> Vec<Model> {
-        let mut out = Vec::new();
-        for d in &self.dirs {
-            models_in(d, 1, &mut out);
-        }
-        out.sort_by_key(|m| m.name.to_lowercase());
-        out
+        models::list(&self.dirs)
     }
 
     /// `(state, port)` of the server, without waiting for it.
@@ -223,13 +205,14 @@ async fn state(State(ui): State<Shared>) -> Answer {
                 Some(true) => "done",
                 Some(false) => "failed",
             };
-            json!({ "id": j.id, "repo": j.repo, "state": state, "log": j.log.lock().iter().rev().take(6).rev().collect::<Vec<_>>() })
+            json!({ "id": j.id, "repo": j.repo, "kind": j.kind, "state": state, "log": j.log.lock().iter().rev().take(8).rev().collect::<Vec<_>>() })
         })
         .collect();
     let u = ui.clone();
     let models = tokio::task::spawn_blocking(move || u.models()).await.map_err(|e| anyhow!(e))?;
     let (model, log) = server.unzip();
-    Ok(Json(json!({ "server": { "state": status, "port": port, "model": model, "log": log }, "jobs": jobs, "models": models })))
+    let shared = ui.server.lock().as_ref().is_some_and(|r| r.shared);
+    Ok(Json(json!({ "server": { "state": status, "port": port, "model": model, "log": log, "shared": shared }, "jobs": jobs, "models": models })))
 }
 
 #[derive(Deserialize)]
@@ -239,35 +222,113 @@ struct Load {
     cpu: bool,
     context: Option<u32>,
     tokenizer: Option<String>,
+    /// How exactly the context is kept: `--kv-cache`.
+    kv: Option<String>,
+    /// Always the same port, for other programs. Else any that is free.
+    port: Option<u16>,
+    #[serde(default)]
+    shared: bool,
+    key: Option<String>,
+}
+
+impl Ui {
+    fn model(&self, path: &Path) -> Result<Model, Failure> {
+        self.models().into_iter().find(|m| m.path == path).ok_or_else(|| refuse("that model is not in the models folder"))
+    }
+
+    /// Ends the running server and waits until its memory is free.
+    async fn end_server(&self) {
+        let old = self.server.lock().take();
+        if let Some(mut old) = old {
+            old.child.kill().await.ok();
+        }
+    }
 }
 
 async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
-    let model = ui.models().into_iter().find(|m| m.path == req.path).ok_or_else(|| refuse("that model is not in the models folder"))?;
-    // The old model's memory has to be free before the new one loads.
-    let old = ui.server.lock().take();
-    if let Some(mut old) = old {
-        old.child.kill().await.ok();
+    let model = ui.model(&req.path)?;
+    let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let (key, tokenizer) = (given(&req.key), given(&req.tokenizer));
+    if req.shared && key.is_none() {
+        return Err(refuse("set a key before you let other computers in"));
     }
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map_err(|e| anyhow!("no free port: {e}"))?.port();
-    let (port_text, context) = (port.to_string(), req.context.map(|c| c.to_string()));
-    let mut args: Vec<&std::ffi::OsStr> = vec!["serve".as_ref(), "--port".as_ref(), port_text.as_ref()];
-    if let Some(c) = &context {
-        args.extend::<[&std::ffi::OsStr; 2]>(["--context".as_ref(), c.as_ref()]);
+    ui.end_server().await;
+    let host = if req.shared { "0.0.0.0" } else { "127.0.0.1" };
+    let port = std::net::TcpListener::bind((host, req.port.unwrap_or(0)))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| refuse(format!("port {} is not free: {e}", req.port.unwrap_or(0))))?
+        .port();
+    let mut args: Vec<std::ffi::OsString> = ["serve", "--host", host, "--port"].map(Into::into).to_vec();
+    args.push(port.to_string().into());
+    if let Some(c) = req.context {
+        args.extend(["--context".into(), c.to_string().into()]);
     }
-    if let Some(t) = req.tokenizer.as_deref().filter(|t| !t.trim().is_empty()) {
-        args.extend::<[&std::ffi::OsStr; 2]>(["--tokenizer".as_ref(), t.trim().as_ref()]);
+    if let Some(t) = tokenizer {
+        args.push(format!("--tokenizer={t}").into());
     }
-    args.extend::<[&std::ffi::OsStr; 2]>(["--".as_ref(), model.path.as_os_str()]);
-    let (child, log) = spawn(&args, if req.cpu { &[("LLM_FORCE_CPU", "1")] } else { &[] })?;
-    *ui.server.lock() = Some(Running { model: model.name, port, child, log, ready: false });
+    if let Some(kv) = given(&req.kv) {
+        args.push(format!("--kv-cache={kv}").into());
+    }
+    if req.cpu {
+        args.push("--cpu".into());
+    }
+    // With an adapter folder the server is strict about model names, which
+    // other programs often leave at some default. So only if it is of use.
+    // The server follows no link out of these, so a linked adapter is named.
+    for (_, path) in models::adapters(&ui.dirs) {
+        let linked = path.is_symlink().then(|| path.canonicalize().ok()).flatten();
+        for dir in path.parent().into_iter().chain(linked.as_deref()) {
+            if !args.iter().any(|a| a == dir.as_os_str()) {
+                args.extend(["--lora-dir".into(), dir.into()]);
+            }
+        }
+    }
+    args.extend(["--".into(), model.path.clone().into()]);
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    // Not as an argument, which other users of the machine could see.
+    let (child, log) = spawn(&args, key.as_deref().map(|k| ("LLM_API_KEY", k)).as_slice())?;
+    *ui.server.lock() = Some(Running { model: model.name, path: model.path, key, shared: req.shared, port, child, log, ready: false });
     Ok(Json(json!({ "port": port })))
 }
 
-async fn stop(State(ui): State<Shared>) -> Answer {
-    let old = ui.server.lock().take();
-    if let Some(mut old) = old {
-        old.child.kill().await.ok();
+#[derive(Deserialize)]
+struct Chosen {
+    path: PathBuf,
+}
+
+async fn remove(State(ui): State<Shared>, Json(c): Json<Chosen>) -> Answer {
+    let model = ui.model(&c.path)?;
+    if ui.server.lock().as_ref().is_some_and(|r| r.path == model.path) {
+        ui.end_server().await;
     }
+    Ok(Json(json!({ "freed": models::remove(&ui.dirs, &model)? })))
+}
+
+/// Measures a model's speed in a process of its own.
+async fn bench(State(ui): State<Shared>, Json(c): Json<Chosen>) -> Answer {
+    let model = ui.model(&c.path)?;
+    if !matches!(ui.server_state().0, "stopped" | "failed") {
+        return Err(refuse("stop the loaded model first, so that the test has the memory to itself"));
+    }
+    let args = ["bench".as_ref(), "--concurrency=1,4,8".as_ref(), "--max-new-tokens=64".as_ref(), "--".as_ref(), model.path.as_os_str()];
+    let (child, log) = spawn(&args, &[])?;
+    ui.jobs.lock().push_job(model.name, "bench", child, log);
+    Ok(Json(json!({})))
+}
+
+/// What `llm devices` finds.
+async fn device() -> Answer {
+    let out = Command::new(std::env::current_exe().map_err(|e| anyhow!(e))?).arg("devices").env("NO_COLOR", "1").output().await.map_err(|e| anyhow!(e))?;
+    Ok(Json(json!({ "text": String::from_utf8_lossy(&out.stdout) })))
+}
+
+async fn adapters(State(ui): State<Shared>) -> Answer {
+    let found: Vec<Value> = models::adapters(&ui.dirs).into_iter().map(|(name, path)| json!({ "name": name, "path": path.canonicalize().unwrap_or(path) })).collect();
+    Ok(Json(json!(found)))
+}
+
+async fn stop(State(ui): State<Shared>) -> Answer {
+    ui.end_server().await;
     Ok(Json(json!({})))
 }
 
@@ -278,8 +339,8 @@ fn valid_repo(repo: &str) -> bool {
     repo.split_once('/').is_some_and(|(a, b)| part(a) && part(b))
 }
 
-async fn hub(ui: &Ui, path: &str, query: &[(&str, &str)]) -> Result<Value, Failure> {
-    let r = ui.http.get(format!("{HUB}/api/{path}")).query(query).timeout(Duration::from_secs(20)).send().await.map_err(|e| anyhow!("Hugging Face does not answer: {e}"))?;
+async fn hub(http: &reqwest::Client, path: &str, query: &[(&str, &str)]) -> Result<Value, Failure> {
+    let r = http.get(format!("{HUB}/api/{path}")).query(query).timeout(Duration::from_secs(20)).send().await.map_err(|e| anyhow!("Hugging Face does not answer: {e}"))?;
     if !r.status().is_success() {
         return Err(Failure(StatusCode::BAD_GATEWAY, format!("Hugging Face answered {}", r.status())));
     }
@@ -291,10 +352,14 @@ struct Search {
     q: String,
 }
 
+/// Text models on the hub that match `text`, the most downloaded first.
+pub async fn search_hub(http: &reqwest::Client, text: &str) -> Result<Vec<Value>> {
+    let found = hub(http, "models", &[("search", text.trim()), ("sort", "downloads"), ("limit", "20"), ("pipeline_tag", "text-generation")]).await.map_err(|f| anyhow!(f.1))?;
+    Ok(found.as_array().into_iter().flatten().map(|m| json!({ "repo": m["id"], "downloads": m["downloads"] })).collect())
+}
+
 async fn search(State(ui): State<Shared>, Query(s): Query<Search>) -> Answer {
-    let found = hub(&ui, "models", &[("search", s.q.trim()), ("sort", "downloads"), ("limit", "20"), ("pipeline_tag", "text-generation")]).await?;
-    let rows: Vec<Value> = found.as_array().into_iter().flatten().map(|m| json!({ "repo": m["id"], "downloads": m["downloads"] })).collect();
-    Ok(Json(json!(rows)))
+    Ok(Json(json!(search_hub(&ui.http, &s.q).await.map_err(|e| Failure(StatusCode::BAD_GATEWAY, format!("{e:#}")))?)))
 }
 
 /// The files of a repository one can choose between.
@@ -302,7 +367,7 @@ async fn files(State(ui): State<Shared>, Query(s): Query<Search>) -> Answer {
     if !valid_repo(&s.q) {
         return Err(refuse("a repository looks like owner/name"));
     }
-    let tree = hub(&ui, &format!("models/{}/tree/main", s.q), &[]).await?;
+    let tree = hub(&ui.http, &format!("models/{}/tree/main", s.q), &[]).await?;
     let all: Vec<(&str, u64)> = tree.as_array().into_iter().flatten().filter_map(|f| Some((f["path"].as_str()?, f["size"].as_u64().unwrap_or(0)))).collect();
     let gguf: Vec<Value> =
         all.iter().filter(|(p, _)| p.ends_with(".gguf") && !p.contains("mmproj")).map(|(p, b)| json!({ "file": p, "bytes": b })).collect();
@@ -330,10 +395,7 @@ async fn pull(State(ui): State<Shared>, Json(p): Json<Pull>) -> Answer {
         args.extend::<[&std::ffi::OsStr; 2]>(["--quant".as_ref(), f.as_ref()]);
     }
     let (child, log) = spawn(&args, &[])?;
-    let mut jobs = ui.jobs.lock();
-    let id = jobs.last().map_or(1, |j| j.id + 1);
-    jobs.push(Job { id, repo: p.repo, child, log, done: None });
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "id": ui.jobs.lock().push_job(p.repo, "pull", child, log) })))
 }
 
 async fn cancel(State(ui): State<Shared>, UrlPath(id): UrlPath<u64>) -> Answer {
@@ -357,6 +419,9 @@ async fn forward(State(ui): State<Shared>, req: Request) -> Response {
         return Failure(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large".into()).into_response();
     };
     let mut out = ui.http.request(parts.method, format!("http://127.0.0.1:{port}{path}")).body(body);
+    if let Some(key) = ui.server.lock().as_ref().and_then(|r| r.key.as_ref()) {
+        out = out.bearer_auth(key);
+    }
     if let Some(t) = parts.headers.get(header::CONTENT_TYPE) {
         out = out.header(header::CONTENT_TYPE, t);
     }
@@ -392,25 +457,88 @@ async fn chat(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>) -> Answer {
     Ok(Json(json!(ui.store.lock().messages(id)?)))
 }
 
-#[derive(Deserialize)]
-struct NewMessage {
-    role: String,
-    content: String,
-}
-
-async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(m): Json<NewMessage>) -> Answer {
-    if !matches!(m.role.as_str(), "user" | "assistant" | "system") {
+async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(m): Json<Message>) -> Answer {
+    if !known_role(&m.role) {
         return Err(refuse("unknown role"));
     }
-    if !ui.store.lock().add(id, &m.role, &m.content)? {
+    if !ui.store.lock().add(id, &m)? {
         return Err(Failure(StatusCode::NOT_FOUND, "no such chat".into()));
     }
     Ok(Json(json!({})))
 }
 
+/// Replaces a chat's messages: after an edit, a deletion or another try.
+async fn set_messages(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(all): Json<Vec<Message>>) -> Answer {
+    if all.iter().any(|m| !known_role(&m.role)) {
+        return Err(refuse("unknown role"));
+    }
+    if !ui.store.lock().replace(id, &all)? {
+        return Err(Failure(StatusCode::NOT_FOUND, "no such chat".into()));
+    }
+    Ok(Json(json!({})))
+}
+
+fn known_role(role: &str) -> bool {
+    matches!(role, "user" | "assistant" | "system" | "tool")
+}
+
 async fn delete_chat(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>) -> Answer {
     ui.store.lock().delete(id)?;
     Ok(Json(json!({})))
+}
+
+async fn tools(State(ui): State<Shared>) -> Answer {
+    // The file may have been changed by `llm tools` or by hand.
+    ui.tools.sync().ok();
+    Ok(Json(ui.tools.view()?))
+}
+
+/// A mistake in what the user asked for, not a fault here.
+fn told(r: Result<()>) -> Answer {
+    r.map(|()| Json(json!({}))).map_err(|e| refuse(format!("{e:#}")))
+}
+
+#[derive(Deserialize)]
+struct AddTool {
+    id: String,
+    folder: Option<String>,
+}
+
+async fn add_tool(State(ui): State<Shared>, Json(a): Json<AddTool>) -> Answer {
+    told(ui.tools.add(&a.id, a.folder.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct SetTool {
+    name: String,
+    /// Absent: remove it.
+    on: Option<bool>,
+}
+
+async fn set_tool(State(ui): State<Shared>, Json(s): Json<SetTool>) -> Answer {
+    told(ui.tools.set(&s.name, s.on))
+}
+
+#[derive(Deserialize)]
+struct ToolConfig {
+    text: String,
+}
+
+async fn tool_config(State(ui): State<Shared>, Json(c): Json<ToolConfig>) -> Answer {
+    told(ui.tools.replace(&c.text))
+}
+
+#[derive(Deserialize)]
+struct CallTool {
+    server: String,
+    tool: String,
+    arguments: Value,
+}
+
+async fn call_tool(State(ui): State<Shared>, Json(c): Json<CallTool>) -> Answer {
+    // A failure is an answer too: the model reads it and can try again.
+    let (text, failed) = ui.tools.call(&c.server, &c.tool, c.arguments).await.unwrap_or_else(|e| (format!("{e:#}"), true));
+    Ok(Json(json!({ "text": text, "failed": failed })))
 }
 
 /// Lets through what this page itself sends. The host must be this machine by
@@ -420,6 +548,16 @@ fn allowed(method: &Method, headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(n, _)| n);
     matches!(name, "127.0.0.1" | "localhost" | "[::1]") && (matches!(*method, Method::GET | Method::HEAD) || headers.contains_key("x-llm-ui"))
+}
+
+/// A new empty file that only this user can read, from its first moment.
+fn private_file(path: &Path) -> Result<std::fs::File> {
+    std::fs::remove_file(path).ok();
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    new.open(path).with_context(|| format!("cannot create {}", path.display()))
 }
 
 const COOKIE: &str = "llm_ui";
@@ -435,13 +573,7 @@ fn page_key(file: &Path) -> Result<String> {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let key = format!("{:032x}", rand::random::<u128>());
-    std::fs::remove_file(file).ok();
-    let mut new = std::fs::OpenOptions::new();
-    new.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
-    let mut f = new.open(file).with_context(|| format!("cannot create {}", file.display()))?;
-    std::io::Write::write_all(&mut f, key.as_bytes())?;
+    std::io::Write::write_all(&mut private_file(file)?, key.as_bytes())?;
     Ok(key)
 }
 
@@ -470,16 +602,21 @@ async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware
     }
 }
 
-/// The page and its API, over models in `dirs` and chats in the file `chats`.
-/// Answers only browsers that opened `/?key=` with `key`.
+/// The page and its API, over models in `dirs` and chats in the file
+/// `chats_file`, next to `mcp.json` with the tools. Answers only browsers that
+/// opened `/?key=` with `key`.
 pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router> {
     let ui = Arc::new(Ui {
         dirs,
+        tools: Tools::new(chats_file.with_file_name("mcp.json"))?,
         http: reqwest::Client::new(),
         server: Mutex::new(None),
         jobs: Mutex::new(Vec::new()),
         store: Mutex::new(Store::open(chats_file)?),
     });
+    if let Err(e) = ui.tools.sync() {
+        println!("Tools are off: {e:#}");
+    }
     Ok(Router::new()
         .route("/", get(|| async { Html(include_str!("page.html")) }))
         .route("/api/state", get(state))
@@ -489,8 +626,17 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router
         .route("/api/pull/{id}/cancel", post(cancel))
         .route("/api/load", post(load))
         .route("/api/stop", post(stop))
+        .route("/api/remove", post(remove))
+        .route("/api/bench", post(bench))
+        .route("/api/device", get(device))
+        .route("/api/adapters", get(adapters))
         .route("/api/chats", get(chats).post(new_chat))
-        .route("/api/chats/{id}", get(chat).post(add_message).delete(delete_chat))
+        .route("/api/chats/{id}", get(chat).post(add_message).put(set_messages).delete(delete_chat))
+        .route("/api/tools", get(tools))
+        .route("/api/tools/add", post(add_tool))
+        .route("/api/tools/set", post(set_tool))
+        .route("/api/tools/config", post(tool_config))
+        .route("/api/tools/call", post(call_tool))
         .route("/v1/{*path}", get(forward).post(forward))
         .route("/metrics", get(forward))
         .route("/dashboard", get(forward))
@@ -511,7 +657,8 @@ pub struct UiArgs {
     #[arg(short, long, default_value_t = 8090)]
     pub port: u16,
 
-    /// SQLite file chats are kept in (default: the user's data folder).
+    /// SQLite file chats are kept in, next to `mcp.json` with the tools
+    /// (default: the user's data folder).
     #[arg(long)]
     pub chats: Option<PathBuf>,
 
@@ -533,22 +680,9 @@ fn open_in_browser(url: &str) {
     }
 }
 
-fn data_dir() -> Result<PathBuf> {
-    let set = |v: &str| std::env::var_os(v).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = set("XDG_DATA_HOME").or_else(|| set("LOCALAPPDATA")).or_else(|| set("HOME").map(|h| h.join(".local/share")));
-    match base {
-        Some(b) => Ok(b.join("llm-rs")),
-        None => bail!("no data folder found; pass --chats and --models-dir"),
-    }
-}
-
 pub async fn execute(args: UiArgs) -> Result<()> {
     let chats = args.chats.map_or_else(|| data_dir().map(|d| d.join("chats.sqlite")), Ok)?;
-    let dirs = match args.models_dirs {
-        given if !given.is_empty() => given,
-        _ if Path::new("models").is_dir() => vec!["models".into()],
-        _ => vec![data_dir()?.join("models")],
-    };
+    let dirs = models::folders(args.models_dirs)?;
     let key = page_key(&chats.with_file_name("ui-key"))?;
     let app = router(dirs, &chats, &key)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.with_context(|| format!("port {} is not free", args.port))?;
@@ -624,21 +758,5 @@ mod tests {
         for bad in ["", "qwen", "--list/x", "a/--force", "a/b/c", "../x", "a/..", "a/b?x=1", "a b/c"] {
             assert!(!valid_repo(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn models_are_files_and_folders() -> Result<()> {
-        let d = std::env::temp_dir().join(format!("llm_ui_models_{}", std::process::id()));
-        std::fs::create_dir_all(d.join("hf"))?;
-        for f in ["a.gguf", "mmproj-a.gguf", "hf/config.json", "hf/model.safetensors", "hf/graph.ir.constants.safetensors"] {
-            std::fs::write(d.join(f), "12345")?;
-        }
-        let mut found = Vec::new();
-        models_in(&d, 1, &mut found);
-        found.sort_by_key(|m| m.name.clone());
-        let got: Vec<_> = found.iter().map(|m| (m.name.as_str(), m.format, m.bytes)).collect();
-        assert_eq!(got, [("a.gguf", "GGUF", 5), ("hf", "safetensors", 5)]);
-        std::fs::remove_dir_all(&d)?;
-        Ok(())
     }
 }

@@ -38,7 +38,7 @@ use llm_scheduler::engine::ServingEngine;
 
 #[derive(Args, Debug)]
 pub struct BenchArgs {
-    /// Path to the model file (GGUF) or model directory (safetensors).
+    /// Name of a model, as `llm list` shows it, or the path of a GGUF file or safetensors folder.
     #[arg(value_name = "MODEL")]
     pub model_path: String,
 
@@ -102,9 +102,10 @@ struct RequestOutcome {
     tokens_generated: usize,
 }
 
-pub async fn execute(args: BenchArgs) -> anyhow::Result<()> {
+pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     log_compiled_backend_support();
 
+    args.model_path = llm_cli::models::resolve(&args.model_path)?;
     let model_path = std::path::Path::new(&args.model_path);
     if !model_path.exists() {
         anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
