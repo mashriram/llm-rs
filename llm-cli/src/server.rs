@@ -256,7 +256,9 @@ pub async fn models(
     let capabilities = Capabilities {
         tools: template.contains("tools"),
         thinking: template.contains("enable_thinking"),
-        images: state.meta.has_vision_encoder,
+        // What `llm_core::media::inspect` accepts, not what a config mentions.
+        images: state.meta.image_sizing.is_some(),
+        audio: state.meta.audio_token_count.is_some(),
     };
     let mut data = vec![ModelObject {
         sampling,

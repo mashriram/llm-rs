@@ -33,6 +33,9 @@ pub struct Model {
     pub path: PathBuf,
     pub format: &'static str,
     pub bytes: u64,
+    /// Whether files for reading images are there: a projector next to a GGUF
+    /// file, or a vision part in the `config.json`.
+    pub images: bool,
 }
 
 fn name_of(path: &Path) -> String {
@@ -64,7 +67,8 @@ fn models_in(dir: &Path, depth: usize, out: &mut Vec<Model>) {
         }
         let bytes = path.metadata().map_or(0, |m| m.len());
         if is_gguf(&name) {
-            out.push(Model { name, path, format: "GGUF", bytes });
+            let images = llm_core::backends::candle::find_mmproj_path(&path).is_some();
+            out.push(Model { name, path, format: "GGUF", bytes, images });
         } else if is_weights(&name) {
             weights += bytes;
         } else if name == "config.json" {
@@ -72,7 +76,9 @@ fn models_in(dir: &Path, depth: usize, out: &mut Vec<Model>) {
         }
     }
     if has_config && weights > 0 {
-        out.push(Model { name: name_of(dir), path: dir.to_path_buf(), format: "safetensors", bytes: weights });
+        let config = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
+        let images = config.contains("\"vision_config\"");
+        out.push(Model { name: name_of(dir), path: dir.to_path_buf(), format: "safetensors", bytes: weights, images });
     }
 }
 

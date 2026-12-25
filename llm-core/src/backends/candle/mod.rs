@@ -35,7 +35,8 @@ mod vulkan_resident;
 use diagnostics::{log_weight_placement, profile_operator_category};
 use dtype::{is_float_dtype, native_half_dtype, probe_bf16_matmul};
 use kv_budget::auto_kv_dtype;
-use model_files::{find_eos_in_gguf_tokens, find_eos_in_hf_tokenizer_files, find_mmproj_path, silent_wav_16k};
+use model_files::{find_eos_in_gguf_tokens, find_eos_in_hf_tokenizer_files, silent_wav_16k};
+pub use model_files::find_mmproj_path;
 use vulkan::matmul_groups;
 use crate::backends::kv_cache::{
     dequantize, generate_hadamard_orthogonal, quantize, rebuild_history, update_block_tensor, BlockData, KvHistory,

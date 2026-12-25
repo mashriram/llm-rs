@@ -272,6 +272,8 @@ async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
     if req.cpu {
         args.push("--cpu".into());
     }
+    // A chat is sent whole each time, with its images and clips.
+    args.push(format!("--max-body-bytes={MAX_BODY}").into());
     // With an adapter folder the server is strict about model names, which
     // other programs often leave at some default. So only if it is of use.
     // The server follows no link out of these, so a linked adapter is named.
@@ -409,13 +411,16 @@ async fn cancel(State(ui): State<Shared>, UrlPath(id): UrlPath<u64>) -> Answer {
 }
 
 /// Passes a request on to the running model server.
+/// Largest request the page can make.
+const MAX_BODY: usize = 64 << 20;
+
 async fn forward(State(ui): State<Shared>, req: Request) -> Response {
     let ("running", Some(port)) = ui.server_state() else {
         return Failure(StatusCode::SERVICE_UNAVAILABLE, "no model is running".into()).into_response();
     };
     let (parts, body) = req.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    let Ok(body) = axum::body::to_bytes(body, 64 << 20).await else {
+    let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return Failure(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large".into()).into_response();
     };
     let mut out = ui.http.request(parts.method, format!("http://127.0.0.1:{port}{path}")).body(body);
@@ -642,7 +647,7 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router
         .route("/dashboard", get(forward))
         .route("/dashboard/frame", get(forward))
         .layer(axum::middleware::from_fn_with_state(Arc::<str>::from(key), guard))
-        .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(ui))
 }
 

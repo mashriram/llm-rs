@@ -7,6 +7,12 @@ Part of v2026.12.25.
 - Page: try again, copy, edit, delete and versions of an answer; settings for
   instructions, sampling, answer length and adapter; load settings for context
   precision, port, key and network; delete a model; measure its speed.
+- Images and sound in the chat: attach, paste, drop, record. The browser turns
+  them into what the engine reads. `llm run --image --audio`; several files in
+  one line of `llm chat`. `/v1/models` says `images` and `audio` as the loaded
+  encoders accept them.
+- Fixed: a message with the text `<image>` or `<audio>`, such as a question
+  about HTML, was refused.
 - Command line: `llm list`, `rm`, `search`, `chats`, `tools`; model names
   instead of paths; `serve --kv-cache --cpu` and several `--lora-dir`.
 - `usage.tokens_per_second` in chat answers. The page used to time from the
@@ -15,7 +21,7 @@ Part of v2026.12.25.
   (was 1.1). `llm pull` saves to the user's data folder unless there is a
   `models` folder here.
 
-Checked: CPU 425 tests and CUDA 227 tests pass; the page in a real browser,
+Checked: CPU 427 tests and CUDA 229 tests pass; the page in a real browser,
 with tools, with adapters and at phone width.
 
 Next: publish v2026.12.25, then adapter blending (`docs/adapters-plan.md`).

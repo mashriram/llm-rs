@@ -4,7 +4,7 @@ use llm_scheduler::engine::ServingEngine;
 use llm_core::types::{InferRequest, SampleParams};
 use clap::Args;
 use llm_cli::{
-    ChatMessage, consume_generation, load_candle_backend, log_compiled_backend_support,
+    AUDIO_MARKER, ChatMessage, IMAGE_MARKER, consume_generation, expand_media_placeholders, load_candle_backend, log_compiled_backend_support,
     maybe_prepend_bos, print_gen_stats, render_prompt, resolve_eos_token_ids,
     resolve_tokenizer_path,
 };
@@ -50,6 +50,14 @@ pub struct RunArgs {
     /// Explicit path to multimodal projector (mmproj) GGUF file.
     #[arg(long = "mmproj", alias = "mmproj-path")]
     pub mmproj_path: Option<String>,
+
+    /// Image to show the model (JPEG or PNG). Repeatable.
+    #[arg(long = "image", value_name = "FILE")]
+    pub images: Vec<std::path::PathBuf>,
+
+    /// Clip for the model to hear (WAV, MP3 or M4A, up to 30 s). Repeatable.
+    #[arg(long = "audio", value_name = "FILE")]
+    pub audio: Vec<std::path::PathBuf>,
 
     /// Maximum number of tokens to generate.
     #[arg(short = 'n', long, default_value_t = 128)]
@@ -101,16 +109,21 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         meta.hidden_dim
     );
 
+    let sources = |files: Vec<std::path::PathBuf>| files.into_iter().map(llm_core::types::MediaSource::Path).collect();
+    let media = llm_core::types::MediaInputs { images: sources(args.images), audio: sources(args.audio) };
+    let media_tokens = llm_core::media::inspect(&media, &meta)?;
+
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
     let engine = Arc::new(ServingEngine::new(backend, 1024));
     let mut rx = engine.subscribe();
 
-    let prompt = render_prompt(
-        &[ChatMessage { role: "user".to_string(), content: user_prompt.clone() }],
-        &meta,
-    );
+    let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);
+    let content = markers(IMAGE_MARKER, media.images.len()) + &markers(AUDIO_MARKER, media.audio.len()) + &user_prompt;
+    let prompt = render_prompt(&[ChatMessage { role: "user".to_string(), content }], &meta);
+    let prompt = expand_media_placeholders(&prompt, &tokenizer, &media_tokens)?;
     let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
     maybe_prepend_bos(&mut prompt_tokens, &meta);
+    llm_core::media::check_placeholders(&prompt_tokens, &media_tokens)?;
     let prompt_len = prompt_tokens.len();
     println!("Prompt ({} tokens): \"{}\"", prompt_len, user_prompt);
     println!("Prompt token IDs: {:?}", prompt_tokens);
@@ -127,7 +140,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
             max_new_tokens: args.max_new_tokens,
             ignore_eos: false,
         },
-        media: Default::default(),
+        media,
         adapter: None,
     };
 

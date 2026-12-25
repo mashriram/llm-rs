@@ -77,7 +77,7 @@ pub(super) fn find_eos_in_hf_tokenizer_files(model_dir: &Path, candidates: &[&st
 /// Previously this ~50-line block was duplicated 3 times (once each for
 /// mmproj-metadata merging, VisionEncoder loading, and AudioEncoder loading) —
 /// factored into this single helper so the discovery logic can't drift.
-pub(super) fn find_mmproj_path(base_path: &Path) -> Option<std::path::PathBuf> {
+pub fn find_mmproj_path(base_path: &Path) -> Option<std::path::PathBuf> {
     let base = base_path.to_string_lossy();
     // Strip any quantisation suffix (e.g. .Q4_K_M, .Q8_0, .BF16, .F16) and the
     // .gguf extension to get the base model name stem.

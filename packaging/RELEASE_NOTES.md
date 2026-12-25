@@ -17,6 +17,7 @@ Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the addre
 ## The page
 
 - Chat with thinking shown apart from the answer. Try again, copy, edit, and go back to earlier versions of an answer.
+- Show pictures to models that can see and play sound to models that can hear: attach, paste, drop, or record your voice. In a terminal: `llm run --image FILE --audio FILE`.
 - Settings for the model's instructions, temperature, top-p, top-k, repetition penalty, answer length and fine-tuning adapter.
 - Search, download, load, delete and speed-test models, with load settings for device, context, port, key and network sharing.
 - Tools for models that can use them (MCP, local programs or Streamable HTTP). None is installed until you add it, and the page asks before a model uses one. Servers that need an OAuth sign-in are not supported yet.

@@ -30,13 +30,13 @@ where
                         if !out.is_empty() && !out.ends_with('\n') {
                             out.push('\n');
                         }
-                        out.push_str("<image>");
+                        out.push_str(crate::media::IMAGE_MARKER);
                     }
                     Some("input_audio") | Some("audio") => {
                         if !out.is_empty() && !out.ends_with('\n') {
                             out.push('\n');
                         }
-                        out.push_str("<audio>");
+                        out.push_str(crate::media::AUDIO_MARKER);
                     }
                     _ => {}
                 }
@@ -211,6 +211,7 @@ pub struct Capabilities {
     /// Thinking can be switched with `chat_template_kwargs.enable_thinking`.
     pub thinking: bool,
     pub images: bool,
+    pub audio: bool,
 }
 
 #[derive(Debug, Serialize)]

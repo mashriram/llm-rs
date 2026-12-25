@@ -361,6 +361,7 @@ Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to 
 | Load with device, context, context precision, port, API key, network sharing | `llm serve --cpu --context --kv-cache --port --api-key --host` |
 | Delete a model, measure its speed | `llm rm`, `llm bench` |
 | Instructions, temperature, top-p, top-k, repetition penalty, answer length | `llm chat` options, or the same fields of an API request |
+| Attach images and sound, or record your voice | `llm run --image FILE --audio FILE`, `/image` and `/audio` in `llm chat` |
 | Choose a fine-tuning adapter | `llm serve --lora-dir`, then its name as `model` in a request |
 | Saved chats | `llm chats list`, `show`, `rm` |
 | Tools for models (MCP) | `llm tools list`, `add`, `on`, `off`, `rm` |
@@ -368,6 +369,11 @@ Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to 
 
 Under each answer: try again, copy, edit, and the earlier versions. Sampling
 starts from the model's own `generation_config.json` where it has one.
+
+Models marked `images` can see; some, such as Gemma-4, also hear. Attach, paste or
+drop files on the chat. Large pictures are scaled to 2048 pixels and sound is
+cut at 30 seconds, the longest a model takes; the page says so. Files are kept
+with the chat in the same SQLite file.
 
 Tools are not installed until you add one. A tool is an MCP server, either a
 local program or a Streamable HTTP address, and the page asks before a model

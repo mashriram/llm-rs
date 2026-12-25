@@ -433,7 +433,7 @@ fn test_openai_multimodal_array_content_deserialization() {
     }"#;
     let req: ChatCompletionRequest = serde_json::from_str(payload).unwrap();
     assert_eq!(req.messages.len(), 1);
-    assert!(req.messages[0].content.contains("<image>"));
+    assert!(req.messages[0].content.contains(llm_cli::IMAGE_MARKER));
     assert!(req.messages[0].content.contains("Describe this image."));
 }
 

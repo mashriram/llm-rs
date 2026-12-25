@@ -1,8 +1,13 @@
 //! Image/audio inputs in chat requests: extraction from the request body
-//! and expansion of `<image>`/`<audio>` markers into placeholder tokens.
+//! and expansion of their markers into placeholder tokens.
 
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::media::MediaTokens;
+
+/// Stand in a message for an attached image or clip until the prompt is built.
+/// Of private-use characters, so that text about `<image>` tags is only text.
+pub const IMAGE_MARKER: &str = "\u{E000}image\u{E001}";
+pub const AUDIO_MARKER: &str = "\u{E000}audio\u{E001}";
 
 /// Pick the tokenizer's single-token placeholder (and optional start/end
 /// wrapper tokens) for one media kind. Candidates are tried in order; the
@@ -32,7 +37,7 @@ fn media_tokens(
     Ok((pad, wrap))
 }
 
-/// Replace each `<image>` / `<audio>` marker in a rendered prompt with the
+/// Replace each [`IMAGE_MARKER`] / [`AUDIO_MARKER`] in a rendered prompt with the
 /// model's real placeholder run, one per attached item and as long as that
 /// item has embeddings (`llm_core::media::inspect`). The number of markers
 /// must equal the number of attached items of that kind.
@@ -45,14 +50,14 @@ pub fn expand_media_placeholders(
     let specs: [(&str, &str, &[usize], &[&'static str], &[(&'static str, &'static str)]); 2] = [
         (
             "image",
-            "<image>",
+            IMAGE_MARKER,
             &media.images,
             &["<|image_pad|>", "<|image|>", "<image>", "<image_soft_token>"],
             &[("<|vision_start|>", "<|vision_end|>"), ("<|image>", "<image|>"), ("<start_of_image>", "<end_of_image>")],
         ),
         (
             "audio",
-            "<audio>",
+            AUDIO_MARKER,
             &media.audio,
             &["<|audio_pad|>", "<|AUDIO|>", "<|audio|>", "<audio>", "<audio_soft_token>"],
             &[("<|audio>", "<audio|>"), ("<|audio_bos|>", "<|audio_eos|>"), ("<start_of_audio>", "<end_of_audio>")],
@@ -62,7 +67,7 @@ pub fn expand_media_placeholders(
         let markers = out.matches(marker).count();
         if markers != items.len() {
             anyhow::bail!(
-                "prompt has {markers} {marker} marker(s) but {} {kind}(s) were attached; \
+                "the prompt has a place for {markers} {kind}(s) but {} were attached; \
                  they must match one-to-one",
                 items.len()
             );
@@ -72,8 +77,6 @@ pub fn expand_media_placeholders(
         }
         let (pad, wrap) = media_tokens(tokenizer, pads, wrappers, kind)?;
         let (open, close) = wrap.unwrap_or(("", ""));
-        // Built from the split text, never searched again: a run may itself
-        // contain the marker (e.g. Granite's pad token IS `<image>`).
         let mut parts = out.split(marker);
         let mut expanded = parts.next().unwrap_or_default().to_string();
         for (part, &n) in parts.zip(items) {

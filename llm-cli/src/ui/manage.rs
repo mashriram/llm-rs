@@ -52,6 +52,9 @@ pub fn chats(command: Chats, file: Option<PathBuf>) -> Result<()> {
                 for call in m.extra.as_ref().and_then(|e| e["tool_calls"].as_array()).into_iter().flatten() {
                     println!("calls {} {}", call["function"]["name"].as_str().unwrap_or("?"), call["function"]["arguments"].as_str().unwrap_or(""));
                 }
+                for f in m.extra.iter().filter_map(|e| e["files"].as_array()).flatten() {
+                    println!("[{}: {}]", f["kind"].as_str().unwrap_or("file"), f["name"].as_str().unwrap_or(""));
+                }
                 println!("{}\n", m.content);
             }
         }
