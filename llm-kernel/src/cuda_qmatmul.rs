@@ -205,9 +205,31 @@ pub(crate) fn forward(qm: &QMatMul, qt: &QTensor, x: &Tensor) -> Result<Tensor> 
     }
 }
 
+/// `x @ qt[e]^T` for matrix `e` of a stacked `[E, n, k]` tensor, read where it
+/// lies. `None` where only candle's kernels apply, which take whole tensors.
+pub(crate) fn forward_part(qt: &QTensor, e: usize, x: &Tensor) -> Result<Option<Tensor>> {
+    let (_, n, k) = qt.shape().dims3()?;
+    let rows = x.elem_count() / k.max(1);
+    match kernels(qt.dtype()) {
+        Some(kn) if crate::fused_delta::nvrtc_available() && rows > 0 && k % qt.dtype().block_size() == 0 => {
+            Ok(Some(run_part(&kn, rows >= kn.matrix_from, qt, (e, n, k), x)?))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn run(kn: &Kernels, matrix: bool, qt: &QTensor, x: &Tensor) -> Result<Tensor> {
-    let Device::Cuda(cd) = x.device() else { bail!("CUDA tensor expected") };
     let (n, k) = qt.shape().dims2()?;
+    run_part(kn, matrix, qt, (0, n, k), x)
+}
+
+/// `x` times the `e`-th `n x k` matrix in `qt`'s storage.
+fn run_part(kn: &Kernels, matrix: bool, qt: &QTensor, (e, n, k): (usize, usize, usize), x: &Tensor) -> Result<Tensor> {
+    let Device::Cuda(cd) = x.device() else { bail!("CUDA tensor expected") };
+    let bytes = n * (k / qt.dtype().block_size()) * qt.dtype().type_size();
+    if (e + 1) * bytes > qt.storage_size_in_bytes() {
+        bail!("qmatmul: matrix {e} of {n} x {k} lies outside a {:?} tensor", qt.shape());
+    }
     let mut dims = x.dims().to_vec();
     if dims.last() != Some(&k) {
         bail!("qmatmul: input {dims:?} does not end in {k}");
@@ -249,11 +271,11 @@ fn run(kn: &Kernels, matrix: bool, qt: &QTensor, x: &Tensor) -> Result<Tensor> {
         let (fp, _f) = fixup.device_ptr(&stream);
         let (op, _o) = ov.device_ptr(&stream);
         let (wp, _w) = qt.device_ptr_with_guard(&stream)?;
-        let (wp, sp, op) = (wp as *const c_void, sp as *const c_void, op as *mut c_void);
+        let (wp, sp, op) = ((wp as usize + e * bytes) as *const c_void, sp as *const c_void, op as *mut c_void);
         let cu = stream.cu_stream() as *mut c_void;
         // SAFETY: all buffers live on this stream's device with the sizes the
-        // kernels expect (weights n x k in the padded storage candle gives
-        // them, scratch and fixup as above, output rows x n) and are freed in
+        // kernels expect (weights n x k at a checked offset in the padded
+        // storage candle gives them, scratch and fixup as above, output rows x n) and are freed in
         // stream order, after the kernel.
         unsafe {
             if matrix {

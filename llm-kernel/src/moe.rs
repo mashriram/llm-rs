@@ -151,15 +151,80 @@ pub struct MoeExecOpts {
     /// largest CUDA-graph-captured decode batch so captured steps never take
     /// the grouped path (it reads expert segment sizes on the host).
     pub grouped_min_tokens: usize,
-    /// A host-resident expert that receives at least this many rows in one
-    /// step is uploaded to the accelerator for that step (one PCIe transfer
-    /// beats re-reading it on the CPU per row); below this it runs on the CPU.
-    pub upload_min_rows: usize,
+    /// Decides where layers with experts in host RAM run.
+    pub host: HostPolicy,
+}
+
+/// Where a step runs a layer whose experts are in host RAM.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HostPolicy {
+    /// On the CPU below this many tokens, uploaded from there on.
+    Tokens(usize),
+    /// Whichever costs less by these times, measured on this machine.
+    Measured {
+        /// One token through one expert on the CPU.
+        cpu_s: f64,
+        /// One expert's three matrices to the accelerator.
+        upload_s: f64,
+    },
+}
+
+impl HostPolicy {
+    /// Whether `tokens`, each choosing `k` of `n` experts, should stay on the
+    /// CPU. Uploads are paid once per distinct expert, of which even routing
+    /// uses `n * (1 - (1 - k/n)^tokens)`.
+    pub fn on_cpu(&self, tokens: usize, k: usize, n: usize) -> bool {
+        match *self {
+            HostPolicy::Tokens(limit) => tokens < limit,
+            HostPolicy::Measured { cpu_s, upload_s } => {
+                let miss = 1.0 - (k as f64 / n.max(1) as f64).min(1.0);
+                let distinct = n as f64 * (1.0 - miss.powf(tokens as f64));
+                (tokens * k) as f64 * cpu_s <= distinct * upload_s
+            }
+        }
+    }
+}
+
+/// Times both ways of running host experts of one layer on `dev`. `None` when
+/// the CPU kernels do not cover them: such experts are always uploaded.
+pub fn measure_host_policy(mats: [&[QMatMul]; 3], dev: &Device, act: HiddenAct) -> Result<Option<HostPolicy>> {
+    let [g, u, d] = mats;
+    if dev.is_cpu() || !all_on_host([ExpertMats::Split(g), ExpertMats::Split(u), ExpertMats::Split(d)]) {
+        return Ok(None);
+    }
+    let QMatMul::QTensor(first) = &g[0] else { return Ok(None) };
+    let hidden = first.shape().dims2()?.1;
+    let used = g.len().min(8);
+    let tokens = 4 * used;
+    let x = Tensor::ones((tokens, hidden), DType::F32, &Device::Cpu)?;
+    let best = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        let mut t = f64::MAX;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            f()?;
+            t = t.min(t0.elapsed().as_secs_f64());
+        }
+        Ok(t)
+    };
+    let cpu = best(&mut || {
+        let routes = (0..tokens).map(|t| vec![((t % used) as u32, 1.0)]).collect();
+        let mats = [ExpertMats::Split(g), ExpertMats::Split(u), ExpertMats::Split(d)];
+        run_host_layer(&x, routes, mats, g.len(), act).map(|_| ())
+    })?;
+    let upload = best(&mut || {
+        for m in mats {
+            for q in &m[..used] {
+                place_on(Cow::Borrowed(q), dev)?;
+            }
+        }
+        Ok(dev.synchronize()?)
+    })?;
+    Ok(Some(HostPolicy::Measured { cpu_s: cpu / tokens as f64, upload_s: upload / used as f64 }))
 }
 
 impl Default for MoeExecOpts {
     fn default() -> Self {
-        Self { grouped_min_tokens: 16, upload_min_rows: 1 }
+        Self { grouped_min_tokens: 16, host: HostPolicy::Tokens(1) }
     }
 }
 
@@ -295,34 +360,59 @@ fn cuda_expert_view(_qt: &QTensor, _e: usize) -> Result<QMatMul> {
     Err(anyhow!("stacked CUDA experts require the `cuda` feature"))
 }
 
-fn resolve_expert<'a>(m: ExpertMats<'a>, e: usize) -> Result<Cow<'a, QMatMul>> {
-    match m {
-        ExpertMats::Stacked(qt) => Ok(Cow::Owned(cuda_expert_view(qt, e)?)),
-        ExpertMats::Split(v) => v
-            .get(e)
-            .map(Cow::Borrowed)
-            .ok_or_else(|| anyhow!("expert {e} out of range ({} experts)", v.len())),
-    }
+/// One expert's matrix: on its own, or inside its layer's stacked tensor.
+enum Expert<'a> {
+    Whole(Cow<'a, QMatMul>),
+    Part(&'a QTensor, usize),
 }
 
-/// `x @ down` with the CUDA Q8_1 guard: MMQ/MMVQ quantize activations into
-/// Q8_1 blocks whose sum is stored as f16, and un-normalized SwiGLU products
-/// can exceed its range. Pre-scaling by `max|x|/128` keeps them in range (same
-/// guard the dense `down_proj` matmul uses).
-fn down_forward(d: &QMatMul, inter: &Tensor) -> Result<Tensor> {
-    if inter.device().is_cuda() && matches!(d, QMatMul::QTensor(_)) {
-        let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(0)? / 128.0)?.maximum(1.0f64)?;
-        return Ok(forward_same_device(d, &inter.broadcast_div(&scale)?)?.broadcast_mul(&scale)?);
+impl<'a> Expert<'a> {
+    fn of(m: ExpertMats<'a>, e: usize) -> Result<Self> {
+        match m {
+            ExpertMats::Stacked(qt) => Ok(Expert::Part(qt, e)),
+            ExpertMats::Split(v) => {
+                v.get(e).map(|q| Expert::Whole(Cow::Borrowed(q))).ok_or_else(|| anyhow!("expert {e} out of range ({} experts)", v.len()))
+            }
+        }
     }
-    qmatmul_forward_any(d, inter)
+
+    /// Same expert on `dev`; a stacked one is on the accelerator already.
+    fn on(self, dev: &Device) -> Result<Self> {
+        Ok(match self {
+            Expert::Whole(q) => Expert::Whole(place_on(q, dev)?),
+            part => part,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Expert::Whole(q) => qmatmul_forward_any(q, x),
+            Expert::Part(qt, e) => {
+                #[cfg(feature = "cuda")]
+                if let Some(y) = crate::cuda_qmatmul::forward_part(qt, *e, x)? {
+                    return Ok(y);
+                }
+                qmatmul_forward_any(&cuda_expert_view(qt, *e)?, x)
+            }
+        }
+    }
 }
 
 /// Gated expert MLP on `x` `[M, H]` F32 (all three matrices on `x`'s device).
-fn expert_ffn(g: &QMatMul, u: &QMatMul, d: &QMatMul, x: &Tensor, act: HiddenAct) -> Result<Tensor> {
-    let gate = qmatmul_forward_any(g, x)?.to_dtype(DType::F32)?;
-    let up = qmatmul_forward_any(u, x)?.to_dtype(DType::F32)?;
+///
+/// CUDA kernels quantize activations into blocks whose sum is stored as f16,
+/// and un-normalized gated products can exceed its range, so `down`'s input is
+/// scaled by `max|x| / 128` (same guard the dense `down_proj` matmul uses).
+fn expert_ffn(g: &Expert<'_>, u: &Expert<'_>, d: &Expert<'_>, x: &Tensor, act: HiddenAct) -> Result<Tensor> {
+    let gate = g.forward(x)?.to_dtype(DType::F32)?;
+    let up = u.forward(x)?.to_dtype(DType::F32)?;
     let inter = (apply_act(&gate, act)? * up)?;
-    Ok(down_forward(d, &inter)?.to_dtype(DType::F32)?)
+    let quantized = !matches!(d, Expert::Whole(q) if !matches!(q.as_ref(), QMatMul::QTensor(_)));
+    if inter.device().is_cuda() && quantized {
+        let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(0)? / 128.0)?.maximum(1.0f64)?;
+        return Ok(d.forward(&inter.broadcast_div(&scale)?)?.broadcast_mul(&scale)?);
+    }
+    Ok(d.forward(&inter)?.to_dtype(DType::F32)?)
 }
 
 /// Token → expert assignment sorted by expert: `tok_idx[p]` is the token of
@@ -429,6 +519,83 @@ where
     Ok(y.broadcast_mul(&topk_w.unsqueeze(2)?)?.sum(1)?)
 }
 
+/// Whether every expert of a layer is in host RAM in a format
+/// `cpu_experts` runs.
+fn all_on_host(mats: [ExpertMats<'_>; 3]) -> bool {
+    mats.iter().all(|m| match m {
+        ExpertMats::Split(v) => {
+            !v.is_empty()
+                && v.iter().all(|q| {
+                    matches!(q, QMatMul::QTensor(q) if q.device().is_cpu() && crate::cpu_experts::supports(q.dtype()))
+                })
+        }
+        ExpertMats::Stacked(_) => false,
+    })
+}
+
+/// The `k` largest router outputs of every row with their softmax weights,
+/// as `route` picks them (the first of equals wins).
+fn route_on_host(logits: &[f32], n_experts: usize, k: usize, norm_topk_prob: bool) -> Vec<Vec<(u32, f32)>> {
+    logits
+        .chunks(n_experts)
+        .map(|row| {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = row.iter().map(|v| (v - max).exp()).sum();
+            let mut order: Vec<u32> = (0..n_experts as u32).collect();
+            order.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+            let mut top: Vec<(u32, f32)> = order.iter().take(k).map(|&e| (e, (row[e as usize] - max).exp() / sum)).collect();
+            if norm_topk_prob {
+                let total: f32 = top.iter().map(|t| t.1).sum();
+                top.iter_mut().for_each(|t| t.1 /= total.max(1e-9));
+            }
+            top
+        })
+        .collect()
+}
+
+/// A layer whose experts all live in host RAM, routed and run on the CPU.
+fn run_host_layer(
+    x: &Tensor,
+    routes: Vec<Vec<(u32, f32)>>,
+    mats: [ExpertMats<'_>; 3],
+    n_experts: usize,
+    act: HiddenAct,
+) -> Result<Tensor> {
+    use crate::cpu_experts::{self, Act, Job};
+    fn host(m: ExpertMats<'_>, e: usize) -> Result<&QTensor> {
+        match m {
+            ExpertMats::Split(v) => match v.get(e) {
+                Some(QMatMul::QTensor(q)) => Ok(q),
+                _ => Err(anyhow!("expert {e} has no quantized host matrix")),
+            },
+            ExpertMats::Stacked(_) => Err(anyhow!("expert {e} is not in host RAM")),
+        }
+    }
+    let mut routed: Vec<(Vec<u32>, Vec<f32>)> = vec![Default::default(); n_experts];
+    for (t, row) in routes.into_iter().enumerate() {
+        for (e, w) in row {
+            routed[e as usize].0.push(t as u32);
+            routed[e as usize].1.push(w);
+        }
+    }
+    let jobs = routed
+        .into_iter()
+        .enumerate()
+        .filter(|(_, r)| !r.0.is_empty())
+        .map(|(e, (tokens, weights))| {
+            Ok(Job { gate: host(mats[0], e)?, up: host(mats[1], e)?, down: host(mats[2], e)?, tokens, weights })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let act = match act {
+        HiddenAct::SiLU => Act::Silu,
+        HiddenAct::GeLU => Act::Gelu,
+        HiddenAct::ReLU2 => Act::Relu2,
+    };
+    let xs = x.flatten_all()?.to_vec1::<f32>()?;
+    let y = cpu_experts::run(&jobs, &xs, x.dim(1)?, act)?;
+    Ok(Tensor::from_vec(y, x.shape(), x.device())?)
+}
+
 /// Router logits → softmax → device Top-K, for `x` `[1, T, H]`.
 fn route<F>(x: &Tensor, n_tokens: usize, top_k: usize, norm_topk_prob: bool, router: F) -> Result<(Tensor, Tensor, usize)>
 where
@@ -436,8 +603,14 @@ where
 {
     let logits = router(x)?.to_dtype(DType::F32)?;
     let n_experts = logits.dim(D::Minus1)?;
-    let probs = candle_nn::ops::softmax(&logits.reshape((n_tokens, n_experts))?, D::Minus1)?;
+    let logits = logits.reshape((n_tokens, n_experts))?;
     let k = top_k.clamp(1, n_experts.max(1));
+    #[cfg(feature = "cuda")]
+    if crate::moe_route::supports(&logits, k) {
+        let (ids, w) = crate::moe_route::forward(&logits, k, norm_topk_prob)?;
+        return Ok((ids, w, n_experts));
+    }
+    let probs = candle_nn::ops::softmax(&logits, D::Minus1)?;
     let (ids, w) = device_topk_indices_and_weights(&probs, k, norm_topk_prob)?;
     Ok((ids, w, n_experts))
 }
@@ -527,56 +700,70 @@ where
     let total_tokens = b_sz * seq_len;
     let x_flat = x.reshape((total_tokens, hidden))?.to_dtype(DType::F32)?;
 
-    let (topk_ids, topk_w, n_experts) =
-        route(x, total_tokens, top_k, norm_topk_prob, |x| run_proj(x, router_weight, local_cache))?;
-
-    let mut acc = match mats {
-        Some((ExpertMats::Stacked(g), ExpertMats::Stacked(u), ExpertMats::Stacked(d)))
-            if total_tokens < opts.grouped_min_tokens =>
-        {
-            let x_3d = x_flat.unsqueeze(1)?; // [T, 1, H]
-            let gate = indexed_forward(g, &x_3d, &topk_ids)?; // [T, K, I]
-            let up = indexed_forward(u, &x_3d, &topk_ids)?;
-            let inter = (apply_act(&gate, act)? * up)?;
-            let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(1)?.max_keepdim(0)? / 128.0)?
-                .maximum(1.0f64)?;
-            let down = indexed_forward(d, &inter.broadcast_div(&scale)?.contiguous()?, &topk_ids)?
-                .broadcast_mul(&scale)?; // [T, K, H]
-            down.broadcast_mul(&topk_w.unsqueeze(2)?)?.sum(1)?
-        }
-        Some((g, u, d)) => {
-            let groups = group_by_expert(&topk_ids, n_experts)?;
-            // An expert runs on the host when its matrices live there and its
-            // segment is too small to be worth uploading.
-            let host_resident = |m: ExpertMats<'_>, e: usize| match m {
-                ExpertMats::Split(v) => v.get(e).is_some_and(|qm| qmatmul_device(qm).is_cpu()),
-                ExpertMats::Stacked(_) => false,
-            };
-            let on_host = |e: usize, rows: usize| {
-                rows < opts.upload_min_rows && host_resident(g, e) && host_resident(u, e) && host_resident(d, e)
-            };
-            grouped_combine(&x_flat, &groups, &topk_w, on_host, |e, seg| {
-                let (gm, um, dm) = (resolve_expert(g, e)?, resolve_expert(u, e)?, resolve_expert(d, e)?);
-                let run_dev = seg.device().clone();
-                let (gm, um, dm) = (place_on(gm, &run_dev)?, place_on(um, &run_dev)?, place_on(dm, &run_dev)?);
-                expert_ffn(&gm, &um, &dm, seg, act)
-            })?
-        }
-        None => {
-            let gate_3d = get_weight(&packed.gate_exps, local_cache)?;
-            let up_3d = get_weight(&packed.up_exps, local_cache)?;
-            let down_3d = get_weight(&packed.down_exps, local_cache)?;
-            let groups = group_by_expert(&topk_ids, n_experts)?;
-            grouped_combine(&x_flat, &groups, &topk_w, |_, _| false, |e, seg| {
-                let g_w = gate_3d.get(e)?.to_device(&dev)?;
-                let u_w = up_3d.get(e)?.to_device(&dev)?;
-                let d_w = down_3d.get(e)?.to_device(&dev)?;
-                let x_sel = seg.to_dtype(g_w.dtype())?;
-                let gate = x_sel.matmul(&g_w.t()?)?.to_dtype(DType::F32)?;
-                let up = x_sel.matmul(&u_w.t()?)?.to_dtype(DType::F32)?;
-                let inter = apply_act(&gate, act)?.mul(&up)?.to_dtype(d_w.dtype())?;
-                Ok(inter.matmul(&d_w.t()?)?.to_dtype(DType::F32)?)
-            })?
+    let host_layer = mats.filter(|&(g, u, d)| {
+        let n = if let ExpertMats::Split(v) = g { v.len() } else { 0 };
+        opts.host.on_cpu(total_tokens, top_k, n) && all_on_host([g, u, d])
+    });
+    let mut acc = if let Some((g, u, d)) = host_layer {
+        let logits = run_proj(x, router_weight, local_cache)?.to_dtype(DType::F32)?;
+        let n_experts = logits.dim(D::Minus1)?;
+        let routes = route_on_host(&logits.flatten_all()?.to_vec1::<f32>()?, n_experts, top_k.clamp(1, n_experts.max(1)), norm_topk_prob);
+        run_host_layer(&x_flat, routes, [g, u, d], n_experts, act)?
+    } else {
+        let (topk_ids, topk_w, n_experts) =
+            route(x, total_tokens, top_k, norm_topk_prob, |x| run_proj(x, router_weight, local_cache))?;
+        match mats {
+            Some((ExpertMats::Stacked(g), ExpertMats::Stacked(u), ExpertMats::Stacked(d)))
+                if total_tokens < opts.grouped_min_tokens =>
+            {
+                let x_3d = x_flat.unsqueeze(1)?; // [T, 1, H]
+                let gate = indexed_forward(g, &x_3d, &topk_ids)?; // [T, K, I]
+                let up = indexed_forward(u, &x_3d, &topk_ids)?;
+                let inter = (apply_act(&gate, act)? * up)?;
+                // candle's kernels quantize activations and need the range guard
+                // `down_forward` describes; ours multiplies them as they are.
+                let down = if runtime_indexed_kernel(d.dtype()) {
+                    indexed_forward(d, &inter, &topk_ids)?
+                } else {
+                    let scale = (inter.abs()?.max_keepdim(D::Minus1)?.max_keepdim(1)?.max_keepdim(0)? / 128.0)?
+                        .maximum(1.0f64)?;
+                    indexed_forward(d, &inter.broadcast_div(&scale)?.contiguous()?, &topk_ids)?.broadcast_mul(&scale)?
+                }; // [T, K, H]
+                down.broadcast_mul(&topk_w.unsqueeze(2)?)?.sum(1)?
+            }
+            Some((g, u, d)) => {
+                let groups = group_by_expert(&topk_ids, n_experts)?;
+                // An expert runs on the host when its matrices live there and its
+                // segment is too small to be worth uploading.
+                let host_resident = |m: ExpertMats<'_>, e: usize| match m {
+                    ExpertMats::Split(v) => v.get(e).is_some_and(|qm| qmatmul_device(qm).is_cpu()),
+                    ExpertMats::Stacked(_) => false,
+                };
+                let on_host = |e: usize, rows: usize| {
+                    matches!(opts.host, HostPolicy::Tokens(limit) if rows < limit) && host_resident(g, e) && host_resident(u, e) && host_resident(d, e)
+                };
+                grouped_combine(&x_flat, &groups, &topk_w, on_host, |e, seg| {
+                    let dev = seg.device();
+                    let (gm, um, dm) = (Expert::of(g, e)?.on(dev)?, Expert::of(u, e)?.on(dev)?, Expert::of(d, e)?.on(dev)?);
+                    expert_ffn(&gm, &um, &dm, seg, act)
+                })?
+            }
+            None => {
+                let gate_3d = get_weight(&packed.gate_exps, local_cache)?;
+                let up_3d = get_weight(&packed.up_exps, local_cache)?;
+                let down_3d = get_weight(&packed.down_exps, local_cache)?;
+                let groups = group_by_expert(&topk_ids, n_experts)?;
+                grouped_combine(&x_flat, &groups, &topk_w, |_, _| false, |e, seg| {
+                    let g_w = gate_3d.get(e)?.to_device(&dev)?;
+                    let u_w = up_3d.get(e)?.to_device(&dev)?;
+                    let d_w = down_3d.get(e)?.to_device(&dev)?;
+                    let x_sel = seg.to_dtype(g_w.dtype())?;
+                    let gate = x_sel.matmul(&g_w.t()?)?.to_dtype(DType::F32)?;
+                    let up = x_sel.matmul(&u_w.t()?)?.to_dtype(DType::F32)?;
+                    let inter = apply_act(&gate, act)?.mul(&up)?.to_dtype(d_w.dtype())?;
+                    Ok(inter.matmul(&d_w.t()?)?.to_dtype(DType::F32)?)
+                })?
+            }
         }
     };
 
@@ -605,6 +792,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// All three ways to choose experts agree, ties included.
+    #[test]
+    fn routes_agree() -> Result<()> {
+        let (t, e, k) = (7usize, 200usize, 5usize);
+        let mut v: Vec<f32> = (0..t * e).map(|i| ((i * 7919) % 1009) as f32 / 150.0 - 3.0).collect();
+        v[e + 3] = 9.0;
+        v[e + 150] = 9.0; // a tie: index 3 comes first
+        #[allow(unused_mut)]
+        let mut devices = vec![Device::Cpu];
+        #[cfg(feature = "cuda")]
+        devices.extend(Device::new_cuda(0).ok());
+        for norm in [false, true] {
+            let host = route_on_host(&v, e, k, norm);
+            for dev in &devices {
+                let x = Tensor::from_slice(&v, (1, t, e), dev)?;
+                let (ids, w, _) = route(&x, t, k, norm, |x| Ok(x.clone()))?;
+                let (ids, w) = (ids.to_vec2::<u32>()?, w.to_vec2::<f32>()?);
+                for (row, (ids, w)) in host.iter().zip(ids.iter().zip(&w)) {
+                    assert_eq!(&row.iter().map(|p| p.0).collect::<Vec<_>>(), ids, "{dev:?}");
+                    assert!(row.iter().zip(w).all(|(p, w)| (p.1 - w).abs() < 1e-5), "{dev:?}: {row:?} vs {w:?}");
+                }
+            }
+        }
+        Ok(())
+    }
     use std::cell::RefCell;
     use std::collections::HashMap;
 
@@ -783,9 +996,9 @@ mod tests {
             let (g, u, d) = (up(&c.g), up(&c.u), up(&c.d));
             assert!(qtensor_supports_fused_cuda_moe(&g));
             let mats = (ExpertMats::Stacked(&g), ExpertMats::Stacked(&u), ExpertMats::Stacked(&d));
-            let fused = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1000, upload_min_rows: 1 });
+            let fused = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1000, host: HostPolicy::Tokens(1) });
             assert_close(&fused, &c.want, &format!("fused {dt:?}"));
-            let grouped = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1, upload_min_rows: 1 });
+            let grouped = run_case(&c, &gpu, mats, MoeExecOpts { grouped_min_tokens: 1, host: HostPolicy::Tokens(1) });
             assert_close(&grouped, &c.want, &format!("grouped {dt:?}"));
             // Host-split experts driven from GPU activations (uploaded per use).
             let (gs, us, ds) = (
@@ -794,9 +1007,10 @@ mod tests {
                 split_stacked_experts(&c.d).unwrap(),
             );
             let host = (ExpertMats::Split(&gs), ExpertMats::Split(&us), ExpertMats::Split(&ds));
-            for upload_min_rows in [1, 1000] {
-                let got = run_case(&c, &gpu, host, MoeExecOpts { grouped_min_tokens: 1, upload_min_rows });
-                assert_close(&got, &c.want, &format!("host-split {dt:?} upload_min_rows={upload_min_rows}"));
+            let measured = HostPolicy::Measured { cpu_s: 1.0, upload_s: 1e-9 };
+            for host_policy in [HostPolicy::Tokens(1), HostPolicy::Tokens(1000), measured] {
+                let got = run_case(&c, &gpu, host, MoeExecOpts { grouped_min_tokens: 1, host: host_policy });
+                assert_close(&got, &c.want, &format!("host-split {dt:?} {host_policy:?}"));
             }
         }
     }

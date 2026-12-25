@@ -1881,6 +1881,7 @@ dependencies = [
  "llm-scheduler",
  "minijinja",
  "minijinja-contrib",
+ "num_cpus",
  "rand 0.10.2",
  "reqwest",
  "serde",

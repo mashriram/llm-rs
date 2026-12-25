@@ -24,13 +24,13 @@ fn f16_at(b: &[u8], o: usize) -> f32 {
 
 /// Activations quantized per 32-element block: `q` int8, scale `d`, and
 /// `s = d * sum(q)` (for the formats' offset term).
-struct XQ {
+pub(crate) struct XQ {
     q: Vec<i8>,
     d: Vec<f32>,
     s: Vec<f32>,
 }
 
-fn quantize_x(x: &[f32]) -> XQ {
+pub(crate) fn quantize_x(x: &[f32]) -> XQ {
     let nblk = x.len() / 32;
     let mut q = vec![0i8; x.len()];
     let mut d = vec![0f32; nblk];
@@ -73,21 +73,21 @@ fn unpack_block(dt: GgmlDType, b: &[u8], q: &mut [u8; 32]) -> (f32, f32) {
     (d, m)
 }
 
-/// Rows `r0..` of `W` against all `m` activation rows into `out` (`[rows, m]`):
+/// Rows `r0..` of `W` against activation rows `pick` into `out` (`[rows, pick]`):
 /// per block `sum_j w_j x_j = d_w d_x sum(q_w q_x) + m_w s_x` (integer dot).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn rows_impl(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: usize, r0: usize, out: &mut [f32]) {
+fn rows_impl(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, pick: &[u32], r0: usize, out: &mut [f32]) {
     let row_bytes = nb * bs;
     let mut q = [0u8; 32];
-    for (ri, o) in out.chunks_mut(m).enumerate() {
+    for (ri, o) in out.chunks_mut(pick.len()).enumerate() {
         let r = r0 + ri;
         let wr = &w[r * row_bytes..(r + 1) * row_bytes];
         o.iter_mut().for_each(|v| *v = 0.0);
         for bi in 0..nb {
             let (d, mo) = unpack_block(dt, &wr[bi * bs..(bi + 1) * bs], &mut q);
-            for (mi, acc) in o.iter_mut().enumerate() {
-                let xb = mi * nb + bi;
+            for (acc, &mi) in o.iter_mut().zip(pick) {
+                let xb = mi as usize * nb + bi;
                 let Ok(xs) = <&[i8; 32]>::try_from(&xq.q[xb * 32..xb * 32 + 32]) else { return };
                 let mut dot = 0i32;
                 for j in 0..32 {
@@ -105,7 +105,7 @@ fn rows_impl(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: usize, r
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn rows_avx2(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: usize, r0: usize, out: &mut [f32]) {
+unsafe fn rows_avx2(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, pick: &[u32], r0: usize, out: &mut [f32]) {
     use std::arch::x86_64::*;
     let (qh_off, qs_off, has_m) = match dt {
         GgmlDType::Q4_1 => (usize::MAX, 4usize, true),
@@ -119,7 +119,7 @@ unsafe fn rows_avx2(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: u
     let bitmask = _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe);
     let all = _mm256_set1_epi64x(-1);
     let five = _mm256_set1_epi8(0x10);
-    for (ri, o) in out.chunks_mut(m).enumerate() {
+    for (ri, o) in out.chunks_mut(pick.len()).enumerate() {
         let r = r0 + ri;
         let wr = &w[r * row_bytes..(r + 1) * row_bytes];
         o.iter_mut().for_each(|v| *v = 0.0);
@@ -137,8 +137,8 @@ unsafe fn rows_avx2(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: u
                 let set = _mm256_cmpeq_epi8(_mm256_or_si256(bits, bitmask), all);
                 qv = _mm256_or_si256(qv, _mm256_and_si256(set, five));
             }
-            for (mi, acc) in o.iter_mut().enumerate() {
-                let xb = mi * nb + bi;
+            for (acc, &mi) in o.iter_mut().zip(pick) {
+                let xb = mi as usize * nb + bi;
                 let xs = &xq.q[xb * 32..xb * 32 + 32];
                 // SAFETY: `xs` is exactly 32 int8 values (sliced above).
                 let xv = _mm256_loadu_si256(xs.as_ptr() as *const __m256i);
@@ -154,18 +154,18 @@ unsafe fn rows_avx2(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rows(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, m: usize, r0: usize, out: &mut [f32]) {
+pub(crate) fn rows(dt: GgmlDType, w: &[u8], bs: usize, nb: usize, xq: &XQ, pick: &[u32], r0: usize, out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // SAFETY: the CPU supports AVX2 and FMA (checked at runtime just
             // above), which is the only requirement `rows_avx2` adds over
             // the safe `rows_impl` it inlines.
-            unsafe { rows_avx2(dt, w, bs, nb, xq, m, r0, out) };
+            unsafe { rows_avx2(dt, w, bs, nb, xq, pick, r0, out) };
             return;
         }
     }
-    rows_impl(dt, w, bs, nb, xq, m, r0, out)
+    rows_impl(dt, w, bs, nb, xq, pick, r0, out)
 }
 
 fn block_bytes(dt: GgmlDType) -> Result<usize> {
@@ -185,6 +185,7 @@ pub fn matmul_t(dt: GgmlDType, w: &[u8], n: usize, k: usize, x: &[f32], m: usize
     }
     let nb = k / 32;
     let xq = quantize_x(x);
+    let every: Vec<u32> = (0..m as u32).collect();
     // Rows of W are spread over candle's CPU worker pool (the same spinning
     // pool its quantized matmuls use, so the two never oversubscribe cores;
     // a separate rayon pool measured 1.6x slower end to end).
@@ -197,7 +198,7 @@ pub fn matmul_t(dt: GgmlDType, w: &[u8], n: usize, k: usize, x: &[f32], m: usize
     let optr = &optr;
     candle_core::utils::barrier_pool().execute_chunked(n, |range| {
         let mut tmp = vec![0f32; range.len() * m];
-        rows(dt, w, bs, nb, &xq, m, range.start, &mut tmp);
+        rows(dt, w, bs, nb, &xq, &every, range.start, &mut tmp);
         for (i, r) in range.enumerate() {
             for mi in 0..m {
                 // SAFETY: r < n and mi < m, so mi*n + r < m*n = out.len();

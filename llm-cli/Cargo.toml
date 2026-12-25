@@ -9,6 +9,7 @@ name = "llm"
 path = "src/main.rs"
 
 [dependencies]
+num_cpus = "1"
 llm-core = { path = "../llm-core" }
 llm-cluster = { path = "../llm-cluster" }
 llm-scheduler = { path = "../llm-scheduler" }

@@ -79,8 +79,11 @@ pub mod group_q4;
 pub mod linear;
 pub mod mamba2;
 pub mod cpu_attention;
+pub mod cpu_experts;
 pub mod cpu_qgemv;
 pub mod moe_indexed;
+#[cfg(feature = "cuda")]
+pub mod moe_route;
 pub mod paged_q8;
 pub mod ssm_conv;
 pub mod moe;

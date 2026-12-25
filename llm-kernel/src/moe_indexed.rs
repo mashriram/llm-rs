@@ -7,8 +7,7 @@
 //! `[E, n, k]` quantized tensor, dequantizing on the fly with F32
 //! activations (no activation requantization, so numerics match a
 //! dequantize-then-matmul reference). One warp per output row; each lane owns
-//! one element of a 32-element block, so weight and activation reads are
-//! contiguous. No host sync: expert ids stay on the device, so decode steps
+//! whole 32-element blocks and reads them in words. No host sync: expert ids stay on the device, so decode steps
 //! that use it are CUDA-graph capturable.
 
 use anyhow::{anyhow, Result};
@@ -48,10 +47,17 @@ pub fn kernel_source(dt: GgmlDType) -> Result<String> {
 __device__ __forceinline__ float h2f(unsigned short h) {{
     float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f;
 }}
-__device__ __forceinline__ unsigned short ld16(const unsigned char* p) {{
-    return (unsigned short)p[0] | ((unsigned short)p[1] << 8);
+// Four bytes of a block; blocks are at least 2-aligned.
+__device__ __forceinline__ unsigned int word(const unsigned char* p) {{
+#if BS % 4 == 0
+    return *(const unsigned int*)p;
+#else
+    const unsigned short* h = (const unsigned short*)p;
+    return (unsigned int)h[0] | ((unsigned int)h[1] << 16);
+#endif
 }}
-// grid (ceil(n/ROWS), batch, topk), block (32, ROWS)
+// grid (ceil(n/ROWS), batch, topk), block (32, ROWS): one warp per output
+// row, one lane per weight block, so a lane reads its block in whole words.
 extern "C" __global__ void moe_indexed_gemv(
     const unsigned char* __restrict__ w, const float* __restrict__ x,
     const unsigned int* __restrict__ ids, float* __restrict__ out,
@@ -64,27 +70,43 @@ extern "C" __global__ void moe_indexed_gemv(
     const int nb = k / 32;
     const unsigned char* wr = w + ((size_t)e * n + row) * (size_t)nb * BS;
     const float* xr = x + ((size_t)b * x_dim1 + (x_dim1 == 1 ? 0 : s)) * (size_t)k;
-    const int j = lane & 15, hi = lane >> 4;
     float acc = 0.f;
-    for (int blk = 0; blk < nb; ++blk) {{
+    for (int blk = lane; blk < nb; blk += 32) {{
         const unsigned char* p = wr + (size_t)blk * BS;
-        const float d = h2f(ld16(p));
+        const float* xb = xr + blk * 32;
+        float dot = 0.f, sum = 0.f;
 #if Q8
-        int v = (int)(signed char)p[QS_OFF + lane];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {{
+            const int q = (int)word(p + QS_OFF + 4 * i);
+            const float4 v = *(const float4*)(xb + 4 * i);
+            dot += (float)((q << 24) >> 24) * v.x + (float)((q << 16) >> 24) * v.y
+                 + (float)((q << 8) >> 24) * v.z + (float)(q >> 24) * v.w;
+        }}
 #else
-        const unsigned char q = p[QS_OFF + j];
-        int v = hi ? (q >> 4) : (q & 15);
-#endif
 #if QH_OFF >= 0
-        const unsigned int qh = (unsigned int)p[QH_OFF] | ((unsigned int)p[QH_OFF + 1] << 8)
-            | ((unsigned int)p[QH_OFF + 2] << 16) | ((unsigned int)p[QH_OFF + 3] << 24);
-        v |= ((qh >> lane) & 1u) << 4;
+        const unsigned int qh = word(p + QH_OFF);
+#define TOP(j) (((qh >> (j)) & 1u) << 4)
+#else
+#define TOP(j) 0u
 #endif
-        float wv = d * (float)(v - BIAS);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {{
+            const unsigned int q = word(p + QS_OFF + 4 * i);
+            const float4 l = *(const float4*)(xb + 4 * i), h = *(const float4*)(xb + 16 + 4 * i);
+            dot += (float)((q & 15u) | TOP(4 * i)) * l.x + (float)(((q >> 8) & 15u) | TOP(4 * i + 1)) * l.y
+                 + (float)(((q >> 16) & 15u) | TOP(4 * i + 2)) * l.z + (float)(((q >> 24) & 15u) | TOP(4 * i + 3)) * l.w
+                 + (float)(((q >> 4) & 15u) | TOP(16 + 4 * i)) * h.x + (float)(((q >> 12) & 15u) | TOP(17 + 4 * i)) * h.y
+                 + (float)(((q >> 20) & 15u) | TOP(18 + 4 * i)) * h.z + (float)((q >> 28) | TOP(19 + 4 * i)) * h.w;
+            sum += l.x + l.y + l.z + l.w + h.x + h.y + h.z + h.w;
+        }}
+#endif
+        const float d = h2f(*(const unsigned short*)p);
 #if M_OFF >= 0
-        wv += h2f(ld16(p + M_OFF));
+        acc += d * dot + h2f(*(const unsigned short*)(p + M_OFF)) * sum;
+#else
+        acc += d * (dot - (float)BIAS * sum);
 #endif
-        acc += wv * xr[blk * 32 + lane];
     }}
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) out[((size_t)b * topk + s) * n + row] = acc;
@@ -139,11 +161,14 @@ pub fn forward(
     let func = cd.get_or_load_custom_func("moe_indexed_gemv", &name, &ptx)?;
 
     let x = x.to_dtype(DType::F32)?.contiguous()?;
+    // The kernel reads four activations at once.
+    let x = if x.layout().start_offset() % 4 == 0 { x } else { x.force_contiguous()? };
     let ids = ids.to_dtype(DType::U32)?.contiguous()?;
-    let out = Tensor::zeros((batch, topk, n), DType::F32, x.device())?;
     if batch == 0 || topk == 0 {
-        return Ok(out);
+        return Ok(Tensor::zeros((batch, topk, n), DType::F32, x.device())?);
     }
+    // SAFETY: the kernel launched below writes every element.
+    let out = unsafe { Tensor::empty((batch, topk, n), DType::F32, x.device())? };
     const ROWS: u32 = 4;
     let cfg = LaunchConfig {
         grid_dim: ((n as u32).div_ceil(ROWS), batch as u32, topk as u32),

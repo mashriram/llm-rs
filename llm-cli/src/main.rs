@@ -51,8 +51,29 @@ enum Command {
     Graph(commands::graph::GraphArgs),
 }
 
+/// One CPU worker per physical core unless the user chose a number. The
+/// kernels are limited by memory and vector units, which hyperthreads share:
+/// on an 8-core/16-thread CPU, 16 workers decode at half the speed of 8.
+/// macOS is left alone, where candle already counts performance cores.
+fn default_cpu_workers() {
+    let chosen = ["CANDLE_NUM_THREADS", "RAYON_NUM_THREADS"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+    if chosen || cfg!(target_os = "macos") {
+        return;
+    }
+    let allowed = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let n = num_cpus::get_physical().clamp(1, allowed).to_string();
+    std::env::set_var("CANDLE_NUM_THREADS", &n);
+    std::env::set_var("RAYON_NUM_THREADS", &n);
+}
+
+fn main() -> anyhow::Result<()> {
+    // Before any thread exists that could read the environment.
+    default_cpu_workers();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
 

@@ -35,7 +35,6 @@ use diagnostics::{log_weight_placement, profile_operator_category};
 use dtype::{is_float_dtype, native_half_dtype, probe_bf16_matmul};
 use kv_budget::auto_kv_wants_q8;
 use model_files::{find_eos_in_gguf_tokens, find_eos_in_hf_tokenizer_files, find_mmproj_path, silent_wav_16k};
-use experts::moe_exec_opts;
 use vulkan::matmul_groups;
 use crate::backends::kv_cache::{
     dequantize, generate_hadamard_orthogonal, quantize, rebuild_history, update_block_tensor, BlockData, KvHistory,
@@ -154,6 +153,8 @@ pub struct CandleBackend {
     /// run (host-resident after placement, Metal, unsupported formats), split
     /// once at load into per-expert matrices on their own device.
     moe_split_experts: HashMap<String, Vec<QMatMul>>,
+    /// How MoE layers execute, decided at load (`prepare_moe_experts`).
+    moe_opts: crate::backends::moe::MoeExecOpts,
     /// quant-performance-plan.md Phase 1.3: `apply_rope`/`apply_rope_q`
     /// rebuilt the `inv_freq` table (`1/theta^(2i/head_dim)`) from a fresh
     /// host `Vec<f32>` + device upload on EVERY call - i.e. every layer,
@@ -293,6 +294,7 @@ impl CandleBackend {
             custom_mmproj_path: None,
             qmatmul_cache: Mutex::new(HashMap::new()),
             moe_split_experts: HashMap::new(),
+            moe_opts: Default::default(),
             inv_freq_cache: Mutex::new(HashMap::new()),
             hadamard_cache: Mutex::new(HashMap::new()),
             causal_mask_cache: Mutex::new(HashMap::new()),

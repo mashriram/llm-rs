@@ -72,7 +72,7 @@ impl CandleBackend {
                         *act,
                         local_cache,
                         mats,
-                        moe_exec_opts(),
+                        self.moe_opts,
                         proj,
                         |w_name, lc| self.get_weight(w_name, lc),
                     )?
