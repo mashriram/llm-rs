@@ -900,6 +900,12 @@ mod tests {
     use candle_core::quantized::QTensor;
     use candle_core::{Device, Tensor};
 
+    fn floats<T: GgmlType>(blocks: &[T]) -> Vec<f32> {
+        let mut out = vec![0f32; blocks.len() * T::BLCK_SIZE];
+        T::to_float(blocks, &mut out);
+        out
+    }
+
     /// The kernels round activations to 8 bits per block and are exact from
     /// there on: the reference is the float product of the stored weights and
     /// activations rounded the same way.
@@ -916,16 +922,19 @@ mod tests {
                 let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
                 let xs = x.flatten_all()?.to_vec1::<f32>()?;
                 let q = QTensor::quantize(&w, dt)?;
-                let (codes, steps) = if dt.block_size() == 32 {
-                    let q = cpu_qgemv::quantize_x(&xs);
-                    (q.q, q.d)
-                } else {
-                    let q = quantize_wide(&xs);
-                    (q.q, q.d)
+                // Rounded the way this CPU's kernel for `dt` rounds. Candle
+                // keeps the step of a Q8_0 block in 16 bits.
+                let block = dt.block_size();
+                let ours = |q: &[i8], d: &[f32]| q.iter().enumerate().map(|(i, &c)| c as f32 * d[i / block]).collect::<Vec<f32>>();
+                let (rounded, half) = match Rows::quantize(dt, &xs) {
+                    Rows::Own(q) => (ours(&q.q, &q.d), 0.501),
+                    Rows::Wide(q) => (ours(&q.q, &q.d), 0.501),
+                    Rows::Q8(b) => (floats(&b), 0.57),
+                    Rows::K(b) => (floats(&b), 0.501),
                 };
-                let rounded: Vec<f32> = codes.iter().enumerate().map(|(i, &c)| c as f32 * steps[i / dt.block_size()]).collect();
-                for (i, (x, r)) in xs.iter().zip(&rounded).enumerate() {
-                    assert!((x - r).abs() <= 0.501 * steps[i / dt.block_size()], "activation {x} became {r}");
+                for ((x, r), i) in xs.iter().zip(&rounded).zip(0..) {
+                    let top = xs[i / block * block..][..block].iter().fold(0f32, |a, v| a.max(v.abs()));
+                    assert!((x - r).abs() <= half * top / 127.0, "{dt:?}: activation {x} became {r}");
                 }
                 let rounded = Tensor::from_vec(rounded, (m, k), &dev)?;
                 let want = rounded.matmul(&q.dequantize(&dev)?.t()?)?.flatten_all()?.to_vec1::<f32>()?;
