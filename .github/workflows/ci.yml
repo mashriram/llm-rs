@@ -89,9 +89,24 @@ jobs:
           cache-on-failure: true
       # The attention kernels take most of an hour to compile and change only
       # with their crate, so both workflows share the result.
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: kernels
         with:
           path: /opt/flash-attn
-          key: flash-attn-0.11.1-cuda-12.4-sm80-ptx
+          key: flash-attn-0.11.1-cuda-12.4-sm80-ptx-2
+      # A crate that came compiled out of the Rust cache leaves the folder
+      # empty. Tags can read only what `master` saved, so it fills it there.
+      - name: Compile the kernels again for the cache
+        if: github.ref == 'refs/heads/master' && steps.kernels.outputs.cache-hit != 'true'
+        run: cargo clean -p candle-flash-attn
       - name: Build
         run: cargo check --tests -p llm-kernel -p llm-core -p llm-scheduler -p llm-cli --features cuda
+      - name: Look for new kernels
+        id: made
+        if: steps.kernels.outputs.cache-hit != 'true'
+        run: if [ -s /opt/flash-attn/libflashattention.a ]; then echo "some=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/cache/save@v4
+        if: steps.made.outputs.some == 'true'
+        with:
+          path: /opt/flash-attn
+          key: flash-attn-0.11.1-cuda-12.4-sm80-ptx-2
