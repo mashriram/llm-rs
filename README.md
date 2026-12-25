@@ -51,22 +51,27 @@ and its slot count set to each level; vLLM is 0.34.0. Aggregate output tok/s;
 
 | Model | 1 request | 8 requests | 32 requests | Ratio at 32 |
 |---|---:|---:|---:|---:|
-| Qwen2-0.5B `Q4_K_M` | 276 / **302** | **1,420** / 980 | **3,607** / 1,774 | 2.03x |
-| Granite-3.3-2B `Q4_K_M` | 75 / **90** | **424** / 397 | **1,001** / 550 | 1.82x |
-| Qwen3.5-2B `Q4_K_M` (GatedDeltaNet) | 85 / **110** | 493 / 488 | **1,101** / 723 | 1.52x |
-| Nemotron-3-Nano-4B `Q4_K_M` (Mamba-2) | 48 / **54** | **181** / 141 | **281** / 207 | 1.36x |
-| Gemma-4-E2B `Q4_0` | 88 / 90 | **489** / 341 | **1,152** / 874 | 1.32x |
-| Qwen3-4B `Q4_K_M` | 55 / 56 | 324 / **368** | **741** / 659 | 1.12x |
+| Qwen2-0.5B `Q4_K_M` | 275 / **305** | **1,429** / 1,045 | **3,690** / 1,909 | 1.93x |
+| Granite-3.3-2B `Q4_K_M` | 75 / **88** | **425** / 400 | **1,013** / 552 | 1.84x |
+| Qwen3.5-2B `Q4_K_M` (GatedDeltaNet) | 85 / **107** | 494 / 490 | **1,102** / 718 | 1.53x |
+| Nemotron-3-Nano-4B `Q4_K_M` (Mamba-2) | 48 / **54** | **180** / 142 | **280** / 201 | 1.39x |
+| Gemma-4-E2B `Q4_0` | 88 / **91** | **488** / 335 | **1,152** / 863 | 1.33x |
+| Qwen3-4B `Q4_K_M` | 55 / 56 | 323 / **364** | **739** / 654 | 1.13x |
 
-At 64 requests Qwen2-0.5B reaches **5,283** / 1,951 tok/s (2.71x).
+At 64 requests Qwen2-0.5B reaches **5,360** / 1,946 tok/s (2.75x).
 
-**Unquantized and AWQ safetensors, `llm-rs` / `vLLM`:**
+**Larger than the GPU's memory** (Qwen1.5-MoE-A2.7B `Q4_K_S`, 8.2 GB, part of
+the weights in system RAM, 32 output tokens), `llm-rs` / `llama.cpp`:
+25 / **58** tok/s at 1 request, 59 / **176** at 8.
+
+**Safetensors, `llm-rs` / `vLLM`:**
 
 | Model | 1 request | 8 requests | 32 requests | 64 requests |
 |---|---:|---:|---:|---:|
-| Qwen2-0.5B `BF16` | 156 / **161** | 1,219 / **1,320** | 3,599 / **4,189** | 6,025 / **7,058** |
-| Qwen2-1.5B `BF16` | 61 / 62 | 452 / 461 | 1,359 / **1,519** | 2,307 / **2,633** |
-| Qwen2.5-1.5B `AWQ` | 121 / **143** | 703 / **1,007** | 1,773 / **2,935** | 2,574 / **3,873** |
+| Qwen2-0.5B `BF16` | 155 / **161** | 1,217 / **1,317** | 3,610 / **4,192** | 6,064 / **7,066** |
+| Qwen2-1.5B `BF16` | 61 / 60 | 436 / **463** | 1,371 / **1,519** | 2,309 / **2,627** |
+| Qwen2.5-1.5B `AWQ` | 137 / **143** | 1,013 / 994 | 2,551 / **2,932** | 3,296 / **3,880** |
+| Qwen2-1.5B `GPTQ` | 137 / **144** | 1,017 / 1,014 | 2,528 / **2,945** | 3,306 / **3,914** |
 
 **One image request** (672x672 PNG, time to the first token):
 
@@ -83,11 +88,14 @@ llama.cpp build answers it with repeated digits.
 
 - `llm-rs` is ahead of llama.cpp with many concurrent requests, on all six
   models at 32. At 8 it wins four, ties one and loses one (Qwen3-4B).
-- llama.cpp is ahead for a single request on four of six models (by 9-29%)
-  and level on the other two.
-- vLLM is ahead of `llm-rs` in throughput: by up to 17% on BF16 and by
-  18-66% on AWQ. Time to first token of one request is shorter here
-  (9.4 vs 18.5 ms on Qwen2-0.5B, 22.4 vs 31.5 ms on Qwen2-1.5B).
+- llama.cpp is ahead for a single request on five of six models (by 3-26%)
+  and level on the sixth.
+- llama.cpp is 2.3-3x faster on a mixture-of-experts model that does not fit
+  in GPU memory. This is our largest known gap.
+- vLLM is ahead of `llm-rs` in throughput at 32 and 64 requests, by 11-18%,
+  whatever the weight format. At 8 requests the 4-bit formats are level.
+- Time to first token of one request is shorter here than on vLLM (9 vs 19 ms
+  on Qwen2-0.5B, 23 vs 28 ms on Qwen2-1.5B, 13 vs 23 ms on AWQ).
 - Images: level with llama.cpp to the first token; both encode the image at
   the same size. llama.cpp then generates faster for a single request.
 - Single-request results move by about 6% between runs with the laptop's
@@ -111,14 +119,14 @@ Reproduce: start any engine's server, then
 
 | Model | Architecture | Format | CUDA Graph Mode | Verified Result |
 |---|---|---|---|---|
-| **Qwen-0.5B** | Dense GQA Transformer | GGUF `Q4_K_M` | Whole-graph | **276 tok/s @1**, **1,420 @8**, **3,607 @32**, **5,283 @64** |
-| **Qwen2-0.5B** | Dense GQA Transformer | HF `BF16` | Whole-graph | **156 tok/s @1**, **1,219 @8**, **3,599 @32**, **6,025 @64** |
+| **Qwen-0.5B** | Dense GQA Transformer | GGUF `Q4_K_M` | Whole-graph | **275 tok/s @1**, **1,429 @8**, **3,690 @32**, **5,360 @64** |
+| **Qwen2-0.5B** | Dense GQA Transformer | HF `BF16` | Whole-graph | **155 tok/s @1**, **1,217 @8**, **3,610 @32**, **6,064 @64** |
 | **Qwen2-0.5B (Universal ATen IR)** | Exported HF `torch.export` (0 per-model Rust) | HF + `graph.ir.json` | Whole-graph | **1,840+ tok/s @64** with auto-fused `PagedAttention` + `MatMul` + `RMSNorm` + `SiLU` |
-| **Qwen2.5-1.5B-AWQ** | Dense GQA + AWQ INT4 | HF `AWQ` | Whole-graph | **121 tok/s @1**, **2,574 @64**, `Q4_0` packed |
-| **Qwen2-1.5B-GPTQ** | Dense GQA + GPTQ INT4 | HF `GPTQ` | Whole-graph | **99.9 tok/s @1**, coherent generation |
-| **Qwen3-4B-Instruct** | 36-layer GQA + QK-Norm | GGUF `Q4_K_M` | Whole-graph | **55 tok/s @1**, **741 @32** |
-| **Qwen3.5-2B** | 18-layer **GatedDeltaNet** + 6 Full Attention | GGUF `Q4_K_M` | Eager decode (`SsmStatePool`) | **85 tok/s @1**, **1,101 @32**; greedy text identical to llama.cpp on the checked prompt; images verified |
-| **Nemotron-3-Nano-4B** | 23-layer **Mamba-2 SSM** + Attention | GGUF `Q4_K_M` | Eager decode, fixed GPU state pool | **48 tok/s @1**, **281 @32** |
+| **Qwen2.5-1.5B-AWQ** | Dense GQA + AWQ INT4 | HF `AWQ` | Whole-graph | **137 tok/s @1**, **3,296 @64**, codes used as stored |
+| **Qwen2-1.5B-GPTQ** | Dense GQA + GPTQ INT4 | HF `GPTQ` | Whole-graph | **137 tok/s @1**, **3,306 @64**, codes used as stored |
+| **Qwen3-4B-Instruct** | 36-layer GQA + QK-Norm | GGUF `Q4_K_M` | Whole-graph | **55 tok/s @1**, **739 @32** |
+| **Qwen3.5-2B** | 18-layer **GatedDeltaNet** + 6 Full Attention | GGUF `Q4_K_M` | Eager decode (`SsmStatePool`) | **85 tok/s @1**, **1,102 @32**; greedy text identical to llama.cpp on the checked prompt; images verified |
+| **Nemotron-3-Nano-4B** | 23-layer **Mamba-2 SSM** + Attention | GGUF `Q4_K_M` | Eager decode, fixed GPU state pool | **48 tok/s @1**, **280 @32** |
 | **Granite Vision 3.3 2B** | Multimodal VLM (`mmproj` VisionEncoder) | GGUF `Q4_K_M` + `F16` | Whole-graph (text decode) | Coherent text & image captioning |
 | **Gemma-4-E2B** | **PLE + SWA + Shared KV + Vision + Audio** | GGUF `Q4_0` + `Q8_0` | Piecewise (719/720 ops) | **88 tok/s @1**, **1,152 @32**; images and audio verified |
 | **TimesFM** | 515-op Time-Series Transformer | Declarative `graph.ir.json` | ATen/IR CUDA graph | Finite forecast tensors, zero model-specific Rust |

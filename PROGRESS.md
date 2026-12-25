@@ -1,5 +1,22 @@
 # Progress
 
+## Full comparison against llama.cpp and vLLM, 2026-12-25
+
+All tables in README's head-to-head section were measured again on commit
+9ee81ab: ten models, one HTTP client, median of 3 runs.
+
+- **Ahead:** llama.cpp at 32 requests on all six GGUF models (1.13-1.93x),
+  and at 8 requests on four of six. First token of a single request, against
+  vLLM.
+- **Level:** first token of an image request against llama.cpp; 4-bit
+  safetensors at 8 requests against vLLM.
+- **Behind:** llama.cpp for a single request on five of six (3-26%); vLLM at
+  32 and 64 requests (11-18%; AWQ was 66% at worst before).
+- **Far behind:** Qwen1.5-MoE, which does not fit in 8 GB: 25 against
+  58 tok/s at 1 request, 59 against 176 at 8. Largest gap, so the best next
+  target.
+- **Not compared:** speech, Granite Vision, Metal, ARM and CPU-only speed.
+
 ## Images at their own size, and a faster encoder, 2026-12-25
 
 Every image used to be scaled to one fixed square, which distorts wide and
