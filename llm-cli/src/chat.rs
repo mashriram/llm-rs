@@ -269,6 +269,7 @@ struct Output<'a> {
     stops: StopStrings,
     splitter: Splitter,
     tokens: usize,
+    first: Option<std::time::Instant>,
     max_new_tokens: usize,
     calls: usize,
 }
@@ -276,12 +277,13 @@ struct Output<'a> {
 impl<'a> Output<'a> {
     fn new(state: &'a AppState, splitter: Splitter, skip: HashSet<u32>, stops: Vec<String>, max_new_tokens: usize) -> Self {
         let stops = StopStrings { stops, held: String::new() };
-        Self { text: Detokenizer::new(&state.tokenizer, skip), stops, splitter, tokens: 0, max_new_tokens, calls: 0 }
+        Self { text: Detokenizer::new(&state.tokenizer, skip), stops, splitter, tokens: 0, first: None, max_new_tokens, calls: 0 }
     }
 
     /// The new pieces and, at the end, why it ended.
     fn token(&mut self, event: &TokenEvent) -> (Vec<Piece>, Option<String>) {
         self.tokens += 1;
+        self.first.get_or_insert_with(std::time::Instant::now);
         let text = self.text.push(event.token_id, event.is_eos);
         let (text, stopped) = self.stops.push(&text, event.is_eos);
         let mut pieces = self.splitter.push(&text);
@@ -299,6 +301,17 @@ impl<'a> Output<'a> {
             event.finish_reason.clone().unwrap_or_else(|| if self.tokens >= self.max_new_tokens { "length" } else { "stop" }.to_string())
         };
         (pieces, Some(reason))
+    }
+
+    /// The token counts, and the speed since the first token.
+    fn usage(&self, prompt_tokens: usize) -> Usage {
+        let seconds = self.first.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        Usage {
+            prompt_tokens,
+            completion_tokens: self.tokens,
+            total_tokens: prompt_tokens + self.tokens,
+            tokens_per_second: (self.tokens > 1 && seconds > 0.0).then(|| (self.tokens - 1) as f64 / seconds),
+        }
     }
 
     fn count(&mut self, pieces: &[Piece]) {
@@ -373,7 +386,7 @@ fn stream_response(state: &Arc<AppState>, adm: Admitted, timeout_secs: u64) -> R
                 if event.is_eos {
                     guard.disarm(); // otherwise a stop string ended it early: cancel the rest
                 }
-                let _ = tx.send(chunk(DeltaMessage::default(), Some(reason), Some(usage(prompt_token_count, output.tokens)))).await;
+                let _ = tx.send(chunk(DeltaMessage::default(), Some(reason), Some(output.usage(prompt_token_count)))).await;
                 let _ = tx.send(Event::default().data("[DONE]")).await;
                 return;
             }
@@ -382,10 +395,6 @@ fn stream_response(state: &Arc<AppState>, adm: Admitted, timeout_secs: u64) -> R
 
     let stream = ReceiverStream::new(rx).map(Ok::<Event, std::convert::Infallible>);
     Sse::new(stream).into_response()
-}
-
-fn usage(prompt_tokens: usize, completion_tokens: usize) -> Usage {
-    Usage { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens }
 }
 
 /// Waits for the whole generation and answers with one `chat.completion`.
@@ -444,7 +453,7 @@ async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -
         created,
         model,
         choices: vec![ChatChoice { index: 0, message, finish_reason }],
-        usage: usage(prompt_token_count, output.tokens),
+        usage: output.usage(prompt_token_count),
     })
     .into_response()
 }
