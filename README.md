@@ -220,7 +220,30 @@ Useful environment variables:
 | `LLM_ALLOW_CPU_FALLBACK` | Opt into a silent CPU fallback instead of erroring on a backend/kernel mismatch. |
 | `LLM_PROFILE_STEP=1` | Print a per-operator-category timing breakdown for one forward pass (matmul/norm/rope/attention/...) — used throughout this project's own perf work. |
 
-## Building & Installing by Hardware
+## Installing
+
+Linux and macOS (picks the CUDA build when it finds an NVIDIA GPU on x86_64 Linux):
+
+```bash
+curl -fsSL https://github.com/mashriram/llm-rs/releases/latest/download/install.sh | sh
+```
+
+[The latest release](https://github.com/mashriram/llm-rs/releases/latest) also has
+`.deb`, `.rpm` and Arch packages, a macOS `.pkg`, and a Windows installer, with
+the command for each. `.github/workflows/release.yml` builds them, installs each
+one on its systems and runs a model with it; pushing a tag `vVERSION` publishes them.
+
+Then open the web page:
+
+```bash
+llm ui --open
+```
+
+It downloads models from Hugging Face, loads one on the GPU or CPU, serves it at
+`/v1`, and has a chat and the live metrics. Chats are kept in an SQLite file on
+this machine. The page answers this machine only.
+
+## Building from source by hardware
 
 No `build.rs`/special setup required beyond a working Rust toolchain (and,
 for GPU features, a working CUDA toolkit or macOS with Metal).

@@ -1,0 +1,217 @@
+# Builds the installable packages for every platform, installs each on the
+# systems it is meant for and runs a small model with it. A pushed tag
+# `vVERSION` also publishes them as a GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/release.yml", "Cargo.lock"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  SMOKE_REPO: bartowski/SmolLM2-135M-Instruct-GGUF
+  SMOKE_FILE: SmolLM2-135M-Instruct-Q4_K_M.gguf
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}${{ matrix.suffix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest, image: "almalinux:8", features: "", suffix: "" }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: "almalinux:8", features: "", suffix: "" }
+          - { arch: x86_64, runner: ubuntu-latest, image: "nvidia/cuda:12.4.1-devel-rockylinux8", features: "--features cuda", suffix: "-cuda" }
+    runs-on: ${{ matrix.runner }}
+    # An old glibc (2.28), so the program starts on every current distribution.
+    container: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Build tools
+        run: |
+          dnf install -y -q git gcc-toolset-12-gcc-c++ cmake make pkgconf-pkg-config tar gzip
+          echo /opt/rh/gcc-toolset-12/root/usr/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}${{ matrix.suffix }}
+      - name: Build
+        env:
+          # Libraries next to the program are used first, by it and by each other.
+          RUSTFLAGS: ${{ matrix.suffix == '-cuda' && '-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib' || '' }}
+        run: cargo build --release --locked -p llm-cli --bin llm ${{ matrix.features }}
+      - name: Archive
+        run: |
+          name=llm-rs-linux-${{ matrix.arch }}${{ matrix.suffix }}
+          mkdir -p out "$name"
+          cp target/release/llm LICENSE README.md "$name"
+          if [ -n "${{ matrix.suffix }}" ]; then
+            mkdir "$name/lib"
+            for l in libcudart.so.12 libnvrtc.so.12 libnvrtc-builtins.so.12.4 libcurand.so.10 libcublas.so.12 libcublasLt.so.12; do
+              cp -L "/usr/local/cuda/lib64/$l" "$name/lib/"
+            done
+          fi
+          tar -czf "out/$name.tar.gz" "$name"
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}${{ matrix.suffix }}
+          path: out/*
+          if-no-files-found: error
+
+  linux-packages:
+    name: Packages and install tests (${{ matrix.arch }})
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, goarch: amd64, runner: ubuntu-latest, images: "debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 fedora:latest almalinux:9 opensuse/leap:15.6 archlinux:latest" }
+          - { arch: aarch64, goarch: arm64, runner: ubuntu-24.04-arm, images: "debian:12 ubuntu:24.04 fedora:latest almalinux:9" }
+    runs-on: ${{ matrix.runner }}
+    env:
+      NFPM: 2.49.2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: "linux-${{ matrix.arch }}", path: in }
+      - name: Build .deb, .rpm and Arch packages
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$NFPM/nfpm_${NFPM}_Linux_${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}.tar.gz" | tar -xz -C /tmp nfpm
+          tar -xzf in/*.tar.gz && mv llm-rs-linux-${{ matrix.arch }} dist && mkdir out
+          export VERSION=$(dist/llm --version | cut -d' ' -f2) PKG_ARCH=${{ matrix.goarch }}
+          /tmp/nfpm package -f packaging/nfpm.yaml -p deb -t out/llm-rs-linux-${{ matrix.arch }}.deb
+          /tmp/nfpm package -f packaging/nfpm.yaml -p rpm -t out/llm-rs-linux-${{ matrix.arch }}.rpm
+          /tmp/nfpm package -f packaging/nfpm.yaml -p archlinux -t out/llm-rs-linux-${{ matrix.arch }}.pkg.tar.zst
+      - name: Fetch a small model with the packaged program
+        run: dist/llm pull "$SMOKE_REPO" --quant "$SMOKE_FILE" --output-dir model
+      - name: Install and run on each distribution
+        run: |
+          failed=
+          for image in ${{ matrix.images }}; do
+            echo "::group::$image"
+            docker run --rm -v "$PWD:/w:ro" "$image" sh -ec '
+              p=/w/out/llm-rs-linux-${{ matrix.arch }}
+              if command -v apt-get >/dev/null; then apt-get update -q && apt-get install -y -q $p.deb
+              elif command -v pacman >/dev/null; then pacman -Syu --noconfirm && pacman -U --noconfirm $p.pkg.tar.zst
+              elif command -v zypper >/dev/null; then zypper -n install --allow-unsigned-rpm $p.rpm
+              else dnf install -y --nogpgcheck $p.rpm; fi
+              llm --version && llm devices && llm run "/w/model/$1" "The capital of France is" --max-new-tokens 16
+            ' sh "$SMOKE_FILE" || failed="$failed $image"
+            echo "::endgroup::"
+          done
+          [ -z "$failed" ] || { echo "::error::failed on:$failed"; exit 1; }
+      - name: Install script
+        run: |
+          (cd in && sha256sum *.tar.gz > SHA256SUMS)
+          LLM_BASE_URL="file://$PWD/in" LLM_PREFIX=/tmp/llm sh packaging/install.sh
+          rm in/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with: { name: "packages-${{ matrix.arch }}", path: out/*, if-no-files-found: error }
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: macos-latest, features: "--features metal" }
+          - { arch: x86_64, runner: macos-15-intel, features: "" }
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: release }
+      - run: cargo build --release --locked -p llm-cli --bin llm ${{ matrix.features }}
+      - name: Archive and .pkg
+        run: |
+          name=llm-rs-macos-${{ matrix.arch }}
+          mkdir -p out "$name" root/usr/local/bin
+          cp target/release/llm LICENSE README.md "$name" && cp target/release/llm root/usr/local/bin/
+          tar -czf "out/$name.tar.gz" "$name"
+          pkgbuild --root root --identifier io.github.mashriram.llm-rs --version "$(target/release/llm --version | cut -d' ' -f2)" --install-location / "out/$name.pkg"
+      - name: Install and run
+        run: |
+          sudo installer -pkg out/*.pkg -target /
+          /usr/local/bin/llm --version && /usr/local/bin/llm devices
+          /usr/local/bin/llm pull "$SMOKE_REPO" --quant "$SMOKE_FILE" --output-dir model
+          LLM_FORCE_CPU=1 /usr/local/bin/llm run "model/$SMOKE_FILE" "The capital of France is" --max-new-tokens 16
+          (cd out && shasum -a 256 *.tar.gz > SHA256SUMS)
+          LLM_BASE_URL="file://$PWD/out" LLM_PREFIX=/tmp/llm sh packaging/install.sh
+          rm out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with: { name: "macos-${{ matrix.arch }}", path: out/*, if-no-files-found: error }
+
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    env:
+      # The C runtime is built in, so no redistributable is needed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: release }
+      - run: cargo build --release --locked -p llm-cli --bin llm
+      - name: Installer and .zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir dist, out | Out-Null
+          copy target/release/llm.exe, LICENSE, README.md dist
+          $version = (dist/llm.exe --version).Split(' ')[1]
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DVersion=$version" packaging\windows.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Compress-Archive dist/* out/llm-rs-windows-x86_64.zip
+      - name: Install and run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Start-Process -Wait out\llm-rs-windows-x86_64-setup.exe '/VERYSILENT', '/CURRENTUSER', '/DIR=C:\llm-test'
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike '*C:\llm-test*') { throw 'not on PATH' }
+          C:\llm-test\llm.exe --version
+          C:\llm-test\llm.exe devices
+          C:\llm-test\llm.exe pull $env:SMOKE_REPO --quant $env:SMOKE_FILE --output-dir model
+          C:\llm-test\llm.exe run "model/$env:SMOKE_FILE" 'The capital of France is' --max-new-tokens 16
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-x86_64, path: out/*, if-no-files-found: error }
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: [linux, linux-packages, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: files, merge-multiple: true }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir t && tar -xzf files/llm-rs-linux-x86_64.tar.gz -C t
+          version=$(t/llm-rs-linux-x86_64/llm --version | cut -d' ' -f2)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, program $version"; exit 1; }
+          cp packaging/install.sh files/ && (cd files && sha256sum * > SHA256SUMS && ls -l)
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "llm-rs $version" --notes-file packaging/RELEASE_NOTES.md

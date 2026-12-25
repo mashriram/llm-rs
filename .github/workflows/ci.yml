@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main", "v2026.7.19"]
+    branches: ["master", "v2026.7.19"]
   pull_request:
 
 env:
@@ -52,3 +52,13 @@ jobs:
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
       - name: Fused Metal kernels vs CPU reference
         run: cargo test -p llm-kernel --features metal --lib fused_ -j 2 -- --nocapture && cargo test -p llm-kernel --features metal --lib ssm_conv -j 2 -- --nocapture
+
+  test-windows:
+    name: Workspace Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Core, kernel, scheduler and CLI tests
+        run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -p llm-cli -j 4

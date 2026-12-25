@@ -7,6 +7,7 @@
 //!   - `llm pull <model>`    — Download models from Hugging Face Hub
 //!   - `llm devices`         — Hardware & backend auto-detection report
 //!   - `llm bench <model>`   — Single-stream & concurrent serving benchmark
+//!   - `llm ui`              — Web page: download, load, serve, chat, metrics
 //!   - `llm graph <dir>`     — Execute declarative Graph IR / HF-exported ATen IR
 
 mod commands;
@@ -54,6 +55,9 @@ enum Command {
         url: String,
     },
 
+    /// Open a local web page to download, load, serve, chat with and watch models
+    Ui(llm_cli::ui::UiArgs),
+
     /// Execute any declarative Graph IR or HF-exported ATen IR model (graph.ir.json)
     Graph(commands::graph::GraphArgs),
 }
@@ -95,6 +99,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Bench(args) => commands::bench::execute(args).await,
         Command::Dashboard { url } => llm_cli::dashboard::run_terminal(&url).await,
+        Command::Ui(args) => llm_cli::ui::execute(args).await,
         Command::Graph(args) => commands::graph::execute(args),
     }
 }

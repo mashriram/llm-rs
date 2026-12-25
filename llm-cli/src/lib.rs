@@ -10,6 +10,7 @@ mod media;
 mod prompt;
 mod server;
 mod tools;
+pub mod ui;
 
 pub use api::*;
 pub use chat::chat_completions;

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>llm-rs</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fafaf8,#14161a);--panel:light-dark(#fff,#1c1f25);--line:light-dark(#dddcd6,#30343c);--text:light-dark(#1d1f23,#e7e8ea);--dim:light-dark(#62656c,#9a9ea7);--accent:light-dark(#0b6e4f,#4cc38a);--on:light-dark(#fff,#0d1512);--bad:light-dark(#b3261e,#ff8a80)}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;height:100vh;display:grid;grid-template-rows:auto 1fr;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+header b{font-size:17px}nav{display:flex;gap:4px}#status{margin-left:auto;display:flex;gap:10px;align-items:center}
+button,input,select,textarea{font:inherit;color:inherit;border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:6px 12px}
+button{cursor:pointer}button:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--on)}nav button{border-color:transparent}nav button[aria-current=page]{background:var(--bg);border-color:var(--line);font-weight:600}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+main{min-height:0;overflow:auto}.page{max-width:980px;margin:0 auto;padding:24px 20px}h2{font-size:18px;margin:28px 0 10px}h2:first-child{margin-top:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.row input[type=search],.grow{flex:1;min-width:200px}
+ul{list-style:none;margin:10px 0;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--panel)}li{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:10px 14px}li+li{border-top:1px solid var(--line)}ul:empty{display:none}
+.dim{color:var(--dim);font-size:13px}.bad{color:var(--bad)}.ok{color:var(--accent)}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;max-height:260px;overflow:auto}
+li pre{flex-basis:100%;margin:4px 0 0;border:0;padding:0;background:none}
+#chat{height:100%;display:grid;grid-template-columns:250px 1fr}#chats{border-right:1px solid var(--line);overflow:auto;padding:12px;display:flex;flex-direction:column;gap:4px}
+#chats .item{display:flex}#chats .item button:first-child{flex:1;text-align:left;border-color:transparent;background:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#chats .item button:last-child{border:0;background:none;color:var(--dim);padding:6px 8px}#chats .item[aria-current=true]{background:var(--panel);border-radius:6px;font-weight:600}
+#talk{display:grid;grid-template-rows:1fr auto;min-height:0}#log{overflow:auto;padding:24px 20px}#log>div{max-width:760px;margin:0 auto 20px;white-space:pre-wrap;overflow-wrap:anywhere}#log .user{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px}
+#log details{color:var(--dim);font-size:13px;margin-bottom:8px}form#ask{display:flex;gap:8px;padding:12px 20px 18px;max-width:800px;width:100%;margin:0 auto;align-items:flex-end}#ask textarea{flex:1;resize:none;height:64px}
+iframe{border:0;width:100%;height:100%;display:block}@media(max-width:700px){#chat{grid-template-columns:1fr;grid-template-rows:130px 1fr}#chats{border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+<header><b>llm-rs</b>
+<nav aria-label="Pages"><button data-page="models" aria-current="page">Models</button><button data-page="chat">Chat</button><button data-page="metrics">Metrics</button></nav>
+<div id="status" role="status"><span id="state">Connecting…</span><button id="stop" hidden>Stop</button></div></header>
+<main>
+<section class="page" id="models">
+<h2>Your models</h2>
+<div class="row"><label>Run on <select id="device"><option value="">GPU if there is one</option><option value="cpu">CPU</option></select></label>
+<label>Context <select id="context"><option value="">standard</option><option value="8192">8k tokens</option><option value="32768">32k tokens</option><option value="131072">128k tokens</option></select></label>
+<label class="grow row">Tokenizer file <input class="grow" id="tokenizer" placeholder="found next to the model"></label></div>
+<p id="nomodels" class="dim" hidden>No models yet. Find one below and download it.</p>
+<ul id="list"></ul>
+<pre id="serverlog" tabindex="0" aria-label="Output of the model server" hidden></pre>
+<h2>Download from Hugging Face</h2>
+<form class="row" id="find"><input type="search" id="q" aria-label="Search models" placeholder="Search, or type owner/name" required><button class="main">Search</button></form>
+<p id="findmsg" class="dim" role="status"></p>
+<ul id="jobs"></ul><ul id="found"></ul>
+</section>
+<section id="chat" hidden>
+<div id="chats"><button id="new" class="main">New chat</button><div id="chatlist"></div></div>
+<div id="talk"><div id="log" aria-live="polite"></div>
+<form id="ask"><textarea id="text" aria-label="Message" placeholder="Message (Enter sends, Shift+Enter starts a line)"></textarea><button class="main" id="send">Send</button></form></div>
+</section>
+<section id="metrics" style="height:100%" hidden><p class="page dim" id="nometrics">Load a model to see its metrics.</p><iframe id="frame" title="Live metrics" hidden></iframe></section>
+</main>
+<script>
+const $=id=>document.getElementById(id),el=(t,o={},...c)=>{const e=Object.assign(document.createElement(t),o);e.append(...c);return e};
+const size=b=>b>=1e9?(b/1e9).toFixed(2)+" GB":Math.max(1,Math.round(b/1e6))+" MB";
+async function api(path,body,method){const r=await fetch(path,{method:method||(body?"POST":"GET"),headers:{"x-llm-ui":"1",...(body?{"content-type":"application/json"}:{})},body:body&&JSON.stringify(body)});
+const j=await r.json().catch(()=>({error:"Unreadable answer"}));if(!r.ok)throw Error(j.error?.message||j.error||r.status);return j}
+let S={server:{},models:[],jobs:[]},page="models",drawn="",current=null,messages=[],stream=null;
+function show(p){page=p;for(const s of ["models","chat","metrics"])$(s).hidden=s!==p;document.querySelectorAll("nav button").forEach(b=>b.dataset.page===p?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current"));metrics();if(p==="chat"){loadChats();$("text").focus()}}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.page));
+function metrics(){const on=page==="metrics"&&S.server.state==="running",want=on?"/dashboard":"about:blank";$("frame").hidden=!on;$("nometrics").hidden=on;if($("frame").dataset.at!==want+S.server.port){$("frame").dataset.at=want+S.server.port;$("frame").src=want}}
+const words={stopped:"No model loaded",loading:"Loading",running:"Running",failed:"Failed to load or stopped"};
+async function act(b,f){b.disabled=true;try{await f()}catch(e){$("findmsg").textContent=e.message;$("findmsg").className="bad"}finally{b.disabled=false;refresh()}}
+function draw(){const s=S.server;$("state").textContent=words[s.state]+(s.model&&s.state!=="stopped"?": "+s.model:"")+(s.state==="running"?`  (API at 127.0.0.1:${s.port}/v1)`:"");$("state").className=s.state==="failed"?"bad":s.state==="running"?"ok":"dim";
+$("stop").hidden=!["loading","running"].includes(s.state);$("send").disabled=!stream&&s.state!=="running";
+const log=$("serverlog");log.hidden=!["loading","failed"].includes(s.state);if(!log.hidden){log.textContent=(s.log||[]).join("\n");log.scrollTop=log.scrollHeight}
+const now=JSON.stringify([S.models,S.jobs,s.state,s.model]);if(now===drawn)return;drawn=now;
+$("nomodels").hidden=S.models.length>0;
+$("list").replaceChildren(...S.models.map(m=>{const mine=s.model===m.name&&["loading","running"].includes(s.state),b=el("button",{textContent:mine?(s.state==="running"?"Running":"Loading…"):"Load",disabled:mine,className:mine?"":"main"});
+b.setAttribute("aria-label","Load "+m.name);b.onclick=()=>act(b,()=>api("/api/load",{path:m.path,cpu:$("device").value==="cpu",context:+$("context").value||null,tokenizer:$("tokenizer").value||null}));
+return el("li",{},el("span",{className:"grow",textContent:m.name}),el("span",{className:"dim",textContent:m.format+", "+size(m.bytes)}),b)}));
+$("jobs").replaceChildren(...S.jobs.map(j=>{const b=el("button",{textContent:j.state==="running"?"Cancel":"Dismiss"});b.onclick=()=>act(b,()=>api(`/api/pull/${j.id}/cancel`,{}));
+return el("li",{},el("span",{className:"grow",textContent:j.repo}),el("span",{className:j.state==="failed"?"bad":j.state==="done"?"ok":"dim",textContent:{running:"Downloading",done:"Downloaded",failed:"Failed"}[j.state]}),b,el("pre",{textContent:j.log.slice(j.state==="failed"?-6:-1).join("\n")}))}))}
+async function refresh(){try{S=await api("/api/state");draw();metrics()}catch{$("state").textContent="The llm ui program does not answer";$("state").className="bad"}}
+(async function loop(){await refresh();setTimeout(loop,1000)})();
+$("stop").onclick=e=>act(e.target,()=>api("/api/stop",{}));
+$("find").onsubmit=async e=>{e.preventDefault();const q=$("q").value.trim(),m=$("findmsg");m.className="dim";m.textContent="Searching…";$("found").replaceChildren();
+try{const rows=/^[\w.-]+\/[\w.-]+$/.test(q)?[{repo:q}]:await api("/api/search?q="+encodeURIComponent(q));m.textContent=rows.length?"":"Nothing found.";
+$("found").replaceChildren(...rows.map(r=>{const b=el("button",{textContent:"Choose version"}),li=el("li",{},el("span",{className:"grow",textContent:r.repo}),el("span",{className:"dim",textContent:r.downloads!=null?r.downloads.toLocaleString()+" downloads":""}),b);
+b.onclick=()=>act(b,async()=>{const f=await api("/api/files?q="+encodeURIComponent(r.repo)),pick=el("select",{ariaLabel:"Version"});
+if(f.gguf.length)pick.append(el("option",{value:"",textContent:"Best for this computer"}),...f.gguf.map(g=>el("option",{value:g.file,textContent:g.file+", "+size(g.bytes)})));
+else if(f.safetensors)pick.append(el("option",{value:"",textContent:"safetensors, "+size(f.safetensors)}));else throw Error(r.repo+" has no GGUF or safetensors files.");
+const d=el("button",{className:"main",textContent:"Download"});d.onclick=()=>act(d,()=>api("/api/pull",{repo:r.repo,file:pick.value||null}));b.replaceWith(pick,d)});return li}))}catch(x){m.textContent=x.message;m.className="bad"}};
+async function loadChats(){const all=await api("/api/chats");$("chatlist").replaceChildren(...all.map(c=>{const o=el("button",{textContent:c.title,title:c.title+" ("+c.model+")"}),x=el("button",{textContent:"×"});x.setAttribute("aria-label","Delete "+c.title);
+o.onclick=async()=>{if(stream)return;current=c.id;messages=await api("/api/chats/"+c.id);drawLog();loadChats()};
+x.onclick=async()=>{if(stream||!confirm("Delete this chat?"))return;await api("/api/chats/"+c.id,undefined,"DELETE");if(current===c.id){current=null;messages=[];drawLog()}loadChats()};
+const d=el("div",{className:"item"},o,x);d.setAttribute("aria-current",c.id===current);return d}))}
+function fill(box,m){let t=m.content;box.replaceChildren();if(m.role==="assistant"){const i=t.indexOf("</think>");if(t.trimStart().startsWith("<think>")||i>=0){const th=t.slice(0,i<0?undefined:i).replace("<think>","").trim();t=i<0?"":t.slice(i+8).trimStart();if(th)box.append(el("details",{open:i<0},el("summary",{textContent:"Thinking"}),th))}}box.append(t)}
+function drawLog(){$("log").replaceChildren(...messages.map(m=>{const d=el("div",{className:m.role});fill(d,m);return d}));$("log").scrollTop=1e9}
+$("new").onclick=()=>{if(stream)return;current=null;messages=[];drawLog();loadChats();$("text").focus()};
+$("text").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!stream)$("ask").requestSubmit()}};
+$("ask").onsubmit=async e=>{e.preventDefault();if(stream){stream.abort();return}const t=$("text").value.trim();if(!t||S.server.state!=="running")return;
+stream=new AbortController();$("text").value="";$("send").textContent="Stop";const reply={role:"assistant",content:""};let id=current;
+try{messages.push({role:"user",content:t});drawLog();if(id==null)id=current=(await api("/api/chats",{title:t.slice(0,60),model:S.server.model})).id;await api("/api/chats/"+id,{role:"user",content:t});loadChats();
+const sent=messages.map(m=>({role:m.role,content:m.role==="assistant"?m.content.replace(/^[\s\S]*<\/think>/,"").trim():m.content}));messages.push(reply);drawLog();const box=$("log").lastChild;
+const r=await fetch("/v1/chat/completions",{method:"POST",signal:stream.signal,headers:{"content-type":"application/json","x-llm-ui":"1"},body:JSON.stringify({model:S.server.model,messages:sent,stream:true,max_tokens:2048})});
+if(!r.ok){const j=await r.json().catch(()=>({}));throw Error(j.error?.message||j.error||"The model answered "+r.status)}
+const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let rest="";for(;;){const{done,value}=await rd.read();if(done)break;rest+=value;const lines=rest.split("\n");rest=lines.pop();
+for(const l of lines){if(!l.startsWith("data:"))continue;const d=l.slice(5).trim();if(d==="[DONE]")continue;const j=JSON.parse(d);if(j.error)throw Error(j.error.message||j.error);reply.content+=j.choices?.[0]?.delta?.content||""}
+const low=$("log").scrollHeight-$("log").scrollTop-$("log").clientHeight<80;fill(box,reply);if(low)$("log").scrollTop=1e9}}
+catch(x){if(x.name!=="AbortError")$("log").append(el("div",{className:"bad",textContent:x.message}))}
+finally{if(reply.content&&id!=null)await api("/api/chats/"+id,reply).catch(x=>$("log").append(el("div",{className:"bad",textContent:"Not saved: "+x.message})));else if(messages.at(-1)===reply)messages.pop();stream=null;$("send").textContent="Send";draw();$("send").disabled=S.server.state!=="running"}};
+</script>
+</html>

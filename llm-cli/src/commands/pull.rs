@@ -114,7 +114,7 @@ pub async fn execute(args: PullArgs) -> Result<()> {
     let profile = HardwareProfile::get();
     print_hardware_summary(profile);
 
-    if !gguf_variants.is_empty() {
+    let saved = if !gguf_variants.is_empty() {
         println!("\nGGUF quantization variants found in {repo}:");
         let recommended = recommend_variant(&gguf_variants, profile);
         for v in &gguf_variants {
@@ -186,6 +186,7 @@ pub async fn execute(args: PullArgs) -> Result<()> {
             download_file(&client, &repo, &mmproj.filename, &output_dir, args.force).await?;
         }
         download_sidecars(&client, &repo, &entries, &output_dir, args.force).await?;
+        output_dir.join(&chosen.filename)
     } else {
         // Native HF safetensors repo.
         println!("\nNative HF safetensors repo ({} weight shard(s)):", safetensors_files.len());
@@ -224,10 +225,10 @@ pub async fn execute(args: PullArgs) -> Result<()> {
             download_file(&client, &repo, &f.path, &output_dir, args.force).await?;
         }
         download_sidecars(&client, &repo, &entries, &output_dir, args.force).await?;
-    }
+        output_dir
+    };
 
-    println!("\nDone. Try:\n  ./chat --model-path {:?} --tokenizer-path <dir>/tokenizer.json",
-        default_output_dir(&repo));
+    println!("\nDone. Try:\n  llm chat {}", saved.display());
     Ok(())
 }
 
@@ -480,8 +481,11 @@ async fn download_file(
         }
     }
 
-    let mut file = std::fs::File::create(&dest)
-        .with_context(|| format!("failed to create {:?}", dest))?;
+    // Under another name until complete, so an interrupted download is never
+    // taken for a model.
+    let part = output_dir.join(format!("{filename}.part"));
+    let mut file = std::fs::File::create(&part)
+        .with_context(|| format!("failed to create {:?}", part))?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_pct_printed = -1i64;
@@ -511,13 +515,15 @@ async fn download_file(
     // run doesn't mistake it for a valid cached copy.
     if let Some(total) = total {
         if downloaded != total {
-            let _ = std::fs::remove_file(&dest);
+            let _ = std::fs::remove_file(&part);
             bail!(
                 "{filename}: download incomplete ({downloaded} of {total} bytes received) - the \
                  transfer was interrupted. Removed the partial file; re-run to retry."
             );
         }
     }
+    drop(file);
+    std::fs::rename(&part, &dest).with_context(|| format!("failed to save {:?}", dest))?;
     println!("\r  {filename}: done ({:.2} GB)                    ", downloaded as f64 / 1e9);
     Ok(())
 }
@@ -553,45 +559,47 @@ async fn download_sidecars(
         }
     }
 
-    // Many official GGUF-quantization repos (e.g. "Qwen/Qwen2.5-0.5B-
-    // Instruct-GGUF") ship ONLY the .gguf files, with no tokenizer.json at
-    // all - the tokenizer lives in the base (non-GGUF) repo instead. Without
-    // it, `chat`/`llm serve` have nothing to load (this engine doesn't yet
-    // extract a tokenizer from GGUF's embedded metadata - see goal.md's
-    // Phase 1 "tokenizer auto-detection" fallback chain, which isn't
-    // implemented here). Try the obvious sibling repo name as a fallback
-    // rather than leaving the user stuck with an unusable download.
-    if !present.contains_key("tokenizer.json") {
-        if let Some(base_repo) = strip_gguf_suffix(repo) {
-            println!(
-                "\nNo tokenizer.json in {repo} - trying the likely base repo {base_repo} for it..."
-            );
-            let url = format!("{HF_BASE}/{base_repo}/resolve/main/tokenizer.json");
-            match client.get(&url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let bytes = resp.bytes().await.context("failed reading tokenizer.json response")?;
-                    let dest = output_dir.join("tokenizer.json");
-                    std::fs::write(&dest, &bytes)
-                        .with_context(|| format!("failed to write {:?}", dest))?;
-                    println!("  tokenizer.json: fetched from {base_repo} ({:.2} MB)", bytes.len() as f64 / 1e6);
-                }
-                _ => {
-                    println!(
-                        "  Could not find tokenizer.json in {base_repo} either. You'll need to \
-                         supply --tokenizer-path pointing at a compatible tokenizer.json manually \
-                         (this engine does not yet extract a tokenizer from GGUF's embedded \
-                         metadata, unlike llama.cpp's own CLI)."
-                    );
-                }
-            }
-        } else {
-            println!(
-                "\nNo tokenizer.json found in {repo}, and no obvious base-repo name to try. \
-                 You'll need to supply --tokenizer-path manually."
-            );
+    // Most GGUF repos ship no tokenizer.json. The model they were made from
+    // has the exact one: the model card names it, and failing that the repo
+    // name without "-GGUF" usually is it.
+    if present.contains_key("tokenizer.json") || (!force && output_dir.join("tokenizer.json").exists()) {
+        return Ok(());
+    }
+    let mut sources = base_models(client, repo).await;
+    sources.extend(strip_gguf_suffix(repo).filter(|r| !sources.contains(r)));
+    for base in &sources {
+        println!("\nNo tokenizer.json in {repo}; trying {base}");
+        let url = format!("{HF_BASE}/{base}/resolve/main/tokenizer.json");
+        if client.get(&url).send().await.is_ok_and(|r| r.status().is_success()) {
+            return download_file(client, base, "tokenizer.json", output_dir, force).await;
         }
     }
-    Ok(())
+    bail!(
+        "the weights are downloaded, but no tokenizer.json was found in {repo}{}. The original model may need \
+         a licence to be accepted on Hugging Face. Put its tokenizer.json in {} or pass --tokenizer FILE when loading",
+        sources.iter().map(|b| format!(" or {b}")).collect::<String>(),
+        output_dir.display()
+    )
+}
+
+/// The models `repo` was made from, nearest first, as the model cards say.
+async fn base_models(client: &reqwest::Client, repo: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut at = repo.to_string();
+    // A quantization of a finetune of a base model is three deep.
+    for _ in 0..3 {
+        let Ok(resp) = client.get(format!("{HF_BASE}/api/models/{at}")).send().await else { break };
+        let Ok(info) = resp.json::<serde_json::Value>().await else { break };
+        let base = &info["cardData"]["base_model"];
+        match base.as_str().or_else(|| base[0].as_str()) {
+            Some(b) if b != repo && b.contains('/') && !found.iter().any(|f| f == b) => {
+                found.push(b.to_string());
+                at = b.to_string();
+            }
+            _ => break,
+        }
+    }
+    found
 }
 
 /// Given a GGUF-quantization repo name, guess its likely non-quantized base

@@ -1,0 +1,26 @@
+Runs language models on this computer: command line, OpenAI-compatible server, and a local web page (`llm ui`) to download a model, load it, chat and watch it. Chats stay in an SQLite file on your machine.
+
+## Install
+
+| System | File |
+|---|---|
+| Linux or macOS, any | `curl -fsSL https://github.com/mashriram/llm-rs/releases/latest/download/install.sh \| sh` |
+| Debian, Ubuntu | `sudo apt install ./llm-rs-linux-x86_64.deb` |
+| Fedora, RHEL 9, AlmaLinux | `sudo dnf install ./llm-rs-linux-x86_64.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./llm-rs-linux-x86_64.rpm` |
+| Arch | `sudo pacman -U llm-rs-linux-x86_64.pkg.tar.zst` |
+| macOS | `llm-rs-macos-aarch64.pkg` (Apple Silicon, Metal) or `llm-rs-macos-x86_64.pkg` (Intel) |
+| Windows 10 and 11 | `llm-rs-windows-x86_64-setup.exe`, or the `.zip` |
+
+Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the address it prints.
+
+## GPUs
+
+- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU. It contains the CUDA 12.4 libraries and needs driver 550 or newer. The .deb, .rpm and Arch packages run on the CPU.
+- **Apple Silicon:** Metal is built in.
+- **Windows:** this release runs on the CPU. For an NVIDIA GPU, build from source with `--features cuda`.
+
+## Good to know
+
+- The packages are not signed. Windows SmartScreen and macOS Gatekeeper ask before opening them; `SHA256SUMS` lists the checksums.
+- Each package was installed and ran a small model on its system before this release was published. That test uses the CPU, as the build machines have no NVIDIA GPU.

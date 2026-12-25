@@ -1,5 +1,18 @@
 # Progress
 
+## 2026-12-25: `llm ui`, installers, release v2026.12.25
+
+- `llm ui` (`llm-cli/src/ui/`): one page to download, load, serve, chat and
+  watch. The server and downloads are child processes. Chats are in SQLite.
+  Checked in headless Chrome from download to restart.
+- `llm pull` takes a missing `tokenizer.json` from the base model named on the
+  model card, and saves under `.part` until a file is complete.
+- `.github/workflows/release.yml` builds, installs and runs packages for Linux
+  (deb, rpm, Arch, tar.gz, CUDA tar.gz), macOS and Windows; a tag publishes.
+- Open: tokenizers inside GGUF files are not read (needed when the base model
+  is gated); packages are unsigned; no CUDA build for Windows; the page's chat
+  is text only.
+
 ## Long context: 128k tokens on an 8 GB GPU (2026-12-25)
 
 Qwen3-4B Q4_K_M, RTX 2000 Ada Laptop (8 GB, 35 W), one prompt with three facts
