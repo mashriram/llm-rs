@@ -22,6 +22,7 @@ while the server runs, on any model and any supported device.
 | Each adapter in a batch runs its own kernels, layer by layer | Cost grows with the number of different adapters in the batch |
 | Every loaded adapter stays in device memory, in F32 | No way to keep hundreds ready |
 | A name cannot be replaced, only unloaded and loaded again | A gap in service on every new fine-tune |
+| The web page (`llm ui`) cannot add or choose an adapter | Only the command line and the API can |
 | Adapters are not counted in the memory budget or reported | They can exhaust memory; no visibility |
 
 ## The idea: one gated bank per layer
