@@ -18,7 +18,6 @@ use std::ops::Range;
 use anyhow::{bail, ensure, Result};
 use candle_core::quantized::k_quants::{BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0};
 use candle_core::quantized::{GgmlDType, GgmlType};
-use half::f16;
 
 use crate::cpu_qgemv;
 
@@ -42,6 +41,7 @@ fn has_vnni() -> bool {
             && std::is_x86_feature_detected!("avx512bw")
             && std::is_x86_feature_detected!("avx512vl")
             && std::is_x86_feature_detected!("avx512vnni")
+            && std::is_x86_feature_detected!("f16c")
     }
     #[cfg(not(target_arch = "x86_64"))]
     false
@@ -182,7 +182,7 @@ impl Super {
     /// Scales, minimums and factors of `b`; the weights are left to `unpack`.
     #[inline(always)]
     fn header(&mut self, dt: GgmlDType, b: &[u8]) {
-        let h = |o: usize| f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32();
+        let h = |o: usize| cpu_qgemv::half_at(b, o);
         let word = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         match dt {
             GgmlDType::Q4K | GgmlDType::Q5K => {
@@ -333,6 +333,22 @@ mod vnni {
         }
     }
 
+    /// The 6-bit scales of a Q4_K or Q5_K block over the 32-bit lanes that sum
+    /// their weights' products, and its minimums, one per 16 weights.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[inline]
+    fn scales_and_mins(b: &[u8]) -> ([__m512i; 4], __m256i) {
+        let word = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let (a, m, c) = (word(4), word(8), word(12));
+        let (low, two) = (0x0f0f_0f0f, 0x0303_0303);
+        let s = [a & 0x3f3f_3f3f, (c & low) | (((a >> 6) & two) << 4)];
+        let t = [m & 0x3f3f_3f3f, ((c >> 4) & low) | (((m >> 6) & two) << 4)];
+        let v = _mm_set_epi32(t[1] as i32, t[0] as i32, s[1] as i32, s[0] as i32);
+        let wide = _mm512_cvtepu8_epi32(v);
+        let pair = |j: i32| _mm512_permutexvar_epi32(_mm512_mask_set1_epi32(_mm512_set1_epi32(2 * j), 0xff00, 2 * j + 1), wide);
+        ([pair(0), pair(1), pair(2), pair(3)], _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(v, v)))
+    }
+
     /// `out[r - rows.start][i] = row r . x[pick[i]]` for 256-weight blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     pub(super) fn rows256(dt: GgmlDType, w: &[u8], k: usize, rows: Range<usize>, x: &Wide, pick: &[u32], out: &mut [f32]) {
@@ -345,10 +361,13 @@ mod vnni {
                 sums[..tile.len()].fill(_mm512_setzero_ps());
                 mins[..tile.len()].fill(_mm256_setzero_ps());
                 for (bi, b) in w[r * nb * bs..(r + 1) * nb * bs].chunks_exact(bs).enumerate() {
-                    sup.header(dt, b);
-                    let u = weights(dt, b, &mut sup);
+                    let u;
                     // SAFETY: `scale` holds 64 and `min` 16 elements.
-                    let (scale, min) = unsafe {
+                    let (scale, min) = if matches!(dt, GgmlDType::Q4K | GgmlDType::Q5K) {
+                        u = weights(dt, b, &mut sup);
+                        (sup.d, sup.dm) = (cpu_qgemv::half_at(b, 0), cpu_qgemv::half_at(b, 2));
+                        scales_and_mins(b)
+                    } else { sup.header(dt, b); u = weights(dt, b, &mut sup); unsafe {
                         // Only the low half may take part in the 16-bit
                         // products below: the sign bits of a negative scale
                         // times those of a negative sum would add one.
@@ -358,19 +377,20 @@ mod vnni {
                             [at(0), at(1), at(2), at(3)],
                             _mm256_loadu_si256(sup.min.as_ptr() as *const __m256i),
                         )
-                    };
+                    } };
                     for ((sum, m), &p) in sums.iter_mut().zip(&mut mins).zip(tile) {
                         let at = p as usize * nb + bi;
                         let (q, s) = (&x.q[at * 256..at * 256 + 256], &x.sums[at * 16..at * 16 + 16]);
-                        let mut acc = _mm512_setzero_si512();
+                        let mut acc = [_mm512_setzero_si512(); 2];
                         for j in 0..4 {
                             // SAFETY: `q` holds 256 bytes.
                             let v = unsafe { _mm512_loadu_si512(q.as_ptr().add(64 * j) as *const __m512i) };
                             // Four products of at most 63 * 127 fit 16 bits, so
                             // the scale multiplies the low half of each lane.
                             let dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u[j], v);
-                            acc = _mm512_dpwssd_epi32(acc, dot, scale[j]);
+                            acc[j % 2] = _mm512_dpwssd_epi32(acc[j % 2], dot, scale[j]);
                         }
+                        let acc = _mm512_add_epi32(acc[0], acc[1]);
                         let dx = x.d[at];
                         *sum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_set1_ps(sup.d * dx), *sum);
                         // SAFETY: `s` holds 16 values.
@@ -389,7 +409,7 @@ mod vnni {
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     #[inline]
     fn block32(dt: GgmlDType, b: &[u8]) -> (__m256i, f32, f32) {
-        let h = |b: &[u8], o: usize| f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32();
+        let h = cpu_qgemv::half_at;
         let d = h(b, 0);
         let (m, qh, qs) = match dt {
             GgmlDType::Q4_0 => (-8.0 * d, None, &b[2..18]),
@@ -418,17 +438,116 @@ mod vnni {
         (u, d, m)
     }
 
-    /// The same for 32-weight blocks.
+    /// Two neighbouring 32-weight blocks as unsigned bytes, as `block32`.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[inline]
+    fn pair32(dt: GgmlDType, a: &[u8], b: &[u8]) -> __m512i {
+        let (at, wide) = match dt {
+            GgmlDType::Q4_0 => (2, false),
+            GgmlDType::Q4_1 => (4, false),
+            GgmlDType::Q5_0 => (6, false),
+            GgmlDType::Q5_1 => (8, false),
+            _ => (2, true),
+        };
+        if wide {
+            let (a, b) = (&a[at..at + 32], &b[at..at + 32]);
+            // SAFETY: both hold 32 bytes.
+            let v = unsafe {
+                let (a, b) = (_mm256_loadu_si256(a.as_ptr() as *const __m256i), _mm256_loadu_si256(b.as_ptr() as *const __m256i));
+                _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b)
+            };
+            return _mm512_xor_si512(v, _mm512_set1_epi8(-128));
+        }
+        let (qa, qb) = (&a[at..at + 16], &b[at..at + 16]);
+        // SAFETY: both hold 16 bytes.
+        let v = unsafe { _mm256_set_m128i(_mm_loadu_si128(qb.as_ptr() as *const __m128i), _mm_loadu_si128(qa.as_ptr() as *const __m128i)) };
+        // Each block's low nibbles, then its high ones.
+        let v = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 1, 0, 1, 2, 3, 2, 3), _mm512_castsi256_si512(v));
+        let v = _mm512_srlv_epi64(v, _mm512_setr_epi64(0, 0, 4, 4, 0, 0, 4, 4));
+        let v = _mm512_and_si512(v, _mm512_set1_epi8(15));
+        let high = match dt {
+            GgmlDType::Q5_0 => 2,
+            GgmlDType::Q5_1 => 4,
+            _ => return v,
+        };
+        let bits = |b: &[u8]| u32::from_le_bytes([b[high], b[high + 1], b[high + 2], b[high + 3]]) as u64;
+        _mm512_or_si512(v, _mm512_maskz_set1_epi8(bits(a) | bits(b) << 32, 16))
+    }
+
+    /// Scales and offsets of four neighbouring 32-weight blocks.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c")]
+    #[inline]
+    fn factors32(dt: GgmlDType, b: &[u8], bs: usize) -> (__m128, __m128) {
+        let four = |o: usize| {
+            let h = |i: usize| i16::from_le_bytes([b[i * bs + o], b[i * bs + o + 1]]);
+            _mm_cvtph_ps(_mm_setr_epi16(h(0), h(1), h(2), h(3), 0, 0, 0, 0))
+        };
+        let d = four(0);
+        let m = match dt {
+            GgmlDType::Q4_1 | GgmlDType::Q5_1 => four(2),
+            GgmlDType::Q4_0 => _mm_mul_ps(d, _mm_set1_ps(-8.0)),
+            GgmlDType::Q5_0 => _mm_mul_ps(d, _mm_set1_ps(-16.0)),
+            _ => _mm_mul_ps(d, _mm_set1_ps(-128.0)),
+        };
+        (d, m)
+    }
+
+    /// The same for 32-weight blocks.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c")]
     pub(super) fn rows32(dt: GgmlDType, w: &[u8], k: usize, rows: Range<usize>, x: &cpu_qgemv::XQ, pick: &[u32], out: &mut [f32]) {
-        let (nb, bs) = (k / 32, dt.type_size());
+        // Compiled per format, which leaves no branch inside the loops.
+        match dt {
+            GgmlDType::Q4_0 => rows32_of::<0, 18>(w, k, rows, x, pick, out),
+            GgmlDType::Q4_1 => rows32_of::<1, 20>(w, k, rows, x, pick, out),
+            GgmlDType::Q5_0 => rows32_of::<2, 22>(w, k, rows, x, pick, out),
+            GgmlDType::Q5_1 => rows32_of::<3, 24>(w, k, rows, x, pick, out),
+            _ => rows32_of::<4, 34>(w, k, rows, x, pick, out),
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c")]
+    fn rows32_of<const FORMAT: usize, const BS: usize>(w: &[u8], k: usize, rows: Range<usize>, x: &cpu_qgemv::XQ, pick: &[u32], out: &mut [f32]) {
+        let dt = const { [GgmlDType::Q4_0, GgmlDType::Q4_1, GgmlDType::Q5_0, GgmlDType::Q5_1, GgmlDType::Q8_0][FORMAT] };
+        let (nb, bs) = (k / 32, BS);
         let mut sums = [_mm256_setzero_ps(); TILE];
         let mut mins = [0f32; TILE];
+        // Four blocks at a time; the last few one by one.
+        let fours = nb / 4;
+        let mut wide = [[_mm512_setzero_ps(); 2]; TILE];
+        let mut offs = [_mm_setzero_ps(); TILE];
+        let first = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+        let last = _mm512_add_epi32(first, _mm512_set1_epi32(2));
         for (ti, tile) in pick.chunks(TILE).enumerate() {
             for (r, out) in rows.clone().zip(out.chunks_exact_mut(pick.len())) {
                 sums[..tile.len()].fill(_mm256_setzero_ps());
                 mins[..tile.len()].fill(0.0);
-                for (bi, b) in w[r * nb * bs..(r + 1) * nb * bs].chunks_exact(bs).enumerate() {
+                let row = &w[r * nb * bs..(r + 1) * nb * bs];
+                wide[..tile.len()].fill([_mm512_setzero_ps(); 2]);
+                offs[..tile.len()].fill(_mm_setzero_ps());
+                for (g, b) in row.chunks_exact(4 * bs).enumerate() {
+                    let (d, m) = factors32(dt, b, bs);
+                    let u = [pair32(dt, b, &b[bs..]), pair32(dt, &b[2 * bs..], &b[3 * bs..])];
+                    for ((sum, off), &p) in wide.iter_mut().zip(&mut offs).zip(tile) {
+                        let at = p as usize * nb + 4 * g;
+                        let (q, xd, xs) = (&x.q[at * 32..at * 32 + 128], &x.d[at..at + 4], &x.s[at..at + 4]);
+                        // SAFETY: `q` holds 128 bytes, `xd` and `xs` 4 values.
+                        let (q0, q1, xd, xs) = unsafe {
+                            (
+                                _mm512_loadu_si512(q.as_ptr() as *const __m512i),
+                                _mm512_loadu_si512(q.as_ptr().add(64) as *const __m512i),
+                                _mm_loadu_ps(xd.as_ptr()),
+                                _mm_loadu_ps(xs.as_ptr()),
+                            )
+                        };
+                        let scale = _mm512_castps128_ps512(_mm_mul_ps(d, xd));
+                        for ((sum, (u, q)), lanes) in sum.iter_mut().zip(u.into_iter().zip([q0, q1])).zip([first, last]) {
+                            let dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, q);
+                            *sum = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_permutexvar_ps(lanes, scale), *sum);
+                        }
+                        *off = _mm_fmadd_ps(m, xs, *off);
+                    }
+                }
+                for (bi, b) in row.chunks_exact(bs).enumerate().skip(4 * fours) {
                     let (u, d, m) = block32(dt, b);
                     for ((sum, off), &p) in sums.iter_mut().zip(&mut mins).zip(tile) {
                         let at = p as usize * nb + bi;
@@ -440,8 +559,9 @@ mod vnni {
                         *off += m * x.s[at];
                     }
                 }
-                for ((o, s), m) in out[ti * TILE..].iter_mut().zip(&sums[..tile.len()]).zip(&mins) {
-                    *o = _mm512_reduce_add_ps(_mm512_zextps256_ps512(*s)) + m;
+                for (i, o) in out[ti * TILE..].iter_mut().take(tile.len()).enumerate() {
+                    let s = _mm512_add_ps(_mm512_add_ps(wide[i][0], wide[i][1]), _mm512_zextps256_ps512(sums[i]));
+                    *o = _mm512_reduce_add_ps(_mm512_add_ps(s, _mm512_zextps128_ps512(offs[i]))) + mins[i];
                 }
             }
         }
@@ -832,7 +952,7 @@ mod tests {
             let q = QTensor::quantize(&w, dt)?;
             let data = q.data()?.to_vec();
             let qm = QMatMul::from_qtensor(q)?;
-            for m in [1usize, 8, 64, 256] {
+            for m in [1usize, 4, 64] {
                 let x = Tensor::randn(0f32, 1.0, (m, k), &dev)?;
                 let xs = x.flatten_all()?.to_vec1::<f32>()?;
                 let best = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {

@@ -10,16 +10,24 @@
 
 use anyhow::{anyhow, Result};
 use candle_core::quantized::GgmlDType;
-use half::f16;
 
 /// Formats this module accelerates (others go to candle).
 pub fn supports(dt: GgmlDType) -> bool {
     matches!(dt, GgmlDType::Q4_1 | GgmlDType::Q5_0 | GgmlDType::Q5_1)
 }
 
+/// The finite half-precision number at `b[o..]`, without the run-time CPU
+/// check `half` makes for each one.
+#[inline(always)]
+pub(crate) fn half_at(b: &[u8], o: usize) -> f32 {
+    let h = u16::from_le_bytes([b[o], b[o + 1]]) as u32;
+    let magnitude = f32::from_bits((h & 0x7fff) << 13) * f32::from_bits(0x7780_0000);
+    f32::from_bits(magnitude.to_bits() | (h & 0x8000) << 16)
+}
+
 #[inline(always)]
 fn f16_at(b: &[u8], o: usize) -> f32 {
-    f16::from_bits(u16::from_le_bytes([b[o], b[o + 1]])).to_f32()
+    half_at(b, o)
 }
 
 /// Activations quantized per 32-element block: `q` int8, scale `d`, and
@@ -35,21 +43,35 @@ pub(crate) fn quantize_x(x: &[f32]) -> XQ {
     let mut q = vec![0i8; x.len()];
     let mut d = vec![0f32; nblk];
     let mut s = vec![0f32; nblk];
-    for b in 0..nblk {
-        let xs = &x[b * 32..b * 32 + 32];
-        let amax = xs.iter().fold(0f32, |a, v| a.max(v.abs()));
-        let db = amax / 127.0;
-        let inv = if db > 0.0 { 1.0 / db } else { 0.0 };
-        let mut sum = 0i32;
-        for j in 0..32 {
-            let v = (xs[j] * inv).round() as i32;
-            q[b * 32 + j] = v as i8;
-            sum += v;
-        }
-        d[b] = db;
-        s[b] = db * sum as f32;
-    }
+    quantize_blocks(x, &mut q, &mut d, &mut s);
     XQ { q, d, s }
+}
+
+crate::cpu_simd::per_cpu! {
+    fn quantize_blocks(x: &[f32], q: &mut [i8], d: &mut [f32], s: &mut [f32]) {
+        for (((xs, q), d), s) in x.as_chunks::<32>().0.iter().zip(q.as_chunks_mut::<32>().0).zip(d).zip(s) {
+            let mut top = [0f32; 16];
+            for half in xs.as_chunks::<16>().0 {
+                for (t, v) in top.iter_mut().zip(half) {
+                    let a = v.abs();
+                    *t = if a > *t { a } else { *t };
+                }
+            }
+            let amax = top.into_iter().fold(0f32, |a, v| if v > a { v } else { a });
+            let db = amax / 127.0;
+            let inv = if db > 0.0 { 1.0 / db } else { 0.0 };
+            let mut sum = 0i32;
+            for (q, x) in q.iter_mut().zip(xs) {
+                // Rounds half away from zero, as `f32::round` does.
+                let v = x * inv;
+                let v = (v + 0.499_999_97_f32.copysign(v)) as i32;
+                *q = v as i8;
+                sum += v;
+            }
+            *d = db;
+            *s = db * sum as f32;
+        }
+    }
 }
 
 /// Unsigned 5/4-bit integer values of one weight block, plus `(d, m)` such
