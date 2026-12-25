@@ -73,6 +73,9 @@ pub struct ChatResponseMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// What the model thought before answering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
 }
@@ -143,14 +146,24 @@ pub struct ChatCompletionResponse {
     pub usage: Usage,
 }
 
+/// A tool call in a stream: whole, with its position among the calls.
 #[derive(Debug, Serialize)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    #[serde(flatten)]
+    pub call: ToolCall,
+}
+
+#[derive(Debug, Serialize, Default)]
 pub struct DeltaMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCall>>,
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +180,9 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    /// On the last chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -178,6 +194,16 @@ pub struct ModelObject {
     /// For an adapter: the base model it applies to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    pub capabilities: Capabilities,
+}
+
+/// What the model's chat template supports.
+#[derive(Debug, Serialize, Clone, Copy)]
+pub struct Capabilities {
+    pub tools: bool,
+    /// Thinking can be switched with `chat_template_kwargs.enable_thinking`.
+    pub thinking: bool,
+    pub images: bool,
 }
 
 #[derive(Debug, Serialize)]

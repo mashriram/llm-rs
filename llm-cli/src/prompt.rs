@@ -5,6 +5,7 @@ use tracing::warn;
 
 use llm_core::types::ModelMeta;
 use crate::api::ChatMessage;
+use crate::tools::{Format, ANSWER, NAME, THOUGHT};
 
 /// Detect the chat format from `ModelMeta` and try to render via Jinja, with
 /// a robust per-architecture fallback if there's no template or it fails to
@@ -20,8 +21,81 @@ pub fn render_prompt_with_tools(
     tools: Option<&[serde_json::Value]>,
     meta: &ModelMeta,
 ) -> String {
+    render_chat(messages, tools, &ChatExtras::default(), meta)
+}
+
+/// Parts of a request that only chat templates read.
+#[derive(Default)]
+pub(crate) struct ChatExtras {
+    /// Per message: `tool_calls`, `tool_call_id`, `name`, `reasoning_content`.
+    messages: Vec<serde_json::Map<String, serde_json::Value>>,
+    /// Template variables, such as `enable_thinking`.
+    vars: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ChatExtras {
+    pub(crate) fn of(raw: &serde_json::Value) -> Self {
+        let messages = raw["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let messages = messages
+            .iter()
+            .map(|m| {
+                let mut kept = serde_json::Map::new();
+                for key in ["tool_calls", "tool_call_id", "name", "reasoning_content"] {
+                    if let Some(v) = m.get(key).filter(|v| !v.is_null()) {
+                        kept.insert(key.to_string(), v.clone());
+                    }
+                }
+                // Clients send arguments as JSON text; templates want the object.
+                for call in kept.get_mut("tool_calls").and_then(|c| c.as_array_mut()).into_iter().flatten() {
+                    if let Some(args) = call.pointer_mut("/function/arguments") {
+                        if let Some(parsed) = args.as_str().and_then(|s| serde_json::from_str(s).ok()) {
+                            *args = parsed;
+                        }
+                    }
+                }
+                kept
+            })
+            .collect();
+        let mut vars = raw["chat_template_kwargs"].as_object().cloned().unwrap_or_default();
+        if let (Some(effort), false) = (raw["reasoning_effort"].as_str(), vars.contains_key("enable_thinking")) {
+            vars.insert("enable_thinking".into(), (effort != "none").into());
+            vars.insert("reasoning_effort".into(), effort.into());
+        }
+        Self { messages, vars }
+    }
+}
+
+/// How the model's template marks thoughts and tool calls, found by letting it
+/// render one of each.
+pub(crate) fn output_format(meta: &ModelMeta) -> Format {
+    meta.chat_template.as_deref().map_or_else(|| Format::of(None), output_format_of)
+}
+
+fn output_format_of(template: &str) -> Format {
+    use serde_json::json;
+    let say = |role: &str, content: &str| ChatMessage { role: role.to_string(), content: content.to_string() };
+    let messages = [say("user", "q"), say("assistant", ANSWER)];
+    let call = json!({ "id": "c", "type": "function", "function": { "name": NAME, "arguments": { "k": "v" } } });
+    let raw = json!({ "messages": [{}, { "reasoning_content": THOUGHT, "tool_calls": [call] }], "chat_template_kwargs": { "enable_thinking": true } });
+    let tool = json!({ "type": "function", "function": { "name": NAME, "description": "d", "parameters": { "type": "object", "properties": { "k": { "type": "string", "description": "d" } }, "required": ["k"] } } });
+    // A template that cannot render this leaves the known markers.
+    let shown = try_jinja_render(template, &messages, Some(&[tool]), &ChatExtras::of(&raw)).ok();
+    // The tool list in front also names the tool.
+    let shown = shown.as_deref().map(|s| s.find(THOUGHT).or_else(|| s.find(ANSWER)).map_or(s, |at| {
+        let from = s[..at].char_indices().rev().nth(80).map_or(0, |(i, _)| i);
+        &s[from..]
+    }));
+    Format::of(shown)
+}
+
+pub(crate) fn render_chat(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    extras: &ChatExtras,
+    meta: &ModelMeta,
+) -> String {
     if let Some(template_str) = &meta.chat_template {
-        match try_jinja_render(template_str, messages, tools) {
+        match try_jinja_render(template_str, messages, tools, extras) {
             Ok(rendered) => return rendered,
             Err(e) => {
                 warn!("Jinja chat-template render failed ({}), falling back to manual format", e);
@@ -44,42 +118,19 @@ pub fn render_prompt_with_tools(
     manual_format(messages, meta)
 }
 
-fn json_to_minijinja(v: &serde_json::Value) -> minijinja::Value {
-    match v {
-        serde_json::Value::Null => minijinja::Value::from(()),
-        serde_json::Value::Bool(b) => minijinja::Value::from(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                minijinja::Value::from(i)
-            } else if let Some(u) = n.as_u64() {
-                minijinja::Value::from(u)
-            } else {
-                minijinja::Value::from(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        serde_json::Value::String(s) => minijinja::Value::from(s.as_str()),
-        serde_json::Value::Array(arr) => {
-            minijinja::Value::from(arr.iter().map(json_to_minijinja).collect::<Vec<_>>())
-        }
-        serde_json::Value::Object(map) => {
-            let entries: std::collections::BTreeMap<String, minijinja::Value> = map
-                .iter()
-                .map(|(k, v)| (k.clone(), json_to_minijinja(v)))
-                .collect();
-            minijinja::Value::from_iter(entries)
-        }
-    }
-}
-
 fn try_jinja_render(
     template_str: &str,
     messages: &[ChatMessage],
     tools: Option<&[serde_json::Value]>,
+    extras: &ChatExtras,
 ) -> anyhow::Result<String> {
     let mut env = minijinja::Environment::new();
     // Add Python-compat builtins (tojson, etc.)
     minijinja_contrib::add_to_environment(&mut env);
     env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function("raise_exception", |message: String| -> Result<String, minijinja::Error> {
+        Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, message))
+    });
     // Exact Gregorian calendar date formatter for HF templates' `strftime_now(...)`.
     env.add_function("strftime_now", |fmt: &str| -> String {
         let secs = std::time::SystemTime::now()
@@ -118,33 +169,37 @@ fn try_jinja_render(
         .replace("{% generation %}", "")
         .replace("{% endgeneration %}", "");
 
-    let msgs: Vec<minijinja::Value> = messages.iter().map(|m| {
-        minijinja::context! {
-            role => m.role.as_str(),
-            content => m.content.as_str(),
-        }
-    }).collect();
+    let msgs: Vec<minijinja::Value> = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let mut fields = std::collections::BTreeMap::from([
+                ("role".to_string(), minijinja::Value::from(m.role.as_str())),
+                ("content".to_string(), minijinja::Value::from(m.content.as_str())),
+            ]);
+            fields.extend(extras.messages.get(i).into_iter().flatten().map(|(k, v)| (k.clone(), minijinja::Value::from(minijinja::value::Serde(v)))));
+            minijinja::Value::from(fields)
+        })
+        .collect();
 
     env.add_template("chat", &cleaned)?;
     let tmpl = env.get_template("chat")?;
 
-    let ctx = if let Some(t) = tools.filter(|t| !t.is_empty()) {
-        let tools_val: Vec<minijinja::Value> = t.iter().map(json_to_minijinja).collect();
-        minijinja::context! {
-            messages => msgs,
-            tools => tools_val,
-            add_generation_prompt => true,
-            enable_thinking => false,
+    let mut ctx = std::collections::BTreeMap::from([
+        ("messages".to_string(), minijinja::Value::from(msgs)),
+        ("add_generation_prompt".to_string(), true.into()),
+        ("enable_thinking".to_string(), false.into()),
+    ]);
+    if let Some(t) = tools.filter(|t| !t.is_empty()) {
+        ctx.insert("tools".to_string(), minijinja::Value::from(minijinja::value::Serde(t)));
+    }
+    for (k, v) in &extras.vars {
+        if !matches!(k.as_str(), "messages" | "tools" | "add_generation_prompt") {
+            ctx.insert(k.clone(), minijinja::Value::from(minijinja::value::Serde(v)));
         }
-    } else {
-        minijinja::context! {
-            messages => msgs,
-            add_generation_prompt => true,
-            enable_thinking => false,
-        }
-    };
+    }
 
-    let rendered = tmpl.render(ctx)?;
+    let rendered = tmpl.render(minijinja::Value::from(ctx))?;
     Ok(rendered)
 }
 
@@ -211,3 +266,45 @@ pub fn maybe_prepend_bos(tokens: &mut Vec<u32>, meta: &ModelMeta) {
 // that was independently duplicated across run_model.rs, benchmark_speed.rs,
 // and chat.rs.
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TEMPLATE: &str = r#"{% for t in tools or [] %}TOOL {{ t.function.name }} {{ t | tojson }}
+{% endfor %}{% for m in messages %}[{{ m.role }}]
+{%- if m.reasoning_content is defined %}<reason>
+{{ m.reasoning_content }}
+</reason>
+{% endif %}{{ m.content }}
+{%- for c in m.tool_calls or [] %}<do_call>
+{"name": "{{ c.function.name }}", "arguments": {{ c.function.arguments | tojson }}}
+</do_call>{% endfor %}
+{%- if m.role == "tool" %} for {{ m.tool_call_id }}{% endif %};
+{% endfor %}{% if enable_thinking %}<reason>
+{% endif %}"#;
+
+    #[test]
+    fn templates_see_tools_calls_and_thinking() -> anyhow::Result<()> {
+        let raw = json!({
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"b\": 1, \"a\": [2]}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "42"}
+            ],
+            "reasoning_effort": "high"
+        });
+        let messages: Vec<ChatMessage> = serde_json::from_value(raw["messages"].clone())?;
+        let tool = json!({"type": "function", "function": {"name": "f"}});
+        let shown = try_jinja_render(TEMPLATE, &messages, Some(&[tool]), &ChatExtras::of(&raw))?;
+        assert_eq!(
+            shown.replace(": ", ":").replace(", ", ","),
+            "TOOL f {\"type\":\"function\",\"function\":{\"name\":\"f\"}}\n[user]q;\n[assistant]<do_call>\n{\"name\":\"f\",\"arguments\":{\"b\":1,\"a\":[2]}}\n</do_call>;\n[tool]42 for c1;\n<reason>\n"
+        );
+        let format = output_format_of(TEMPLATE);
+        assert!(format.opens_thinking(&shown) && !format.opens_thinking("[user]q;"));
+        assert!(["<reason>", "</reason>", "<do_call>", "</do_call>"].iter().all(|m| format.markers().contains(m)), "{format:?}");
+        Ok(())
+    }
+}

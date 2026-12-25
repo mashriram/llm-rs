@@ -39,6 +39,12 @@ impl LlmTokenizer {
             .map_err(|e| anyhow::anyhow!("Failed to decode tokens: {}", e))
     }
 
+    /// Ids of the special tokens, those `decode` can skip, except `keep`.
+    pub fn special_ids(&self, keep: &[&str]) -> std::collections::HashSet<u32> {
+        let added = self.tokenizer.get_added_tokens_decoder();
+        added.iter().filter(|(_, t)| t.special && !keep.contains(&t.content.as_str())).map(|(id, _)| *id).collect()
+    }
+
     /// Get the vocabulary size of the tokenizer.
     pub fn vocab_size(&self) -> usize {
         self.tokenizer.get_vocab_size(true)

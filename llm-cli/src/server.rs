@@ -13,7 +13,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::ModelMeta;
 use llm_scheduler::engine::ServingEngine;
-use crate::api::{ModelObject, ModelsResponse};
+use crate::api::{Capabilities, ModelObject, ModelsResponse};
 
 /// Default ceiling on a client-requested `max_tokens` when the operator
 /// doesn't override it with `--max-tokens-limit`. Chosen to bound how long a
@@ -235,12 +235,19 @@ fn metrics_text(state: &AppState) -> String {
 pub async fn models(
     Extension(state): Extension<Arc<AppState>>,
 ) -> Json<ModelsResponse> {
+    let template = state.meta.chat_template.as_deref().unwrap_or("");
+    let capabilities = Capabilities {
+        tools: template.contains("tools"),
+        thinking: template.contains("enable_thinking"),
+        images: state.meta.has_vision_encoder,
+    };
     let mut data = vec![ModelObject {
         id: state.model_name.clone(),
         object: "model".to_string(),
         created: 1686935002,
         owned_by: "llm-rs".to_string(),
         parent: None,
+        capabilities,
     }];
     data.extend(state.engine.adapter_names().into_iter().map(|id| ModelObject {
         id,
@@ -248,6 +255,7 @@ pub async fn models(
         created: 1686935002,
         owned_by: "llm-rs".to_string(),
         parent: Some(state.model_name.clone()),
+        capabilities,
     }));
     Json(ModelsResponse { object: "list".to_string(), data })
 }
