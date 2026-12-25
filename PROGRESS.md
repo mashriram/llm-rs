@@ -44,6 +44,34 @@ F16 would need 17.7 GiB for 129k tokens; 4-bit takes 4.71 GiB.
 Planned next to this: run-time mixing of fine-tuned adapters,
 `docs/adapters-plan.md`.
 
+## CPU: one recurrence kernel for every recurrent layer (2026-12-25)
+
+Recurrent layers ran as plain tensor operations on the CPU, copying their
+whole state several times per token on one thread. They now share two building
+blocks (`llm-kernel/src/cpu_recurrence.rs`), chosen by a graph's operators and
+never by model: a causal convolution, and one linear recurrence
+
+    S = decay * S + a b^T        (b optionally corrected by what S predicts)
+    out = S^T q  or  S c
+
+A layer is a setting of it. The gated delta rule and Mamba-2 use it today; its
+terms also cover gated linear attention, retention and Mamba-1 (one head per
+channel, decay per column). Tests run all combinations against the definition.
+
+CPU only, Ryzen 9 7940HS, 8 threads, over HTTP, Qwen3.5-2B Q4_K_M:
+
+| | @1 | @4 | time to first token @1 |
+|---|---|---|---|
+| before | 7 tok/s | 9 | 1912 ms |
+| now | 26 | 46 | 253 ms |
+| llama.cpp | 30 | 60 | 264 ms |
+
+`llm run`: Qwen3.5-2B 12.0 -> 32.2 tok/s, Nemotron-4B 6.2 -> 13.9.
+
+Open: Mamba-1 models still lack the export hook that would map them onto the
+recurrence; GPU kernels are still one per recurrence; plain CPU matmuls
+(Gemma-4, 0.5B, several requests at once) trail llama.cpp.
+
 ## Quantized safetensors: start-up under 5 s, less memory (2026-12-25)
 
 Qwen3.5-4B, time from launch until `/health` answers, RTX 2000 Ada 8 GB:

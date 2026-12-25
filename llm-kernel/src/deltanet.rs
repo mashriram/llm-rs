@@ -14,6 +14,7 @@ use anyhow::{anyhow, Result};
 use candle_core::{DType, Tensor};
 use parking_lot::Mutex;
 
+use crate::cpu_recurrence::{self, Read, Recurrence};
 use crate::ssm_conv::Seqs;
 use crate::ssm_pool::SsmStatePool;
 
@@ -184,7 +185,7 @@ pub fn delta_rule(
     k_heads_tiled: bool,
 ) -> Result<Tensor> {
     let dev = q.device().clone();
-    let (n, hk, d_head) = q.dims3()?;
+    let (_, hk, d_head) = q.dims3()?;
     let (_, n_heads_v, dv) = v.dims3()?;
     if dv != d_head {
         return Err(anyhow!("gated delta rule: key dim {d_head} != value dim {dv} is not supported"));
@@ -208,13 +209,49 @@ pub fn delta_rule(
         q_n = expand_k_heads(&q_n, rep, k_heads_tiled)?;
         k_n = expand_k_heads(&k_n, rep, k_heads_tiled)?;
     }
-    let use_fused = d_head <= crate::fused_delta::MAX_HEAD_DIM && fused_device_ok(&dev);
+    if cpu_recurrence::ok(rec_pool) {
+        let rule = Recurrence { a: &k_n, b: &v, decay: &decay, correct: Some(&beta), read: Read::Rows(&q_n) };
+        return cpu_recurrence::recurrence(rec_pool, seqs, &rule);
+    }
+    if d_head <= crate::fused_delta::MAX_HEAD_DIM && fused_device_ok(&dev) {
+        return match seqs {
+            Seqs::Decode { slots } => fused_decode(rec_pool, slots, &q_n, &k_n, &v, &decay, &beta),
+            Seqs::Packed { slots, cu_seqlens } => {
+                let mut outs = Vec::with_capacity(slots.len());
+                for (i, &slot) in slots.iter().enumerate() {
+                    let (s, len) = (cu_seqlens[i] as usize, (cu_seqlens[i + 1] - cu_seqlens[i]) as usize);
+                    if len == 0 {
+                        continue; // zero-sized ops are invalid launches
+                    }
+                    let part = |t: &Tensor| t.narrow(0, s, len)?.contiguous();
+                    outs.push(fused_prefill(rec_pool, slot, &part(&q_n)?, &part(&k_n)?, &part(&v)?, &part(&decay)?, &part(&beta)?)?);
+                }
+                if outs.is_empty() {
+                    return Ok(Tensor::zeros((0, n_heads_v, d_head), DType::F32, &dev)?);
+                }
+                Ok(Tensor::cat(&outs, 0)?)
+            }
+        };
+    }
+    delta_rule_tensors(rec_pool, seqs, &q_n, &k_n, &v, &decay, &beta)
+}
+
+/// [`delta_rule`] on normalized inputs with one key head per value head, in
+/// plain tensor operations, for devices without a kernel.
+fn delta_rule_tensors(
+    rec_pool: &Tensor,
+    seqs: Seqs<'_>,
+    q_n: &Tensor,
+    k_n: &Tensor,
+    v: &Tensor,
+    decay: &Tensor,
+    beta: &Tensor,
+) -> Result<Tensor> {
+    let (_, n_heads_v, d_head) = v.dims3()?;
+    let dev = v.device().clone();
     match seqs {
         Seqs::Decode { slots } => {
             let b = slots.dim(0)?;
-            if use_fused {
-                return fused_decode(rec_pool, slots, &q_n, &k_n, &v, &decay, &beta);
-            }
             let state_flat = n_heads_v * d_head * d_head;
             let state = rec_pool
                 .index_select(slots, 0)?
@@ -238,10 +275,6 @@ pub fn delta_rule(
                 let len = e - s;
                 let (qs, ks, vs) = (q_n.narrow(0, s, len)?, k_n.narrow(0, s, len)?, v.narrow(0, s, len)?);
                 let (ds, bs) = (decay.narrow(0, s, len)?, beta.narrow(0, s, len)?);
-                if use_fused {
-                    outs.push(fused_prefill(rec_pool, slot_u32, &qs.contiguous()?, &ks.contiguous()?, &vs.contiguous()?, &ds.contiguous()?, &bs.contiguous()?)?);
-                    continue;
-                }
                 let slot = slot_u32 as usize;
                 let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads_v, d_head, d_head))?;
                 let mut ys = Vec::with_capacity(len);
@@ -261,7 +294,6 @@ pub fn delta_rule(
             if outs.is_empty() {
                 return Ok(Tensor::zeros((0, n_heads_v, d_head), DType::F32, &dev)?);
             }
-            let _ = n;
             Ok(Tensor::cat(&outs, 0)?)
         }
     }

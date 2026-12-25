@@ -58,6 +58,9 @@ pub fn causal_conv1d(
     if k > 1 && state.is_none() {
         bail!("causal_conv1d: kernel {k} needs a state pool");
     }
+    if let Some(st) = state.filter(|st| k > 1 && crate::cpu_recurrence::ok(st)) {
+        return crate::cpu_recurrence::conv(&x, &weight, bias.as_ref(), st, seqs, silu);
+    }
     if kernels_ok(x.device()) {
         if let Some(st) = state {
             return run_kernels(&x, &weight, bias.as_ref(), st, seqs, silu);
@@ -78,7 +81,7 @@ fn kernels_ok(dev: &Device) -> bool {
 }
 
 /// Exact tensor composition (CPU and devices without kernels).
-fn compose(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, state: Option<&Tensor>, seqs: Seqs<'_>, silu: bool) -> Result<Tensor> {
+pub(crate) fn compose(x: &Tensor, w: &Tensor, bias: Option<&Tensor>, state: Option<&Tensor>, seqs: Seqs<'_>, silu: bool) -> Result<Tensor> {
     let (_, c) = x.dims2()?;
     let k = w.dim(0)?;
     let pad = k - 1;

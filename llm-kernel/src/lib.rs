@@ -82,6 +82,8 @@ pub mod cpu_attention;
 pub mod cpu_experts;
 pub mod cpu_qgemv;
 pub mod cpu_qmat;
+mod cpu_simd;
+pub mod cpu_recurrence;
 pub mod weight_view;
 pub mod moe_indexed;
 #[cfg(feature = "cuda")]

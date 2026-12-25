@@ -16,6 +16,7 @@ use anyhow::{anyhow, Result};
 use candle_core::{DType, Tensor};
 use parking_lot::Mutex;
 
+use crate::cpu_recurrence::{self, Read, Recurrence};
 use crate::ssm_pool::SsmStatePool;
 
 pub struct Mamba2Params<'a> {
@@ -165,7 +166,10 @@ where
 
         // 4. State update + readout. CUDA: one fused kernel (state read and
         //    written once, see fused_mamba2.rs); elsewhere: tensor ops.
-        let y_flat = if fused_ok(&dev, d_state) {
+        let y_flat = if cpu_recurrence::ok(&rec_pool) {
+            let seqs = crate::ssm_conv::Seqs::Decode { slots: seq_slots };
+            cpu_step(&rec_pool, seqs, &x_raw, &b_exp, &c_exp, &dt_val, &da_all, &ssm_d_w)?.reshape((b, d_inner))?
+        } else if fused_ok(&dev, d_state) {
             fused_decode(&rec_pool, seq_slots, &x_raw, &b_exp, &c_exp, &dt_val, &da_all, &ssm_d_w)?
                 .reshape((b, d_inner))?
         } else {
@@ -247,7 +251,10 @@ where
 
         // 4. Recurrent state update. CUDA: one fused launch walks all tokens
         //    with the state in registers; elsewhere: per-token tensor ops.
-        let y_flat = if fused_ok(&dev, d_state) {
+        let y_flat = if cpu_recurrence::ok(&rec_pool) {
+            let seqs = crate::ssm_conv::Seqs::Packed { slots: &[slot_u32], cu_seqlens: &cu_one };
+            cpu_step(&rec_pool, seqs, &x_raw, &b_exp, &c_exp, &dt_val, &da_all, &ssm_d_w)?.reshape((this_len, d_inner))?
+        } else if fused_ok(&dev, d_state) {
             fused_prefill(&rec_pool, slot_u32, &x_raw, &b_exp, &c_exp, &dt_val, &da_all, &ssm_d_w)?
                 .reshape((this_len, d_inner))?
         } else {
@@ -287,6 +294,15 @@ where
     } else {
         Ok(out)
     }
+}
+
+/// The recurrence on the CPU: `S = decay * S + (dt * x) b^T`,
+/// `y = S c + skip * x`.
+#[allow(clippy::too_many_arguments)]
+fn cpu_step(pool: &Tensor, seqs: crate::ssm_conv::Seqs<'_>, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, decay: &Tensor, skip: &Tensor) -> Result<Tensor> {
+    let a = x.broadcast_mul(&dt.unsqueeze(2)?)?;
+    let y = cpu_recurrence::recurrence(pool, seqs, &Recurrence { a: &a, b, decay, correct: None, read: Read::Cols(c) })?;
+    Ok((y + x.broadcast_mul(&skip.reshape((1, skip.elem_count(), 1))?)?)?)
 }
 
 /// Fused kernels apply on CUDA when NVRTC works and d_state fits registers;
