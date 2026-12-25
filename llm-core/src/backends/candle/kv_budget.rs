@@ -22,13 +22,15 @@ pub(super) fn kv_bytes_per_token(meta: &ModelMeta, kv_layers: &[usize], elem_byt
 /// block pool) does not fit in free device memory after weights minus the
 /// activation reserve (`LLM_VRAM_RESERVE_MB`, default 1024). Decided once at
 /// load from measured free memory - no per-model rules.
-pub(super) fn auto_kv_wants_q8(device: &Device, meta: &ModelMeta, kv_layers: &[usize]) -> bool {
+/// `share`: ranks splitting this device (each gets `1/share` of it).
+pub(super) fn auto_kv_wants_q8(device: &Device, meta: &ModelMeta, kv_layers: &[usize], share: usize) -> bool {
     if kv_layers.is_empty() {
         return false;
     }
     let Some(free) = crate::profile::device_free_bytes(device) else {
         return false;
     };
+    let free = free / share.max(1) as u64;
     let reserve = std::env::var("LLM_VRAM_RESERVE_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

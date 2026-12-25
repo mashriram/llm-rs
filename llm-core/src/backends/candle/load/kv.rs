@@ -25,6 +25,12 @@ impl CandleBackend {
         kv_layers.dedup();
         let head_dims: Vec<usize> = kv_layers.iter().map(|&l| meta.get_head_dim(l)).collect();
         let half_ok = matches!(self.compute_dtype, DType::F16 | DType::BF16);
+        // Tensor parallel: every rank waits here until all have placed their
+        // weights, so free memory measured below is what is left for KV on a
+        // shared device. Unconditional, so every rank takes part.
+        if let Some(tp) = &self.tp {
+            tp.all_reduce_sum(&mut [0.0])?;
+        }
         let kv_dtype = match std::env::var("LLM_KV_DTYPE").as_deref() {
             Ok("q8") | Ok("Q8") => KvDtype::Q8,
             Ok("q4") | Ok("Q4") => KvDtype::Q4,
@@ -32,7 +38,7 @@ impl CandleBackend {
             // Default `auto`: int8 pages when the F16 cache would not fit.
             _ => {
                 let q8_ok = half_ok && flash_paged::paged_eligible(KvDtype::Q8, &self.device, head_dims.iter().copied());
-                if q8_ok && auto_kv_wants_q8(&self.device, &meta, &kv_layers) {
+                if q8_ok && auto_kv_wants_q8(&self.device, &meta, &kv_layers, self.device_share) {
                     KvDtype::Q8
                 } else {
                     KvDtype::F16

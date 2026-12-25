@@ -112,6 +112,39 @@ plain linear/embedding ops). They are not merged into the base weights.
     matmul pair per adapted layer, and batches with adapters lose CUDA
     graphs. There is no batched multi-adapter (Punica/S-LoRA) kernel yet.
 
+## Tensor parallelism: ranks sharing a GPU split its memory, 2026-12-07
+
+Each rank used to budget the whole device. Two ranks of Qwen1.5-MoE
+(8.7 GB) on one 8 GB GPU both planned for all of it and ran out of memory.
+
+- **Device exchange at load** (`load/device.rs`, `device_share`):
+  - Each rank measures free memory, then one all-reduce exchanges a device
+    fingerprint and the free MiB. The fingerprint is the host name plus
+    the CUDA UUID, so it is stable under `CUDA_VISIBLE_DEVICES`; other
+    devices use host + kind/ordinal. Both values are packed exactly into
+    f32.
+  - No rank allocates weights before the exchange completes. So every rank
+    learns how many ranks share its device, and the free memory measured
+    before any of their weights.
+- **Budgets divided by the share count:**
+  - Weight budget: `(free - 2 GB headroom) / share`.
+  - `auto` KV dtype: decided after a barrier, so every rank has placed its
+    weights, from `free / share`.
+  - Runtime admission (`max_running_sequences`): `free / share`.
+- **Device choice:** `choose_device` is given 1/world of the model size
+  (what a rank holds), not the whole model. Whatever exceeds the divided
+  budget goes to host RAM through the existing partial offload.
+- **Verified** (Qwen1.5-MoE-A2.7B Q4_K_S, 2 ranks on one RTX 2000 Ada
+  8 GB):
+  - Both ranks log `2 ranks share this device`. Each places 2.64 GiB on
+    the GPU and 2.62 GiB in host RAM, against a 2.68 GiB budget each.
+    Both pick int8 KV. There is no OOM.
+  - Answers are the same two sentences as one process. On the repeated
+    question, the fresh and the prefix-cached answer swap phrasing.
+    That is the reduced-precision divergence noted below; one process
+    already gives both phrasings for that question.
+- **Test:** `ranks_on_one_device_count_each_other` (3 ranks in threads).
+
 ## Tensor parallelism in the graph, across processes and GPUs, 2026-12-07
 
 `llm-cluster` had sharding helpers and a ring all-reduce that nothing
@@ -190,8 +223,8 @@ parallelism now runs for real.
     NCCL/device-to-device transport, so every all-reduce goes through
     host memory. Multi-GPU speedup is unmeasured. Ranks sharing one GPU
     are slower, as expected (Qwen3-4B: 37 ms/step at 2 ranks).
-  - Two ranks on one 8 GB GPU each budget the whole GPU: the 8.7 GB MoE
-    model ran out of memory that way.
+  - ~~Two ranks on one 8 GB GPU each budget the whole GPU~~ fixed, see
+    "Ranks sharing a GPU split its memory" below.
   - lm_head and embeddings are not vocab-split.
   - The Vulkan device program does not yet run with all-reduces in it.
   - Removed the unused `tp_shard_kind_for_weight` (it misclassified fused

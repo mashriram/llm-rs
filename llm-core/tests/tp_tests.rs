@@ -114,10 +114,21 @@ fn tp_rejects_uneven_head_split() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("llm_tp_test_uneven_{}", std::process::id()));
     write_model(&dir, &s)?;
     let group = LocalGroup::new(2);
-    let mut b = CandleBackend::new();
-    b.set_tensor_parallel(group.member(0));
-    let err = b.load_weights(&dir).err().ok_or_else(|| anyhow!("uneven split loaded"))?;
-    assert!(format!("{err:#}").contains("do not split evenly"), "{err:#}");
+    // Every rank loads, as in a real group: loading exchanges device sharing.
+    let ranks: Vec<_> = (0..2)
+        .map(|r| {
+            let (member, dir) = (group.member(r), dir.clone());
+            std::thread::spawn(move || {
+                let mut b = CandleBackend::new();
+                b.set_tensor_parallel(member);
+                b.load_weights(&dir).err().map(|e| format!("{e:#}"))
+            })
+        })
+        .collect();
+    for h in ranks {
+        let err = h.join().map_err(|_| anyhow!("rank panicked"))?.ok_or_else(|| anyhow!("uneven split loaded"))?;
+        assert!(err.contains("do not split evenly"), "{err}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = DType::F32;
     Ok(())

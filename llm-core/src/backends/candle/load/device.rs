@@ -41,7 +41,9 @@ impl CandleBackend {
         // swallowing that with `unwrap_or(Cpu)` would defeat that safety mechanism
         // entirely, so we propagate it instead of guessing.
         let profile = crate::profile::HardwareProfile::get();
-        let target_backend = profile.choose_device(estimated_bytes)
+        // A tensor-parallel rank holds about 1/world of the weights.
+        let world = self.tp.as_ref().map_or(1, |t| t.world_size().max(1)) as u64;
+        let target_backend = profile.choose_device(estimated_bytes / world)
             .map_err(|e| anyhow!("Refusing to load model: {e}"))?;
 
         // Explicit, narrow opt-in escape hatch: if a GPU device fails to initialize
@@ -171,9 +173,26 @@ impl CandleBackend {
             free_vram = CONSERVATIVE_UNMEASURED_VRAM_BYTES;
             measured = false;
         }
+        // Tensor-parallel ranks on the same device split it: every rank
+        // learns how many ranks share its device and the free memory they
+        // measured before any of them allocated weights.
+        self.device_share = 1;
+        if let Some(tp) = self.tp.clone() {
+            let (share, free) = device_share(tp.as_ref(), &dev, free_vram)?;
+            if share > 1 {
+                tracing::info!(
+                    "tensor parallel: {share} ranks share this device; each budgets 1/{share} of {:.1} GB free",
+                    free as f64 / 1e9
+                );
+                println!("  [tp] {share} ranks share this device: each budgets 1/{share} of its free memory");
+            }
+            self.device_share = share;
+            free_vram = free;
+        }
+        let share = self.device_share as u64;
         // The fallback already is the weight budget; subtracting the headroom
         // from it would leave zero and push every weight to the host.
-        self.gpu_cache_budget = if measured { free_vram.saturating_sub(vram_headroom_bytes) } else { free_vram };
+        self.gpu_cache_budget = if measured { free_vram.saturating_sub(vram_headroom_bytes) / share } else { free_vram / share };
         // Lower-only override, to exercise partial-offload placements
         // deterministically (tests, reproducing memory-pressure bugs).
         if let Some(gb) = std::env::var("LLM_WEIGHT_BUDGET_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
@@ -185,6 +204,85 @@ impl CandleBackend {
             free_vram as f64 / 1e9
         );
 
+        Ok(())
+    }
+}
+
+/// Identity of the physical device `dev` across processes: host name plus
+/// the GPU's UUID (stable under `CUDA_VISIBLE_DEVICES` remapping). Devices
+/// without a UUID fall back to the host and device kind/ordinal.
+fn device_fingerprint(dev: &Device) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_default()
+        .trim()
+        .hash(&mut h);
+    match dev {
+        #[cfg(feature = "cuda")]
+        Device::Cuda(cd) => match cd.cuda_stream().context().uuid() {
+            Ok(u) => {
+                "cuda".hash(&mut h);
+                u.bytes.iter().map(|b| *b as u8).collect::<Vec<u8>>().hash(&mut h);
+            }
+            Err(_) => format!("{:?}", dev.location()).hash(&mut h),
+        },
+        _ => format!("{:?}", dev.location()).hash(&mut h),
+    }
+    h.finish()
+}
+
+/// How many ranks of `tp` (this one included) use the same physical device,
+/// and the most free memory any of them measured on it. All ranks measure
+/// before this exchange and nobody allocates weights until it completes, so
+/// that is the device's free memory before any rank's weights.
+fn device_share(tp: &dyn crate::tp::Collective, dev: &Device, free_bytes: u64) -> Result<(usize, u64)> {
+    // Per rank: 48 bits of fingerprint as three 16-bit parts, and free MiB,
+    // all exactly representable in f32 (a sum with zeros is exact).
+    const SLOT: usize = 4;
+    let (rank, world) = (tp.rank(), tp.world_size());
+    let fp = device_fingerprint(dev) & 0xffff_ffff_ffff;
+    let free_mib = (free_bytes >> 20).min((1 << 24) - 1);
+    let mut buf = vec![0f32; world * SLOT];
+    let mine = [(fp & 0xffff) as f32, ((fp >> 16) & 0xffff) as f32, ((fp >> 32) & 0xffff) as f32, free_mib as f32];
+    buf[rank * SLOT..(rank + 1) * SLOT].copy_from_slice(&mine);
+    tp.all_reduce_sum(&mut buf)?;
+    let mut share = 0;
+    let mut free = 0u64;
+    for r in buf.chunks_exact(SLOT) {
+        if r[..3] == mine[..3] {
+            share += 1;
+            free = free.max((r[3] as u64) << 20);
+        }
+    }
+    if share == 0 {
+        return Err(anyhow!("tensor parallel: device exchange lost this rank's own entry"));
+    }
+    Ok((share, free))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ranks on one device (threads, CPU) all count each other and agree on
+    /// the largest free memory any of them measured.
+    #[test]
+    fn ranks_on_one_device_count_each_other() -> Result<()> {
+        let group = crate::tp::LocalGroup::new(3);
+        let handles: Vec<_> = (0..3u64)
+            .map(|r| {
+                let m = group.member(r as usize);
+                std::thread::spawn(move || device_share(m.as_ref(), &Device::Cpu, (10 + r) << 30))
+            })
+            .collect();
+        for h in handles {
+            let (share, free) = h.join().map_err(|_| anyhow!("rank panicked"))??;
+            assert_eq!((share, free), (3, 12 << 30));
+        }
         Ok(())
     }
 }

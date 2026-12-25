@@ -62,6 +62,9 @@ pub struct CandleBackend {
     gpu_cache_bytes: std::sync::atomic::AtomicU64,
     /// GPU VRAM budget for weight cache (bytes); set at load time
     gpu_cache_budget: u64,
+    /// Tensor-parallel ranks (this one included) on this physical device;
+    /// free-memory budgets are divided by it. 1 without tensor parallelism.
+    device_share: usize,
     graph: Option<ComputeGraph>,
     meta: Option<ModelMeta>,
     kv_cache: Option<Mutex<RawKvCache>>,
@@ -235,6 +238,7 @@ impl CandleBackend {
             deq_cache: Mutex::new(HashMap::new()),
             gpu_cache_bytes: std::sync::atomic::AtomicU64::new(0),
             gpu_cache_budget: 0,
+            device_share: 1,
             graph: None,
             meta: None,
             kv_cache: None,
@@ -384,8 +388,10 @@ impl LlmBackend for CandleBackend {
         if per_slot == 0 {
             return None; // pools not created yet: first batch sizes them
         }
+        // Ranks sharing the device each get their part of it (all ranks have
+        // loaded by the time requests are admitted).
         let free = match crate::profile::device_free_bytes(&self.device) {
-            Some(f) => f as usize,
+            Some(f) => f as usize / self.device_share.max(1),
             None => return None,
         };
         // Reserve for activations (one bounded prefill chunk + logits), CUDA
