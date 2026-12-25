@@ -74,9 +74,12 @@ jobs:
         shell: bash
     env:
       CUDA_COMPUTE_CAP: "80"
+      NVCC_APPEND_FLAGS: "-gencode=arch=compute_80,code=compute_80"
+      CANDLE_FLASH_ATTN_BUILD_DIR: /opt/flash-attn
     steps:
       - name: Build tools
         run: |
+          mkdir -p /opt/flash-attn
           dnf install -y -q git gcc-toolset-12-gcc-c++ cmake make pkgconf-pkg-config
           echo /opt/rh/gcc-toolset-12/root/usr/bin >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -84,5 +87,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      # The attention kernels take most of an hour to compile and change only
+      # with their crate, so both workflows share the result.
+      - uses: actions/cache@v4
+        with:
+          path: /opt/flash-attn
+          key: flash-attn-0.11.1-cuda-12.4-sm80-ptx
       - name: Build
         run: cargo check --tests -p llm-kernel -p llm-core -p llm-scheduler -p llm-cli --features cuda

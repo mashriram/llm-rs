@@ -40,6 +40,7 @@ jobs:
     steps:
       - name: Build tools
         run: |
+          mkdir -p /opt/flash-attn
           dnf install -y -q git gcc-toolset-12-gcc-c++ cmake make pkgconf-pkg-config tar gzip
           echo /opt/rh/gcc-toolset-12/root/usr/bin >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
@@ -47,8 +48,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}${{ matrix.suffix }}
+      # The attention kernels take most of an hour to compile and change only
+      # with their crate, so both workflows share the result.
+      - uses: actions/cache@v4
+        if: matrix.suffix == '-cuda'
+        with:
+          path: /opt/flash-attn
+          key: flash-attn-0.11.1-cuda-12.4-sm80-ptx
       - name: Build
         env:
+          CANDLE_FLASH_ATTN_BUILD_DIR: /opt/flash-attn
           # Machine code for the RTX 30 and 40 generations, and PTX, which the
           # driver compiles for any newer GPU.
           CUDA_COMPUTE_CAP: "80"
