@@ -47,6 +47,8 @@ pub struct FuseStats {
     /// Permute round-trips (and permute-wrapped RoPE) removed.
     pub permutes_folded: usize,
     pub aliases_folded: usize,
+    /// Ops removed because their value exists already ([`super::aten_simplify`]).
+    pub simplified: usize,
     /// Stateful SSM primitives (`llm::causal_conv1d`, `llm::gated_delta_rule`)
     /// mapped to state-pool-backed operators.
     pub ssm_primitives_fused: usize,
@@ -54,7 +56,7 @@ pub struct FuseStats {
     pub attention: Vec<TracedAttention>,
 }
 
-fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
+pub(super) fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
     Operator::Aten {
         target: target.to_string(),
         args,
@@ -1022,6 +1024,7 @@ fn fuse_causal_lm_with_head_dim(
         .collect();
     stats.permutes_folded = fold_permutes(ir);
     stats.aliases_folded = fold_aliases(ir);
+    stats.simplified = super::aten_simplify::simplify(ir);
     stats.ops_after = ir.graph.ops.len();
     for op in &ir.graph.ops {
         if let Operator::Aten { target, .. } = op {
@@ -1366,7 +1369,7 @@ mod tests {
 
 /// Rename activation inputs of `op` per `map`. Returns false (and leaves the
 /// op untouched) for operator kinds this pass does not know how to rewrite.
-fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
+pub(super) fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
     fn r(n: &mut String, map: &HashMap<String, String>) {
         if let Some(t) = map.get(n.as_str()) {
             *n = t.clone();
@@ -1430,7 +1433,7 @@ fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
 /// `aten.lift_fresh_copy`): consumers read the source directly and the op is
 /// dropped. An alias is kept if any consumer is of a kind `rename_inputs`
 /// cannot rewrite, or if it is a graph output.
-fn fold_aliases(ir: &mut GraphIr) -> usize {
+pub(super) fn fold_aliases(ir: &mut GraphIr) -> usize {
     let is_identity = |t: &str| matches!(t, "aten.alias.default" | "aten.detach.default" | "aten.lift_fresh_copy.default");
     let outputs: std::collections::HashSet<&String> = ir.outputs.iter().collect();
     let mut map: HashMap<String, String> = HashMap::new();
@@ -1502,7 +1505,7 @@ mod alias_tests {
 }
 
 
-fn permute_dims(op: &Operator) -> Option<(String, Vec<i64>, String)> {
+pub(super) fn permute_dims(op: &Operator) -> Option<(String, Vec<i64>, String)> {
     let Operator::Aten { target, args, outputs, .. } = op else { return None };
     if target != "aten.permute.default" || outputs.len() != 1 {
         return None;

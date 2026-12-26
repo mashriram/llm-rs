@@ -3,6 +3,7 @@ pub mod scan;
 pub mod builder;
 pub mod ir;
 pub mod aten_fuse;
+mod aten_simplify;
 pub mod aten_mask;
 pub mod fuse;
 
