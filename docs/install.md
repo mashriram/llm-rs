@@ -19,6 +19,19 @@ Settings, written before `sh`:
 | `LLM_VARIANT=cpu` or `cuda` | Chooses the version for the processor or NVIDIA GPU |
 | `LLM_PREFIX=$HOME/llm-rs` | Installs into another folder |
 
+## Update
+
+```bash
+llm update           # get the newest release
+llm update --check   # only look
+llm update --to v2026.12.26
+```
+
+`llm ui` has the same under **Models**, **This computer**, **Check for updates**. It
+asks GitHub only when you click. An installation by the script above updates itself.
+For packages, Windows and copies unpacked by hand the command prints what to run
+instead. Versions up to 2026.12.26 have no `llm update` yet: run the install script again.
+
 ## Packages
 
 The [download page](https://mashriram.github.io/llm-rs/#downloads) has them all.

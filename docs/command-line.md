@@ -276,6 +276,19 @@ Detect and display this machine's hardware profile (CUDA, Metal, CPU SIMD, RAM, 
 llm devices
 ```
 
+## llm update
+
+Get the newest release of llm-rs.
+
+```
+llm update [OPTIONS]
+```
+
+| Option | |
+|---|---|
+| `--check` | Only say whether there is a newer release |
+| `--to <VERSION>` | Install this release, also an older one, such as v2026.12.26 |
+
 ## llm bench
 
 Benchmark single-stream and concurrent throughput on a real model.

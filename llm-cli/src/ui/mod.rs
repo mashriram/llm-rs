@@ -362,6 +362,23 @@ async fn bench(State(ui): State<Shared>, Json(c): Json<Chosen>) -> Answer {
     Ok(Json(json!({})))
 }
 
+/// This version and the newest one. Asked for by a click only: the page tells
+/// no one that it is open.
+async fn newest() -> Answer {
+    let latest = crate::update::latest().await?;
+    Ok(Json(json!({ "current": crate::update::CURRENT, "newer": crate::update::newer(&latest, crate::update::CURRENT), "latest": latest })))
+}
+
+async fn update(State(ui): State<Shared>) -> Answer {
+    let mut jobs = ui.jobs.lock();
+    if jobs.iter_mut().any(|j| j.kind == "update" && matches!(j.child.try_wait(), Ok(None))) {
+        return Err(refuse("the update is running already"));
+    }
+    let (child, log) = spawn(&["update".as_ref()], &[])?;
+    jobs.push_job("llm-rs".into(), "update", child, log);
+    Ok(Json(json!({})))
+}
+
 /// What `llm devices` finds.
 async fn device() -> Answer {
     let out = Command::new(program()?).arg("devices").env("NO_COLOR", "1").output().await.map_err(|e| anyhow!(e))?;
@@ -708,6 +725,7 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router
         .route("/api/remove", post(remove))
         .route("/api/bench", post(bench))
         .route("/api/device", get(device))
+        .route("/api/update", get(newest).post(update))
         .route("/api/adapters", get(adapters))
         .route("/api/chats", get(chats).post(new_chat))
         .route("/api/chats/{id}", get(chat).post(add_message).put(set_messages).delete(delete_chat))

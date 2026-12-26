@@ -12,6 +12,7 @@ mod prompt;
 mod server;
 mod tools;
 pub mod ui;
+pub mod update;
 
 pub use api::*;
 pub use chat::chat_completions;
