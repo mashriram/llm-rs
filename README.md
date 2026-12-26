@@ -12,10 +12,10 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
-**Current release: `v2026.12.26`** ([download](https://mashriram.github.io/llm-rs/),
-[what changed](https://github.com/mashriram/llm-rs/releases/latest)): models split
-over several GGUF files, GGUF files without a separate tokenizer, blended
-fine-tuning adapters, and the fixes of a full audit.
+**Current release: `v2026.12.27`** ([download](https://mashriram.github.io/llm-rs/),
+[what changed](https://github.com/mashriram/llm-rs/releases/latest)): AMD, Intel
+and Adreno GPUs through Vulkan, `llm update`, several chats answering at once, and
+many more model families.
 
 ## Why `llm-rs`?
 
@@ -113,7 +113,7 @@ Reproduce: start any engine's server, then
 | Capability | `llm-rs` | `llama.cpp` | `vLLM` |
 |---|---|---|---|
 | **Runtime** | Single native Rust binary (`llm`); Python only to export architectures it does not recognize | C++ binary | Python + PyTorch + CUDA extensions |
-| **Hardware** | CUDA, Metal, x86 AVX2/AVX-512, ARM64 NEON (one build per kind of GPU, or CPU only) | CUDA, Vulkan, Metal, CPU | Primarily NVIDIA/AMD datacenter GPUs |
+| **Hardware** | CUDA, Metal, Vulkan (AMD, Intel, Adreno), x86 AVX2/AVX-512, ARM64 NEON (one build with CUDA, one without) | CUDA, Vulkan, Metal, CPU | Primarily NVIDIA/AMD datacenter GPUs |
 | **New HF architecture onboarding** | Weight-driven native graph + `torch.export` ATen IR (runs by itself where Python and PyTorch are installed) + generic fusion | Hand-written C++ per model family | Hand-written Python per model family |
 | **Paged KV + FlashAttention + Chunked Prefill** | ✅ Yes | Partial (continuous batching, no paged flash-attn) | ✅ Yes |
 | **CUDA Graphs** | ✅ Whole-graph for dense models, image models' text and ATen IR; SSM and DeltaNet layers decode without | ✅ Yes | ✅ Yes |
@@ -153,7 +153,10 @@ Reproduce: start any engine's server, then
   detail tiles), audio past 30 s is dropped with a warning, and models whose
   image tokens attend to each other in both directions (Gemma 3, the larger
   Gemma 4) are not supported with images.
-- **Vulkan (`--features vulkan`):** real WGSL GPU compute shaders (`matmul`, `rmsnorm`, `silu`, `softmax`) in `llm-kernel` via `wgpu` — live-verified on GPU; full transformer serving path via Vulkan is in progress.
+- **Vulkan (AMD, Intel, Adreno and other GPUs):** in the Linux and Windows downloads. Common text
+  models run whole on the GPU; others use the processor on chips with shared memory. Tested on a Radeon 780M, an
+  Adreno 735 phone and an RTX 2000 Ada, not yet on an Intel GPU or a separate Radeon card. Slower than
+  llama.cpp's Vulkan for now ([numbers](docs/hardware.md)).
 
 If you're deciding whether this is ready for your use case, read
 `PROGRESS.md` and `CHANGELOG.md` before trusting a claim not repeated here —

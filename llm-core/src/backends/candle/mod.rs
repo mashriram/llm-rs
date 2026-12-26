@@ -228,6 +228,7 @@ pub struct CandleBackend {
     /// Optional Vulkan/WGSL compute context (`llm-kernel::VulkanContext`) for
     /// portable GPU execution on AMD, Intel, Qualcomm, and NVIDIA Vulkan ICDs.
     vulkan: Option<std::sync::Arc<llm_kernel::VulkanContext>>,
+    vk_choice: VkChoice,
     /// Whole-step Vulkan program, when the graph compiles to one (decided
     /// once at load; `None` keeps per-op execution).
     vk_resident: Option<Mutex<vulkan_resident::Resident>>,
@@ -343,6 +344,7 @@ impl CandleBackend {
             image_grids: Mutex::new(HashMap::new()),
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
             vulkan: None,
+            vk_choice: VkChoice::Auto,
             vk_resident: None,
             prefix_reuse: false,
             cuda_device_id: 0,
@@ -379,6 +381,7 @@ impl CandleBackend {
     pub fn new_vulkan(vk: std::sync::Arc<llm_kernel::VulkanContext>) -> Self {
         let mut s = Self::new();
         s.vulkan = Some(vk);
+        s.vk_choice = VkChoice::Asked;
         s
     }
 
@@ -400,6 +403,17 @@ impl CandleBackend {
         };
         store.get(name, local_cache)
     }
+}
+
+/// Who decided about the Vulkan device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VkChoice {
+    /// The hardware profile; the CPU is used instead when it is faster.
+    Auto,
+    /// The caller or `LLM_FORCE_VULKAN`: used for whatever it can do.
+    Asked,
+    /// Found slower than the CPU for this model.
+    Declined,
 }
 
 /// State-pool key offset for SSM primitives mapped from ATen IR, so their

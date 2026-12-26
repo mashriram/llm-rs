@@ -15,8 +15,20 @@ impl CandleBackend {
                 }
             }
         }
+        // Asked before the upload, which takes the longest, and after it, when
+        // the device may have had no room.
+        let shares_memory = self.vk_choice == VkChoice::Auto && self.vulkan.as_ref().is_some_and(|vk| vk.info.integrated);
+        let not_whole = |why: String| super::SlowOnVulkan(format!("the GPU cannot run all of it yet ({why})"));
+        if shares_memory {
+            self.vulkan_can_run_whole_steps().map_err(|e| not_whole(format!("{e:#}")))?;
+        }
         self.upload_vulkan_weights()?;
-        self.plan_vulkan_resident()?;
+        let refused = self.plan_vulkan_resident()?;
+        if shares_memory {
+            if let Some(why) = refused {
+                return Err(not_whole(why).into());
+            }
+        }
 
         // Model-agnostic CUDA graph eligibility: decided AFTER weight loading/dequant
         // purely from op structure and weight device placement (zero model-name checks).

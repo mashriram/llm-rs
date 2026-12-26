@@ -1,5 +1,22 @@
 # Progress
 
+## AMD and Intel GPUs in the downloads (v2026.12.27), 2026-12-26
+
+- The Linux and Windows builds contain Vulkan. NVIDIA's CUDA and Apple's Metal builds are as before.
+- A step is sent to the GPU in jobs of about 0.1 s and prompts in passes that fit them, from a
+  speed measured at load. As one job, 720 tokens of a 4B model took so long on a Radeon 780M
+  that the driver reset the GPU; Windows does that after 2 s.
+- A GPU that is reset gives an error. It used to end the engine thread, and requests waited forever.
+- On a GPU that shares the CPU's memory, a model that cannot run whole on it now runs on the CPU
+  and says so: with Qwen3-4B split between the two, 48/9.3 tok/s against 64/9.7 on the CPU
+  alone. On a separate card the split is faster than the CPU (83/19.7), so it stays.
+- Radeon 780M, Qwen3-4B Q4_K_M, 720 tokens: 118/14.9 tok/s, CPU 64/9.7, llama.cpp b7952 on the
+  same GPU 371/18.9. RTX 2000 Ada through Vulkan: 285/22.5, llama.cpp 1811/55.
+- Tried and dropped: choosing GPU or CPU by timing one matmul on each. It chose wrong for two of three models.
+- Not tested: any Intel GPU, any separate Radeon card, Windows with a GPU.
+
+Next: faster Vulkan matmuls (F16 arithmetic, cooperative matrices), vision models on Vulkan, then NPUs.
+
 ## Chats side by side, first steps on NPUs and Adreno, 2026-12-26
 
 - Page: each chat has its own answer in progress. Checked in a phone-sized browser with

@@ -33,6 +33,19 @@ pub(super) struct LoadedTensors {
     pub config_rope_freqs: Option<Tensor>,
 }
 
+/// The GPU shares the CPU's memory and cannot run the whole model, so every
+/// step would wait for both in turn: slower than the CPU alone.
+#[derive(Debug)]
+pub(super) struct SlowOnVulkan(pub String);
+
+impl std::fmt::Display for SlowOnVulkan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this model runs on the CPU, which is faster here: {}", self.0)
+    }
+}
+
+impl std::error::Error for SlowOnVulkan {}
+
 impl CandleBackend {
     /// Loads the model at `path` (a `.gguf` file or an HF model directory):
     /// 1. pick device, compute dtype and weight budget (`device.rs`);
@@ -44,6 +57,24 @@ impl CandleBackend {
     /// 6. decide the execution plan: Vulkan upload, CUDA graphs (`plan.rs`);
     /// 7. attach media encoders (`media.rs`).
     pub(super) fn load_model(&mut self, path: &Path) -> Result<ModelMeta> {
+        if self.vk_choice == VkChoice::Declined {
+            self.vk_choice = VkChoice::Auto;
+        }
+        match self.load_on_device(path) {
+            Err(e) if e.is::<SlowOnVulkan>() => {
+                println!("  [vulkan] {e}. LLM_FORCE_VULKAN=1 uses the GPU anyway.");
+                // Weights were laid out for the GPU: start over for the CPU.
+                let mut fresh = Self::new();
+                fresh.custom_mmproj_path = self.custom_mmproj_path.take();
+                fresh.vk_choice = VkChoice::Declined;
+                *self = fresh;
+                self.load_on_device(path)
+            }
+            other => other,
+        }
+    }
+
+    fn load_on_device(&mut self, path: &Path) -> Result<ModelMeta> {
         let is_gguf = path.is_file()
             && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
         self.weights_from_gguf = is_gguf;

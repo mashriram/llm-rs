@@ -28,8 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, runner: ubuntu-latest, image: "almalinux:8", features: "", suffix: "" }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, image: "almalinux:8", features: "", suffix: "" }
+          - { arch: x86_64, runner: ubuntu-latest, image: "almalinux:8", features: "--features vulkan", suffix: "" }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: "almalinux:8", features: "--features vulkan", suffix: "" }
           - { arch: x86_64, runner: ubuntu-latest, image: "nvidia/cuda:12.4.1-devel-rockylinux8", features: "--features cuda", suffix: "-cuda" }
     runs-on: ${{ matrix.runner }}
     # An old glibc (2.28), so the program starts on every current distribution.
@@ -145,6 +145,12 @@ jobs:
             echo "::endgroup::"
           done
           [ -z "$failed" ] || { echo "::error::failed on:$failed"; exit 1; }
+      - name: Run on a Vulkan driver (Mesa's software one)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mesa-vulkan-drivers
+          LLM_FORCE_VULKAN=1 dist/llm run "model/$SMOKE_FILE" "The capital of France is" --max-new-tokens 16 2>&1 | tee vk.log
+          # Not `grep -q`: it stops reading early, which pipefail counts as a failure.
+          grep "matmul weights resident" vk.log > /dev/null && grep Paris vk.log > /dev/null
       - name: Install script
         run: |
           (cd in && sha256sum *.tar.gz > SHA256SUMS)
@@ -200,7 +206,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { key: release }
-      - run: cargo build --release --locked -p llm-cli --bin llm
+      - run: cargo build --release --locked -p llm-cli --bin llm --features vulkan
       - name: Installer and .zip
         shell: pwsh
         run: |

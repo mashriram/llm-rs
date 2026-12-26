@@ -257,22 +257,32 @@ fn assert_close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
-    matches_reference(u64::MAX);
+    matches_reference(u64::MAX, None);
 }
 
 /// Every weight in pieces of 7 rows, as on a device that binds little at once.
 #[test]
 fn resident_program_with_weights_in_pieces_matches_cpu_reference() {
-    matches_reference((7 * D * 2 + 4) as u64);
+    matches_reference((7 * D * 2 + 4) as u64, None);
 }
 
-fn matches_reference(limit: u64) {
+/// A device so slow that each kernel is a job of its own and prompts run in
+/// passes of four tokens, one of which ends no sequence and one holds two.
+#[test]
+fn resident_program_in_short_jobs_matches_cpu_reference() {
+    matches_reference(u64::MAX, Some(1.0));
+}
+
+fn matches_reference(limit: u64, speed: Option<f64>) {
     let Some(vk) = context() else { return };
     eprintln!("adapter: {:?}", VulkanContext::detect_adapter());
     let vk = Arc::new(vk);
     let mut rng = Rng(0x5eed);
     let model = build_model(&vk, &mut rng, limit);
     let mut prog = DeviceProgram::new(&vk, spec(&model)).unwrap();
+    if let Some(speed) = speed {
+        prog.assume_speed(speed);
+    }
 
     // Sequence lengths over three steps: prefill 6 + 3, decode both, decode B
     // with larger KV buffers.

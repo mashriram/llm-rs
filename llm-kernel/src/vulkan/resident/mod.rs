@@ -124,7 +124,7 @@ pub struct StepInput<'a> {
     pub positions: &'a [u32],
     /// Sequence index (into `block_tables`) of each token.
     pub token_seq: &'a [u32],
-    /// Index of each sequence's last token in this step.
+    /// Index of each sequence's last token in this step, ascending.
     pub last_token: &'a [u32],
     /// Physical KV page ids of each sequence, in order.
     pub block_tables: &'a [Vec<u32>],
@@ -160,6 +160,14 @@ impl DeviceProgram {
         {
             Err(anyhow::anyhow!("Vulkan backend was not compiled in"))
         }
+    }
+
+    /// Takes the device to do `speed` multiplications and additions a second
+    /// until the next long prompt is timed: a slow one gets smaller jobs.
+    #[cfg_attr(not(feature = "vulkan"), allow(unused_variables))]
+    pub fn assume_speed(&mut self, speed: f64) {
+        #[cfg(feature = "vulkan")]
+        self.inner.assume_speed(speed);
     }
 
     /// Device bytes held by activations and the KV cache.

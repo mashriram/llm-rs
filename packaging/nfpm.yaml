@@ -22,7 +22,10 @@ contents:
 overrides:
   deb:
     depends: [ca-certificates, libc6, libgcc-s1, libstdc++6]
+    # For AMD and Intel GPUs; without them it runs on the processor.
+    recommends: [libvulkan1, mesa-vulkan-drivers]
   rpm:
     depends: [ca-certificates, glibc, libgcc_s.so.1()(64bit), libstdc++.so.6()(64bit)]
+    recommends: [vulkan-loader]
   archlinux:
     depends: [ca-certificates, glibc, gcc-libs]
