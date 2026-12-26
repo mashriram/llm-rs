@@ -3,11 +3,14 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub struct Store(Connection);
+
+/// Marks a chat as changed, if nobody else changed it since `rev`.
+const CHANGE: &str = "UPDATE chats SET updated = unixepoch(), rev = rev + 1 WHERE id = ?1 AND rev = ?2";
 
 #[derive(Serialize)]
 pub struct Chat {
@@ -53,7 +56,11 @@ impl Store {
              CREATE INDEX IF NOT EXISTS messages_of_chat ON messages(chat, id);",
         )
         .with_context(|| format!("{} is not a usable chat file", path.display()))?;
-        // Files from before tools and thinking lack this column.
+        // Older files lack these columns. `rev` grows with every change, so
+        // that a page showing an older state cannot write over a newer one.
+        if db.prepare("SELECT rev FROM chats LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE chats ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")?;
+        }
         if db.prepare("SELECT extra FROM messages LIMIT 0").is_err() {
             db.execute_batch("ALTER TABLE messages ADD COLUMN extra TEXT")?;
         }
@@ -78,10 +85,15 @@ impl Store {
         rows.map(|r| read(r?)).collect()
     }
 
-    /// Whether the chat exists and the message was added.
-    pub fn add(&mut self, chat: i64, m: &Message) -> Result<bool> {
+    /// How often the chat was changed.
+    pub fn rev(&self, chat: i64) -> Result<Option<i64>> {
+        Ok(self.0.query_row("SELECT rev FROM chats WHERE id = ?1", [chat], |r| r.get(0)).optional()?)
+    }
+
+    /// Whether the chat exists as of `rev` and the message was added.
+    pub fn add(&mut self, chat: i64, rev: i64, m: &Message) -> Result<bool> {
         let t = self.0.transaction()?;
-        if t.execute("UPDATE chats SET updated = unixepoch() WHERE id = ?1", [chat])? == 0 {
+        if t.execute(CHANGE, [chat, rev])? == 0 {
             return Ok(false);
         }
         t.execute("INSERT INTO messages (chat, role, content, extra) VALUES (?1, ?2, ?3, ?4)", params![chat, m.role, m.content, m.extra.as_ref().map(Value::to_string)])?;
@@ -90,9 +102,9 @@ impl Store {
     }
 
     /// Puts `all` in place of a chat's messages, wholly or not at all.
-    pub fn replace(&mut self, chat: i64, all: &[Message]) -> Result<bool> {
+    pub fn replace(&mut self, chat: i64, rev: i64, all: &[Message]) -> Result<bool> {
         let t = self.0.transaction()?;
-        if t.execute("UPDATE chats SET updated = unixepoch() WHERE id = ?1", [chat])? == 0 {
+        if t.execute(CHANGE, [chat, rev])? == 0 {
             return Ok(false);
         }
         t.execute("DELETE FROM messages WHERE chat = ?1", [chat])?;
@@ -119,14 +131,14 @@ mod tests {
         let mut s = Store::open(&path)?;
         let (a, b) = (s.create("first", "m")?, s.create("it's; DROP TABLE chats", "m")?);
         let say = |role: &str, content: &str| Message { role: role.into(), content: content.into(), extra: None };
-        assert!(s.add(a, &say("user", "hi 'there'"))? && s.add(b, &say("user", "x"))?);
-        // As a file from before the `extra` column.
-        s.0.execute_batch("ALTER TABLE messages DROP COLUMN extra")?;
+        assert!(s.add(a, 0, &say("user", "hi 'there'"))? && s.add(b, 0, &say("user", "x"))?);
+        // As a file from before these columns.
+        s.0.execute_batch("ALTER TABLE messages DROP COLUMN extra; ALTER TABLE chats DROP COLUMN rev")?;
         drop(s);
         let mut s = Store::open(&path)?;
         let extra = Some(serde_json::json!({ "reasoning_content": "hm" }));
-        assert!(s.add(a, &Message { extra: extra.clone(), ..say("assistant", "héllo\n") })?);
-        assert!(!s.add(999, &say("user", "nobody"))?);
+        assert!(s.add(a, 0, &Message { extra: extra.clone(), ..say("assistant", "héllo\n") })?);
+        assert!(!s.add(999, 0, &say("user", "nobody"))?);
         drop(s);
         let s = Store::open(&path)?;
         assert_eq!(s.chats()?.len(), 2);
@@ -134,7 +146,10 @@ mod tests {
         assert_eq!(s.messages(a)?[1].extra, extra);
         let mut s = s;
         let new = vec![Message { extra: extra.clone(), ..say("user", "again") }, say("assistant", "yes")];
-        assert!(s.replace(a, &new)? && !s.replace(999, &new)?);
+        assert!(s.replace(a, 1, &new)? && !s.replace(999, 0, &new)?);
+        // Another tab that still shows revision 1.
+        assert!(!s.replace(a, 1, &[])? && !s.add(a, 1, &say("user", "late"))?);
+        assert_eq!((s.rev(a)?, s.rev(999)?), (Some(2), None));
         assert_eq!((s.messages(a)?, s.messages(b)?.len()), (new, 1));
         s.delete(a)?;
         assert_eq!((s.chats()?.len(), s.messages(a)?.len(), s.messages(b)?.len()), (1, 0, 1));

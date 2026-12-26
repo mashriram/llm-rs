@@ -42,14 +42,32 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-fn is_weights(name: &str) -> bool {
+pub fn is_weights(name: &str) -> bool {
     let name = name.to_lowercase();
     name.ends_with(".safetensors") && !name.contains(".ir.") && !name.starts_with("adapter_")
 }
 
-fn is_gguf(name: &str) -> bool {
+pub fn is_gguf(name: &str) -> bool {
     let name = name.to_lowercase();
     name.ends_with(".gguf") && !name.contains("mmproj")
+}
+
+/// The name in front of `-00001-of-00003.gguf`, if `name` is one piece of a
+/// model that was cut up. Those cannot be loaded.
+pub fn piece_of(name: &str) -> Option<&str> {
+    let (front, count) = name.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (front, number) = front.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(count) && digits(number)).then_some(front)
+}
+
+/// Names the repository a folder was downloaded from: another owner's may have
+/// the same name.
+pub const ORIGIN: &str = ".llm-rs-repo";
+
+/// Whether a download is writing this unfinished file now. It holds a lock.
+fn being_written(part: &Path) -> bool {
+    std::fs::File::open(part).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 /// Models in `dir` and the directories directly inside it: GGUF files, and
@@ -178,7 +196,7 @@ fn comes_along(name: &str) -> bool {
         "processor_config.json", "chat_template.jinja", "chat_template.json", "model.safetensors.index.json",
     ];
     let low = name.to_lowercase();
-    NAMES.contains(&name) || low.starts_with("graph.ir.") || low.ends_with(".part") || (low.contains("mmproj") && low.ends_with(".gguf"))
+    NAMES.contains(&name) || name == ORIGIN || low.starts_with("graph.ir.") || low.ends_with(".part") || (low.contains("mmproj") && low.ends_with(".gguf"))
 }
 
 /// Deletes a model and, once no other is left in its folder, the files that
@@ -194,8 +212,11 @@ pub fn remove(dirs: &[PathBuf], model: &Model) -> Result<u64> {
     }
     let files: Vec<PathBuf> = std::fs::read_dir(folder)?.flatten().map(|e| e.path()).filter(|p| !p.is_dir()).collect();
     let mine = |p: &Path| if gguf { p == model.path } else { is_weights(&name_of(p)) };
-    // Files of the top folder belong to every model in it.
-    let last = !top && !files.iter().any(|p| !mine(p) && (is_gguf(&name_of(p)) || is_weights(&name_of(p))));
+    let busy = files.iter().any(|p| name_of(p).ends_with(".part") && being_written(p));
+    ensure!(gguf || !busy, "{} is still being downloaded; cancel that first", model.name);
+    // Files of the top folder belong to every model in it, and those next to a
+    // running download to the model that is coming.
+    let last = !top && !busy && !files.iter().any(|p| !mine(p) && (is_gguf(&name_of(p)) || is_weights(&name_of(p))));
     let (mut freed, mut gone) = (0, 0);
     for p in files.iter().filter(|p| mine(p) || (last && comes_along(&name_of(p)))) {
         let bytes = p.symlink_metadata().map_or(0, |m| m.len());
@@ -271,6 +292,14 @@ mod tests {
     }
 
     #[test]
+    fn pieces_are_told_from_whole_files() {
+        assert_eq!(piece_of("x-q8_0-00001-of-00003.gguf"), Some("x-q8_0"));
+        for whole in ["x-Q4_K_M.gguf", "one-of-two.gguf", "x-1-of-3.gguf", "model-00001-of-00002.safetensors"] {
+            assert_eq!(piece_of(whole), None, "{whole}");
+        }
+    }
+
+    #[test]
     fn a_folder_stands_for_its_only_gguf() -> Result<()> {
         let d = at("folder", &["one/a.gguf", "one/mmproj-a.gguf", "one/graph.ir.constants.safetensors", "two/a.gguf", "two/b.gguf", "hf/model.safetensors", "hf/a.gguf"])?;
         let get = |f: &str| resolve(&d.join(f).to_string_lossy());
@@ -312,6 +341,15 @@ mod tests {
         assert!(!there("hf/model.safetensors") && !there("hf/config.json") && there("hf/notes.txt"));
         remove(&dirs, &find(&dirs, "top")?)?;
         assert!(!there("top.gguf") && there("tokenizer.json"));
+        // Another model is on its way into the folder.
+        at("remove", &["busy/y-Q4.gguf", "busy/y-Q8.gguf.part", "busy/tokenizer.json", "st/config.json", "st/model.safetensors", "st/model-2.safetensors.part"])?;
+        let locked = ["busy/y-Q8.gguf.part", "st/model-2.safetensors.part"].map(|f| std::fs::File::open(d.join(f)).and_then(|f| f.lock().map(|()| f)));
+        remove(&dirs, &find(&dirs, "y-Q4")?)?;
+        assert!(!there("busy/y-Q4.gguf") && there("busy/y-Q8.gguf.part") && there("busy/tokenizer.json"));
+        assert!(remove(&dirs, &find(&dirs, "st")?).is_err() && there("st/model.safetensors"));
+        drop(locked);
+        remove(&dirs, &find(&dirs, "st")?)?;
+        assert!(!there("st"), "an abandoned part goes with the model");
         #[cfg(unix)]
         {
             let real = at("real", &["m.gguf"])?;

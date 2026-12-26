@@ -122,6 +122,8 @@ fn parse_blend(spec: &str) -> anyhow::Result<(String, Vec<(String, f32)>)> {
 }
 
 pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
+    // Or a killed page would leave the model in memory, seen by nobody.
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     info!("Starting llm serve with args: {:?}", args);
     log_compiled_backend_support();
 
