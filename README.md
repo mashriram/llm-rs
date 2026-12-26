@@ -12,9 +12,10 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
-**Current release: `v2026.12.25`** — single unified `llm` binary, universal
-Hugging Face ATen IR + native fusion, whole-graph & piecewise CUDA Graphs,
-32-token paged KV cache with fused FlashAttention, and chunked prefill.
+**Current release: `v2026.12.26`** ([download](https://mashriram.github.io/llm-rs/),
+[what changed](https://github.com/mashriram/llm-rs/releases/latest)): models split
+over several GGUF files, GGUF files without a separate tokenizer, blended
+fine-tuning adapters, and the fixes of a full audit.
 
 ## Why `llm-rs`?
 
@@ -189,7 +190,9 @@ for each operation cost more than its kernels saved (`CHANGELOG.md`, "part 13").
 ## Supported model formats
 
 - **GGUF** — the full GGML quant family (Q4_0, Q4_K_M, Q8_0, K-quants,
-  IQ-quants, F16/BF16) via `candle_core::quantized`.
+  IQ-quants, F16/BF16) via `candle_core::quantized`. A model split over several
+  files (`...-00001-of-00003.gguf`) works like one file: name any of its parts.
+  Without a `tokenizer.json` next to the file, the tokenizer inside it is used.
 - **HF safetensors** — plain FP16/BF16/F32 checkpoints, plus ATen IR
   (`graph.ir.json`) for architectures the engine does not recognize.
 - **AWQ, GPTQ, MLX, BitsAndBytes NF4, FP8 / compressed-tensors** — on CUDA, layers
@@ -324,7 +327,7 @@ Do all of it in the browser instead. `llm ui` prints an address that contains th
 llm ui
 ```
 
-Chat interactively (supports inline `/image <path>` and `/audio <path>` for multimodal models; `tokenizer.json` is auto-discovered next to the model):
+Chat interactively (supports inline `/image <path>` and `/audio <path>` for multimodal models; the tokenizer is the `tokenizer.json` next to the model, else the one inside the GGUF file):
 
 ```bash
 llm chat <path/to/model.gguf>
@@ -339,8 +342,14 @@ llm run <path/to/model.gguf> "Explain the theory of relativity in 2 sentences."
 Run an OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`, `/health`, `/ready`, `/metrics`):
 
 ```bash
-llm serve <path/to/model.gguf> --port 8080 --api-key <secret>
+LLM_API_KEY=<secret> llm serve <path/to/model.gguf> --port 8080
 ```
+
+`--api-key` does the same, but other users of the machine can see a command
+line. At most 1024 requests wait at once (`--max-waiting`); further ones get
+status 429 and can be sent again later. Fields of a request the server does not
+support are refused with status 400, not ignored. `/health` and `/ready` answer
+503 with the reason when the engine cannot go on.
 
 ### Several GPUs or machines
 
@@ -384,7 +393,7 @@ Execute a declarative Graph IR / HF-exported ATen IR model (`graph.ir.json`):
 llm graph <path/to/model-dir>
 ```
 
-Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to the model), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
+Subcommands share `--tokenizer <path>` (a `tokenizer.json`, or a GGUF file to take it from; only needed to override the model's own), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
 
 ### The page and the command line do the same
 
@@ -415,7 +424,7 @@ run as programs with your rights, so add only those you trust.
 
 ### Watching a server
 
-Open `http://HOST:PORT/dashboard` in a browser, or run
+Open `http://HOST:PORT/dashboard` of a model server (`llm serve`) in a browser, or run
 `llm dashboard --url http://HOST:PORT` in a terminal: throughput, requests, KV
 cache, time to first token and memory, live. Prometheus can scrape `/metrics`.
 With `--api-key`, both need the key: Prometheus sends it as a bearer token, a
