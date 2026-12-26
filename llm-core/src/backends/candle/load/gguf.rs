@@ -140,15 +140,15 @@ impl CandleBackend {
                     }
                 };
 
-                let intermediate_dim = meta_u32_arch(&model.metadata, "feed_forward_length")
-                    .or_else(|| first_nonzero_u32_array("feed_forward_length"))
+                let intermediate_dim = first_nonzero_u32_array("feed_forward_length")
+                    .or_else(|| meta_u32_arch(&model.metadata, "feed_forward_length"))
                     .ok_or_else(|| anyhow!("Missing feed_forward_length in GGUF metadata"))? as usize;
 
                 let n_heads = meta_u32_arch(&model.metadata, "attention.head_count")
                     .ok_or_else(|| anyhow!("Missing head_count in GGUF metadata"))? as usize;
 
-                let n_kv_heads = meta_u32_arch(&model.metadata, "attention.head_count_kv")
-                    .or_else(|| first_nonzero_u32_array("attention.head_count_kv"))
+                let n_kv_heads = first_nonzero_u32_array("attention.head_count_kv")
+                    .or_else(|| meta_u32_arch(&model.metadata, "attention.head_count_kv"))
                     .unwrap_or(n_heads as u32) as usize;
 
                 if n_heads == 0 || n_kv_heads == 0 {

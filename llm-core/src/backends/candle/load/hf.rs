@@ -260,8 +260,7 @@ impl CandleBackend {
                         // (pass through). Expressed as GGUF-style divisors so the
                         // one existing `rope_freqs` path applies it - only to layers
                         // whose half_dim matches (sliding layers keep default RoPE).
-                        let hd = tc.get("global_head_dim").or_else(|| tc.get("head_dim"))
-                            .and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(meta.head_dim);
+                        let hd = meta.key_length.unwrap_or(meta.head_dim);
                         let factor = full.and_then(|f| f.get("partial_rotary_factor")).and_then(|v| v.as_f64()).unwrap_or(1.0);
                         let angles = ((factor * hd as f64) as usize) / 2;
                         let stretch = full.and_then(|f| f.get("factor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;

@@ -177,7 +177,10 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // `head_dim` computed above serves sliding-window layers via
     // `ModelMeta::get_head_dim`'s swa branch.
     let key_length_swa = Some(head_dim);
-    let key_length = lookup("global_head_dim").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let key_length = match lookup("per_layer_config") {
+        Some(v) => full_layer_head_dim(v, lookup("layer_types"))?,
+        None => lookup("global_head_dim").and_then(|v| v.as_u64()).map(|v| v as usize),
+    };
 
     let torch_dtype = lookup("torch_dtype").or_else(|| lookup("dtype")).and_then(|v| v.as_str()).unwrap_or("float16");
     let weight_dtype = match torch_dtype {
@@ -477,6 +480,33 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         add_bos_token,
         bos_token_id,
     })
+}
+
+/// Newer transformers write Gemma-4's `global_head_dim` as `per_layer_config`:
+/// `{"5": {"head_dim": 512}}`, one entry for each full-attention layer.
+fn full_layer_head_dim(config: &serde_json::Value, layer_types: Option<&serde_json::Value>) -> anyhow::Result<Option<usize>> {
+    let unsupported = || anyhow!("config.json sets per_layer_config to {config}; only one head_dim for all full-attention layers is implemented");
+    let layers = config.as_object().ok_or_else(unsupported)?;
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let full: std::collections::BTreeSet<String> = layer_types
+        .and_then(|v| v.as_array())
+        .ok_or_else(unsupported)?
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.as_str() == Some("full_attention"))
+        .map(|(i, _)| i.to_string())
+        .collect();
+    let mut dims = std::collections::BTreeSet::new();
+    for set in layers.values() {
+        let set = set.as_object().filter(|s| s.len() == 1).ok_or_else(unsupported)?;
+        dims.insert(set.get("head_dim").and_then(|v| v.as_u64()).ok_or_else(unsupported)?);
+    }
+    if dims.len() != 1 || layers.len() != full.len() || !layers.keys().all(|k| full.contains(k)) {
+        return Err(unsupported());
+    }
+    Ok(dims.first().map(|d| *d as usize))
 }
 
 #[cfg(test)]

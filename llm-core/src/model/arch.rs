@@ -139,7 +139,7 @@ const MISSING: &[(&[&str], &str)] = &[
     (&["bloom", "mpt", "refact", "jais", "baichuan"], "ALiBi position bias"),
     (&["olmo"], "norms without weights and clamped QKV"),
     (&["deepseek2", "deepseek_v2", "deepseek_v3", "deepseek_v32", "glm-dsa", "mistral4"], "multi-head latent attention"),
-    (&["llama4", "llama4_text"], "chunked attention with rotation-free layers"),
+    (&["llama4", "llama4_text"], "Q/K norms without weights and chunked attention"),
     (&["gemma3n", "gemma3n_text"], "AltUp and LAuReL blocks"),
     (&["glm4moe", "glm4_moe", "dots1", "bailingmoe", "bailingmoe2", "minimax-m2", "minimax_m2"], "its expert router"),
     (&["phimoe", "flex_olmo"], "its expert block"),
@@ -147,7 +147,7 @@ const MISSING: &[(&[&str], &str)] = &[
     (&["gpt-oss", "gpt_oss"], "its MLP and expert format"),
     (&["dream", "llada", "llada-moe", "rnd1"], "text diffusion"),
     (&["bert", "modern-bert", "nomic-bert", "nomic-bert-moe", "neo-bert", "jina-bert-v2", "jina-bert-v3", "eurobert", "gemma-embedding", "llama-embed", "t5encoder"], "an encoder, which generates no text"),
-    (&["granitehybrid", "falcon-h1", "jamba", "mamba", "mamba2", "rwkv6", "rwkv7", "lfm2", "plamo2", "kimi-linear", "qwen3next", "nemotron_h_moe"], "its recurrent layers"),
+    (&["granitehybrid", "falcon-h1", "jamba", "mamba", "mamba2", "rwkv6", "rwkv7", "lfm2", "plamo2", "kimi-linear", "qwen3next", "nemotron_h_moe"], "its mix of attention with recurrent or convolution layers"),
 ];
 
 fn unsupported(kind: &str, name: &str) -> anyhow::Error {
