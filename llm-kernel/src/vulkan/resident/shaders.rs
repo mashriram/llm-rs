@@ -152,11 +152,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 }
 "#;
 
-/// Causal (optionally windowed) GQA attention over the paged f16 cache.
+/// Causal (optionally windowed) GQA attention over the paged f16 cache; with
+/// `cap` > 0 a score `s` becomes `cap * tanh(s / cap)`.
 /// Workgroup (head, token); keys in tiles of 64 with an online softmax.
 /// Each thread owns output dims `li + 64r` (head dim <= 256).
 pub const ATTENTION: &str = r#"
-struct P { rows: u32, nh: u32, nkv: u32, hd: u32, scale: f32, window: u32, bs: u32, mb: u32, off_pos: u32, off_seq: u32, off_tab: u32, _pad0: u32 }
+struct P { rows: u32, nh: u32, nkv: u32, hd: u32, scale: f32, window: u32, bs: u32, mb: u32, off_pos: u32, off_seq: u32, off_tab: u32, cap: f32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> md: array<u32>;
 @group(0) @binding(2) var<storage, read> q: array<f32>;
@@ -207,6 +208,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
                 d += kv.x * qs[2u * i] + kv.y * qs[2u * i + 1u];
             }
             s = d * p.scale;
+            // Clamped: some drivers overflow inside tanh.
+            if (p.cap > 0.0) { s = p.cap * tanh(clamp(s / p.cap, -20.0, 20.0)); }
         }
         sc[li] = s;
         slots[li] = slot;

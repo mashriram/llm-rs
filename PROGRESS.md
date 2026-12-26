@@ -1,5 +1,20 @@
 # Progress
 
+## Capped attention scores in the Vulkan program, 2026-12-26
+
+- The whole-step Vulkan program ignored `attn_logit_softcapping`. No model was
+  wrong because of it: Gemma-2 scales its embeddings, which has no Vulkan kernel
+  yet, so it runs op by op, where the cap is applied. The program has it now too.
+- The reference models were narrower than a Vulkan block and ran on the CPU in
+  a Vulkan build. Two wider ones (`llama_wide`, `gemma2_softcap_wide`) run on the
+  device; CI runs all of them on software Vulkan.
+- 24 tiny families match transformers on Vulkan to 1.4e-3 (weights and KV cache
+  are F16 there).
+- Seen once, not reproduced in 160 more loads: the NVIDIA driver lost the device
+  while a model was loading (Xid 32); the load failed with an error.
+
+Next: branch `aten-coverage`.
+
 ## v2026.12.26: the full audit's fixes, 2026-12-26
 
 Four audits (sampling and scheduling, page and tools, tensor parallelism and

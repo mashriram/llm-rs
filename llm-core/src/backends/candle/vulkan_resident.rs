@@ -177,6 +177,7 @@ impl Compiler<'_> {
                     head_dim,
                     scale,
                     window: meta.get_sliding_window_len(l),
+                    softcap: self.be.attn_softcap,
                 });
             }
             Operator::GatedActivation { gate, up, act, output } => {
