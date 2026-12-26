@@ -102,6 +102,43 @@ class Tests(unittest.TestCase):
         (info,) = described(lambda h, p: attention(h, lambda s, t: s.masked_fill(~stored[:t, :t], -1e9)))
         self.assertEqual(info["window"], 200)
 
+    def test_masks_computed_from_the_tokens(self):
+        """What picks its keys by content; `see(scores)` is the model's mask."""
+        def exported(see):
+            def mix(h, p):
+                t = h.shape[1]
+                past = p[:, None] <= p[:, :, None]
+                q = h.view(1, t, 4, 4).transpose(1, 2)
+                scores = (h @ h.transpose(1, 2)).masked_fill(~past, float("-inf"))
+                return F.scaled_dot_product_attention(q, q, q, attn_mask=(past & see(scores, h))[:, None]).transpose(1, 2).reshape(1, t, 16)
+
+            dims = {"input_ids": {1: torch.export.Dim.DYNAMIC}, "position_ids": {1: torch.export.Dim.DYNAMIC}}
+            ep = torch.export.export(Tiny(mix).eval(), (torch.tensor([[1, 2, 3, 4]]), torch.arange(4)[None]), dynamic_shapes=dims, strict=False)
+            ep = ep.run_decompositions({k: v for k, v in torch.export.default_decompositions().items() if "scaled_dot" not in str(k)})
+            length = next(str(n.meta["val"].shape[1]) for n in ep.graph.nodes if n.name == ep.graph_signature.user_inputs[0])
+            said = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(said):
+                    found = x.classify_attention(ep, LONGEST, length)
+                    x.check_tokens_stay_apart(ep, found, x.absolute_positions(ep, length), length, {})
+                    return next(iter(found.values()))
+            except SystemExit:
+                raise SystemExit(said.getvalue()) from None
+
+        def best(scores, h):
+            at = scores.topk(torch.sym_min(5, scores.shape[-1]), -1).indices
+            return torch.zeros_like(scores, dtype=torch.bool).scatter(-1, at, True)
+
+        mask = exported(best)["tokens"]
+        self.assertEqual((len(mask.queries), len(mask.keys), mask.is_bool), (1, 1, True))
+        self.assertEqual({c.kind[0] for c in mask.causal.values()}, {None})
+        self.assertNotIn("tokens", exported(lambda s, h: s < 1e30))
+        # A key's place depends on tokens after the query.
+        for later in (lambda s, h: h.mean(1, keepdim=True) @ h.transpose(1, 2) > 0, lambda s, h: h.cumsum(1) @ h.flip(1).transpose(1, 2) > 0):
+            with self.assertRaises(SystemExit) as e:
+                exported(later)
+            self.assertRegex(str(e.exception), "mask or bias other than|relates tokens to each other")
+
     def test_other_scores_are_refused(self):
         why = "mask or bias other than"
         distance = lambda t: (torch.arange(t)[None] - torch.arange(t)[:, None]).float()

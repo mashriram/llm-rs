@@ -59,6 +59,7 @@ def lower_exported_program(
     positions: dict | None = None,
     folded: dict | None = None,
     products: dict | None = None,
+    token_masks: dict | None = None,
 ):
     """Lower a decomposed `torch.export.ExportedProgram` to IR ops.
 
@@ -68,12 +69,14 @@ def lower_exported_program(
     exists in the model's `.safetensors` files are referenced directly with
     zero weight duplication. `attention` ([`classify_attention`]) and
     `positions` ([`absolute_positions`]) describe nodes by name; only what the
-    outputs need is written.
+    outputs need is written. What a [`_TokenMask`] computes goes into
+    `token_masks`, by the name of its attention.
     """
     import torch
 
     attention, positions, folded = attention or {}, positions or {}, folded or {}
     products = products or {}
+    token_masks = {} if token_masks is None else token_masks
 
     sig = ep.graph_signature
     state = dict(ep.state_dict)
@@ -193,13 +196,50 @@ def lower_exported_program(
     val_shape = lambda node: node.meta["val"].shape
     emit = lambda t, args, out, **kw: ops.append({"op": "Aten", "target": t, "args": args, "kwargs": kw, "outputs": [out]})
 
+    def lower_token_mask(mask):
+        """Its steps as ops, where SYM_KEY_LEN is the number of keys."""
+        steps, local = [], {}
+
+        def arg(a, target):
+            if isinstance(a, torch.fx.Node) and a.name in local:
+                return {"kind": "Act", "v": local[a.name]}
+            if isinstance(a, torch.fx.Node) and refs[a.name][0] == "act" and a.name not in own:
+                _fail(f"{OTHER_MASK} ({a.name} is outside of it)")
+            return conv(a, target=target)
+
+        own = {n.name for n, _ in (*mask.queries, *mask.keys)}
+        for n, args in mask.steps:
+            if n.target is operator.getitem:
+                local[n.name] = f"{local[args[0].name]}.{args[1]}"
+                continue
+            size = [SYM_SEQ_LEN if d == "q" else SYM_KEY_LEN if d == "k" else s for d, s in zip(mask.where.get(n.name, []), val_shape(n) if hasattr(n.meta["val"], "shape") else ())]
+            if args is None:
+                c = mask.causal[n.name]
+                kwargs = {"on": conv(c.on), "off": conv(c.off), **({c.kind[0]: conv(c.kind[1])} if c.kind[0] else {})}
+                steps.append({"op": "Aten", "target": "llm.causal_mask.default", "args": [conv(size)], "kwargs": kwargs, "outputs": [n.name]})
+            else:
+                target, val = str(n.target), n.meta["val"]
+                outs = [f"{n.name}.{i}" for i in range(len(val))] if isinstance(val, (tuple, list)) else [n.name]
+                steps.append({"op": "Aten", "target": target, "args": [arg(a, target) for a in args],
+                              "kwargs": {k: arg(v, target) for k, v in n.kwargs.items()}, "outputs": outs})
+            local[n.name] = n.name
+        axes = lambda side: [axis for _, axis in side]
+        return {"ops": steps, "output": local[mask.mask.name], "bool": mask.is_bool, "query_axes": axes(mask.queries), "key_axes": axes(mask.keys)}
+
     def emit_attention(qkv, info, key_heads, value_dim, out):
         """The runtime's heads have one size. Zeros after the smaller of q/k
         and v change neither the scores nor what is read of the output."""
-        dim = info["head_dim"]
+        dim, info = info["head_dim"], dict(info)
+        if (mask := info.pop("tokens", None)) is not None:
+            info["token_mask"] = out
+            token_masks[out] = lower_token_mask(mask)
+            sides = {"mask_queries": mask.queries, "mask_keys": mask.keys}
+            keep = {k: {"kind": "Acts", "v": [conv(n) for n, _ in side]} for k, side in sides.items()}
+        else:
+            keep = {}
         sdpa, act = "aten.scaled_dot_product_attention.default", lambda n: {"kind": "Act", "v": n}
         if value_dim == dim:
-            emit(sdpa, qkv, out, **{k: conv(x) for k, x in info.items()})
+            emit(sdpa, qkv, out, **{k: conv(x) for k, x in info.items()}, **keep)
             return
         size = max(dim, value_dim)
         wide = []
@@ -209,7 +249,7 @@ def lower_exported_program(
                 arg = act(f"{out}.{name}")
             wide.append(arg)
         info = {"scale": dim**-0.5, **info, "head_dim": size, "kv_heads": int(key_heads)}
-        emit(sdpa, wide, out + ".wide", **{k: conv(x) for k, x in info.items()})
+        emit(sdpa, wide, out + ".wide", **{k: conv(x) for k, x in info.items()}, **keep)
         emit("aten.slice.Tensor", [act(out + ".wide"), conv(3), conv(0), conv(int(value_dim))], out)
 
     def noop_slice(node):
@@ -245,7 +285,7 @@ def lower_exported_program(
                 weights[name] = folded[node.name].contiguous().clone()
                 refs[node.name] = ("weight", name)
                 continue
-            if target == "aten.slice.Tensor" and noop_slice(node):
+            if target == "aten.slice.Tensor" and node.name not in positions and noop_slice(node):
                 refs[node.name] = refs[node.args[0].name]
                 continue
             if node.name in positions:
@@ -367,9 +407,19 @@ def _live_nodes(graph, attention, positions, folded=(), products=None) -> set:
             todo += products[n.name]
         elif n.name in attention:
             todo += [a for a in n.args[:3] if isinstance(a, torch.fx.Node)]
+            if "tokens" in attention[n.name]:
+                todo += attention[n.name]["tokens"].outside()
         else:
             todo += n.all_input_nodes
     return live
+
+
+def _other_tokens(ep, length):
+    """A text of tokens that mostly differ, all of which the model knows."""
+    import torch
+
+    tables = [n.args[0].meta["val"].shape[0] for n in ep.graph.nodes if str(n.target) == "aten.embedding.default"]
+    return torch.arange(length)[None] * 7 % (min([92, *tables]) - 3) + 3
 
 
 class _Evaluate:
@@ -384,7 +434,7 @@ class _Evaluate:
         # An id that no literal of the graph (a padding id, say) equals.
         token = next(i for i in range(3, 1000) if i not in self.literals)
         users = list(sig.user_inputs)
-        tokens = torch.full((1, length), token) if not mixed else torch.arange(length)[None] * 7 % 89 + 3
+        tokens = torch.full((1, length), token) if not mixed else _other_tokens(ep, length)
         self.env = {users[0]: tokens, users[1]: torch.arange(length)[None]}
         names = {**sig.inputs_to_parameters, **sig.inputs_to_buffers, **(sig.inputs_to_lifted_tensor_constants or {})}
         self.stored = {k: ep.state_dict[v] if v in ep.state_dict else ep.constants[v] for k, v in names.items()}
@@ -570,6 +620,243 @@ def _literal_window(ep, node, longest, allowed, stop=lambda n: False):
     return None
 
 
+SYM_KEY_LEN = -1000002
+
+
+class _Causal:
+    """Stands in a token mask for a plain one: `on` where a token is seen."""
+
+    def __init__(self, kind, on, off):
+        self.kind, self.on, self.off = kind, on, off
+
+    def matrix(self, queries, keys, shape, dtype):
+        import torch
+
+        m = torch.where(_kind_mask(self.kind, keys)[keys - queries:], self.on, self.off).to(dtype)
+        return m.expand(shape)
+
+
+class _TokenMask:
+    """A mask (or bias) that the model computes from the tokens, as sparse
+    attention does that picks its keys by their content.
+
+    The trace computes it for all queries and keys of one text. The runtime
+    has few queries and many keys, whose part it keeps from step to step. So
+    each dimension as long as the text is named after what it counts,
+    backwards from the mask, whose last two are the queries and the keys.
+    `queries` and `keys` are the values with one such dimension that the
+    computation starts from, with its place; `steps` the rest."""
+
+    SAME = """abs neg relu relu_ sigmoid tanh exp log sqrt rsqrt pow silu gelu softplus clamp clamp_min clamp_max add sub mul div
+        maximum minimum where masked_fill eq ne lt le gt ge logical_and logical_or logical_not bitwise_and bitwise_or bitwise_not
+        _to_copy to clone alias detach expand contiguous slice softmax _softmax cumsum isfinite nan_to_num""".split()
+
+    def __init__(self, ep, mask, sym, longest):
+        import torch
+
+        self.sym, self.mask = sym, mask
+        user = set(ep.graph_signature.user_inputs)
+        square, after, tokens = set(), set(), {ep.graph_signature.user_inputs[0]}
+        # Earlier attentions give a value per token, whatever they did.
+        earlier = lambda n: "scaled_dot_product" in str(n.target)
+        inside = {n.name for n in _ancestors(mask, stop=earlier)}
+        nodes = [n for n in ep.graph.nodes if n.name in inside]
+        for n in nodes:
+            if n.name in user:
+                continue
+            if earlier(n):
+                tokens.add(n.name)
+                continue
+            of_size = any(k in str(n.target) for k in ("sym_size", "_like", "new_"))
+            if not of_size and any(i.name in tokens for i in n.all_input_nodes):
+                tokens.add(n.name)
+            if sum(self.long(d) for d in self.shape(n)) > 1:
+                square.add(n.name)
+            if n.name in square or any(i.name in after for i in n.all_input_nodes):
+                after.add(n.name)
+        region = [n for n in nodes if n.name in after and n.name in tokens]
+        # From sizes and constants alone, inside the region.
+        fresh = [n for n in nodes if n.name in after and n.name not in tokens]
+        self.names = {n.name for n in region}
+        self.causal, self.steps, self.queries, self.keys, self.where = {}, [], [], [], {}
+        size = len(self.shape(mask))
+        if mask.name not in self.names or size < 2 or not all(self.long(d) for d in self.shape(mask)[-2:]):
+            raise ValueError("not a matrix of queries and keys")
+        self.name(mask, [*[None] * (size - 2), "q", "k"])
+        made = []
+        for n in reversed(region):
+            made.append((n, self.step(n)))
+        used = {i.name for n in region for i in n.all_input_nodes}
+        for n in fresh:
+            if n.name not in used:
+                continue
+            if str(n.target).split(".")[1] in ("full", "new_ones", "new_zeros", "zeros", "ones", "scalar_tensor"):
+                made.append((n, self.step(n)))
+                continue
+            v = _Evaluate(ep, 9)(n)
+            v = v.reshape(-1, *v.shape[-2:])[0]
+            on, off = v[0, 0].item(), v[0, -1].item()
+            if bool((v == on).all()):
+                self.causal[n.name] = _Causal((None, 0), on, on)
+                made.append((n, None))
+                continue
+            seen = lambda e, _, n=n, on=on: _allowed(e(n) == on)
+            kind = _window_of(ep, n, longest, seen) if on != off and self.where.get(n.name, [])[-2:] == ["q", "k"] else None
+            if kind is None:
+                raise ValueError(f"{n.name} is no causal mask")
+            self.causal[n.name] = _Causal(kind, on, off)
+            made.append((n, None))
+        order = {n.name: i for i, n in enumerate(nodes)}
+        self.steps = sorted(made, key=lambda x: order[x[0].name])
+        self.is_bool = mask.meta["val"].dtype == torch.bool
+        inputs = {n.name for n, _ in (*self.queries, *self.keys)}
+        if of_text := [n.name for n in self.outside() if n.name in tokens and n.name not in inputs and self.shape(n)]:
+            raise ValueError(f"{of_text[0]} is of the whole text")
+
+    def long(self, d):
+        return str(d) == self.sym
+
+    def shape(self, n):
+        v = n.meta.get("val")
+        return tuple(v.shape) if hasattr(v, "shape") else ()
+
+    def name(self, n, dims):
+        """Notes what the dimensions `dims` of `n` count."""
+        dims = [d if self.long(s) else None for d, s in zip(dims, self.shape(n))]
+        missing = [i for i, s in enumerate(self.shape(n)) if self.long(s) and dims[i] is None]
+        if missing and len(missing) == 1 and len({d for d in dims if d}) == 1:
+            dims[missing[0]] = "k" if "q" in dims else "q"
+        elif missing:
+            raise ValueError(f"what {n.name} counts is not clear")
+        if n.name in self.names or n.name in self.where or dims.count(None) < len(dims) - 1:
+            if self.where.setdefault(n.name, dims) != dims:
+                raise ValueError(f"{n.name} is used for queries and for keys")
+        elif any(dims):
+            side = self.queries if "q" in dims else self.keys
+            entry = (n, dims.index("q" if "q" in dims else "k"))
+            if entry not in side:
+                side.append(entry)
+
+    def step(self, n):
+        """The arguments of `n` with its sizes named; names its inputs."""
+        import torch
+
+        target = str(n.target)
+        op = target.split(".")[1] if "." in target else target
+        out = self.where.get(n.name) or [None] * len(self.shape(n))
+        tensors = [a for a in n.args if isinstance(a, torch.fx.Node) and (self.shape(a) or isinstance(a.meta.get("val"), (tuple, list)))]
+        first = self.shape(tensors[0]) if tensors else ()
+        right = lambda a: ([None] * len(self.shape(a)) + out)[len(out):] if len(self.shape(a)) <= len(out) else None
+        dim = lambda i, rank: n.args[i] % rank
+        if n.target is operator.getitem:
+            src = n.args[0]
+            self.where[src.name] = out
+            return n.args
+        if op in ("full", "new_ones", "new_zeros", "zeros", "ones", "scalar_tensor"):
+            pass
+        elif op in self.SAME:
+            for a in tensors:
+                self.name(a, right(a))
+        elif op == "unsqueeze":
+            d = dim(1, len(out))
+            self.name(tensors[0], out[:d] + out[d + 1:])
+        elif op in ("squeeze", "select"):
+            ds = n.args[1] if isinstance(n.args[1], (list, tuple)) else [n.args[1]]
+            gone, rest = {d % len(first) for d in ds}, iter(out)
+            self.name(tensors[0], [None if i in gone else next(rest) for i in range(len(first))])
+        elif op == "permute":
+            back = [None] * len(out)
+            for i, d in enumerate(n.args[1]):
+                back[d] = out[i]
+            self.name(tensors[0], back)
+        elif op == "transpose":
+            a, b = dim(1, len(out)), dim(2, len(out))
+            back = list(out)
+            back[a], back[b] = out[b], out[a]
+            self.name(tensors[0], back)
+        elif op in ("view", "_unsafe_view", "reshape"):
+            names = iter([d for d in out if d])
+            if sum(map(self.long, first)) != sum(d is not None for d in out):
+                raise ValueError(f"{target} of {n.name}")
+            self.name(tensors[0], [next(names) if self.long(s) else None for s in first])
+        elif op in ("bmm", "matmul"):
+            a, b = tensors
+            if self.long(self.shape(a)[-1]):
+                raise ValueError(f"{target} sums over the text")
+            many = lambda t: right(t)[:-2]
+            self.name(a, [*many(a), out[-2], None])
+            self.name(b, [*many(b), None, out[-1]])
+        elif op in ("topk", "sort"):
+            d = (n.args[2] if op == "topk" and len(n.args) > 2 else n.args[1] if op == "sort" and len(n.args) > 1 else -1) % len(first)
+            self.name(tensors[0], [None if i == d else x for i, x in enumerate(out)])
+        elif op == "scatter":
+            d = dim(1, len(out))
+            self.name(n.args[0], out)
+            for a in tensors[1:]:
+                self.name(a, [None if i == d else x for i, x in enumerate(out)])
+        else:
+            raise ValueError(f"{target} in a mask")
+
+        def sized(a, place=None):
+            v = a.meta.get("val") if isinstance(a, torch.fx.Node) else a
+            if isinstance(a, (list, tuple)):
+                return [sized(x, i) for i, x in enumerate(a)]
+            if not isinstance(v, torch.SymInt):
+                return a
+            if self.long(v) and place is not None and out[place]:
+                return SYM_SEQ_LEN if out[place] == "q" else SYM_KEY_LEN
+            most = [int(x) for x in v.node.expr.args if x.is_Integer]
+            if op == "topk" and v.node.expr.func.__name__ == "Min" and len(v.node.expr.args) == 2 and most:
+                return most[0]
+            raise ValueError(f"the size {v} in {target}")
+
+        return [sized(a) for a in n.args]
+
+    def outside(self):
+        """Nodes that the main graph has to compute for it."""
+        import torch
+
+        own = {n.name for n, _ in self.steps}
+        nodes = [i for n, args in self.steps if args is not None for i in torch.utils._pytree.tree_leaves((args, dict(n.kwargs)))]
+        return [i for i in nodes if isinstance(i, torch.fx.Node) and i.name not in own]
+
+    def check(self, ep, length=40, queries=5):
+        """Fails unless the last queries alone, with all keys, give the
+        same as in the whole text, and no query sees a later key."""
+        import torch
+
+        whole = _Evaluate(ep, length, mixed=True)
+        want = whole(self.mask)
+        lead = want.shape[:-2]
+        later = torch.ones(length, length, dtype=torch.bool).triu(1)
+        hidden = ~want if self.is_bool else want < -1e9
+        if not bool(hidden[..., later].all()):
+            raise ValueError("tokens see later ones")
+        env = {}
+        for n in self.outside():
+            env[n.name] = whole(n)
+        for n, axis in self.queries:
+            env[n.name] = env[n.name].narrow(axis, length - queries, queries)
+        both = {n.name for n, _ in self.queries} & {n.name for n, _ in self.keys}
+        if both:
+            raise ValueError(f"{both} is used for queries and for keys")
+        for n, args in self.steps:
+            shape = [queries if d == "q" else length if d == "k" else s for d, s in zip(self.where.get(n.name, []), self.shape(n))]
+            if args is None:
+                env[n.name] = self.causal[n.name].matrix(queries, length, shape, n.meta["val"].dtype)
+                continue
+            real = lambda x: env[x.name] if isinstance(x, torch.fx.Node) else {SYM_SEQ_LEN: queries, SYM_KEY_LEN: length}.get(x, x) if type(x) is int else x
+            leaf = lambda x: isinstance(x, torch.fx.Node)
+            args = torch.utils._pytree.tree_map(real, list(args), is_leaf=leaf)
+            if ".topk." in str(n.target):
+                args[1] = min(args[1], args[0].shape[args[2] if len(args) > 2 else -1])
+            env[n.name] = n.target(*args, **torch.utils._pytree.tree_map(real, dict(n.kwargs), is_leaf=leaf))
+        got, want = env[self.mask.name], want[..., length - queries:, :]
+        same = torch.equal(got, want) if self.is_bool else torch.allclose(got.expand(*lead, queries, length), want, atol=1e-5)
+        if not same:
+            raise ValueError("it is not a function of each query and key")
+
+
 OTHER_MASK = "the model's attention uses a mask or bias other than causal or sliding-window attention, which is not supported"
 
 
@@ -652,7 +939,7 @@ def written_out_attention(ep, sym_seq_name, longest) -> dict:
     return out
 
 
-def classify_attention(ep, longest) -> dict:
+def classify_attention(ep, longest, sym_seq_name) -> dict:
     """For each attention of the graph, by node name, what the runtime needs
     instead of a mask of one fixed text: `is_causal`, `head_dim`, `scale` and
     the `window` of a sliding one. Fails for every other kind of mask."""
@@ -673,10 +960,15 @@ def classify_attention(ep, longest) -> dict:
             kind = (None, 0)
         else:
             if mask.name not in masks:
-                masks[mask.name] = _window_of(ep, mask, longest, lambda evaluate, _: _allowed(evaluate(mask)))
+                kind = _window_of(ep, mask, longest, lambda evaluate, _: _allowed(evaluate(mask)))
+                if kind is None:
+                    try:
+                        kind = "tokens", _TokenMask(ep, mask, sym_seq_name, longest)
+                        kind[1].check(ep)
+                    except Exception as e:  # an op that it does not know, too
+                        _fail(f"{OTHER_MASK} ({type(e).__name__ + ': ' if not isinstance(e, ValueError) else ''}{e})")
+                masks[mask.name] = kind
             kind = masks[mask.name]
-            if kind is None:
-                _fail(OTHER_MASK)
         info = {"is_causal": True, "head_dim": int(q[3]), "kv_heads": _kv_heads(a["key"])}
         if a.get("scale") is not None:
             info["scale"] = float(a["scale"])
@@ -734,7 +1026,7 @@ def check_tokens_stay_apart(ep, attention, positions, sym_seq_name, products) ->
     known = lambda n: n.name in attention or str(n.target).startswith(("llm.causal_conv1d", "llm.gated_delta_rule", "llm.linear_recurrence"))
     ids, _ = ep.graph_signature.user_inputs
     size = next(n for n in ep.graph.nodes if n.name == ids).meta["val"]
-    tokens = (torch.arange(length) * 7 + 3)[None].to(size.dtype)
+    tokens = _other_tokens(ep, length).to(size.dtype)
     nodes = [n for n in ep.graph.nodes if n.op == "call_function" and n.name in live]
 
     def run(tokens, held):
@@ -748,7 +1040,7 @@ def check_tokens_stay_apart(ep, attention, positions, sym_seq_name, products) ->
     held = {n.name: before[n.name] for n in nodes if known(n) or n.name in positions}
     for at in (0, 7, 16, length - 1):
         changed = tokens.clone()
-        changed[0, at] += 1
+        changed[0, at] -= 1
         after = run(changed, held)
         for n in nodes:
             v = n.meta.get("val")
@@ -1473,7 +1765,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         if str(sym) == sym_seq_name and (r.lower > 2 or r.upper < longest):
             _fail(f"the model computes differently for texts outside {r.lower}..{r.upper} tokens")
 
-    attention = classify_attention(ep, longest)
+    attention = classify_attention(ep, longest, sym_seq_name)
     if any(calls):
         if len(calls) != len(attention):
             _fail(f"the trace has {len(attention)} attentions but the model ran {len(calls)}")
@@ -1487,6 +1779,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     positions = absolute_positions(ep, sym_seq_name)
     check_tokens_stay_apart(ep, attention, positions, sym_seq_name, products)
 
+    token_masks = {}
     ops, outputs, extra_consts = lower_exported_program(
         ep,
         ["input_ids", "position_ids"],
@@ -1498,6 +1791,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         positions=positions,
         folded=constant_nodes(ep),
         products=products,
+        token_masks=token_masks,
     )
     if len(outputs) != 1:
         _fail(f"expected 1 logits output, got {outputs}")
@@ -1539,6 +1833,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             "vocab_size": config.get("vocab_size", 0),
             "config": config,
             "checkpoint": checkpoint_fingerprint(model_dir),
+            **({"token_masks": token_masks} if token_masks else {}),
             "check": {
                 "tokens": check_ids[0].tolist(),
                 "ids": picked,
