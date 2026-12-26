@@ -46,6 +46,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Core, kernel and scheduler tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -j 2
+      - name: Vulkan kernels and whole-step programs on lavapipe (software Vulkan)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mesa-vulkan-drivers
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          LLM_REQUIRE_VULKAN=1 cargo test -p llm-kernel --features vulkan --lib vulkan -j 2 -- --nocapture
+          LLM_REQUIRE_VULKAN=1 cargo test -p llm-kernel --features vulkan --test resident_tests -j 2 -- --nocapture
+          set -o pipefail
+          LLM_FORCE_VULKAN=1 cargo test -p llm-core --features vulkan --test reference_tests -j 2 -- --nocapture --test-threads=1 | tee vk.log
+          grep -q "whole-step device execution" vk.log
       # A fixed Python: the runner's own can be newer than the pinned torch supports.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
