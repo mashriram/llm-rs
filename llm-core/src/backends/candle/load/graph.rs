@@ -30,7 +30,7 @@ impl CandleBackend {
             self.qmatmul_cache.lock().extend(packed_qmatmuls);
         }
         // Check for a declarative Graph IR sidecar (`graph.ir.json`) exported from
-        // HF/PyTorch/ONNX, or automatically export via `scripts/export_aten_ir.py text`
+        // HF/PyTorch/ONNX, or automatically export with Python and PyTorch
         // when `LLM_USE_ATEN_IR=1` or when native `scan_tensors` does not recognize a
         // novel HF architecture. Any ATen `causal_lm` graph is fused into our native
         // `PagedAttention` + `MatMul` + `Embed` ops with zero per-model Rust code.
@@ -42,35 +42,24 @@ impl CandleBackend {
         );
 
         let try_auto_export_aten = |model_dir: &Path| -> Result<()> {
-            let script = Path::new("scripts/export_aten_ir.py");
-            if !script.exists() {
-                return Err(anyhow!(
-                    "cannot auto-export HF ATen IR: {} not found; run `python scripts/export_aten_ir.py text --model {}`",
-                    script.display(),
-                    model_dir.display()
-                ));
-            }
-            let python = if Path::new(".venv/bin/python").exists() {
-                ".venv/bin/python"
-            } else {
-                "python3"
-            };
-            println!(
-                "  [aten-ir] exporting universal HF graph via `{python} scripts/export_aten_ir.py text --model {}`...",
-                model_dir.display()
-            );
-            let status = std::process::Command::new(python)
-                .arg(script)
-                .arg("text")
-                .arg("--model")
+            // Part of this program, so that it runs from any folder and never
+            // executes a file that happens to lie in the current one.
+            const EXPORTER: &str = include_str!("../../../../../scripts/export_aten_ir.py");
+            const RUN: &str = "import sys; sys.path = [p for p in sys.path if p]; exec(sys.stdin.read())";
+            let python = if cfg!(windows) { "python" } else { "python3" };
+            println!("  [aten-ir] exporting the graph of {} with {python}...", model_dir.display());
+            let needs = format!("needs `{python}` on the PATH with the packages torch, transformers and safetensors");
+            let mut child = std::process::Command::new(python)
+                .args(["-c", RUN, "text", "--model"])
                 .arg(model_dir)
-                .status()
-                .map_err(|e| anyhow!("failed to spawn {python} for ATen IR export: {e}"))?;
-            if !status.success() {
-                return Err(anyhow!(
-                    "ATen IR export failed (exit status: {status}) for {}",
-                    model_dir.display()
-                ));
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| anyhow!("exporting the graph of a Hugging Face model {needs}: {e}"))?;
+            // An error here means that it ended early; its status says so too.
+            let sent = child.stdin.take().map(|mut pipe| std::io::Write::write_all(&mut pipe, EXPORTER.as_bytes()));
+            let status = child.wait()?;
+            if !status.success() || !matches!(sent, Some(Ok(()))) {
+                return Err(anyhow!("exporting the graph of {} failed ({status}); it {needs}", model_dir.display()));
             }
             Ok(())
         };

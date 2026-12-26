@@ -38,7 +38,7 @@ impl CandleBackend {
         // invasively wrapping every match arm; this still answers Phase 1.1's
         // question ("what fraction of a step is kernel time vs everything
         // else") without changing any actual execution logic.
-        let profile_step = std::env::var("LLM_PROFILE_STEP").is_ok();
+        let profile_step = crate::profile::env_flag("LLM_PROFILE_STEP");
         let profile_t_entry = Instant::now();
         let mut profile_stage_times: HashMap<&'static str, Duration> = HashMap::new();
         if batch.seq_ids.is_empty() {

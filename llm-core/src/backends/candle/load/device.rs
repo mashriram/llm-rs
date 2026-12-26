@@ -52,7 +52,7 @@ impl CandleBackend {
         // "no silent fallback to a different backend" rule. Setting
         // LLM_ALLOW_CPU_FALLBACK=1 opts into the old silent-downgrade behavior,
         // loudly logged, for environments that would rather run slow than not run.
-        let allow_cpu_fallback = std::env::var("LLM_ALLOW_CPU_FALLBACK").is_ok();
+        let allow_cpu_fallback = crate::profile::env_flag("LLM_ALLOW_CPU_FALLBACK");
         let dev = match target_backend {
             crate::profile::BackendChoice::Cuda => {
                 match crate::backends::cuda_graph::open_cuda(self.cuda_device_id) {
