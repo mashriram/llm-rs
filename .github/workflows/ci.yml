@@ -45,6 +45,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Core, kernel and scheduler tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -j 2
+      - name: Families of models, native and traced, against transformers
+        run: |
+          python3 -m venv ir && . ir/bin/activate
+          pip install -q "torch==2.14.*" "transformers==5.24.1" safetensors --extra-index-url https://download.pytorch.org/whl/cpu
+          cargo build -p llm-cli --bin llm -j 2
+          python scripts/aten_coverage.py --llm target/debug/llm --tokenizer llm-cli/tests/fixtures/tokenizer.json \
+            --out families --device cpu --seconds 300 --all-ok \
+            llama qwen3 gemma2 gemma3_text phi3 mixtral gpt2 falcon gpt_oss deepseek_v3 qwen3_5_moe glm4_moe lfm2 mamba2 nemotron_h
 
   test-macos-metal:
     name: Metal Build + Tests (Apple Silicon)
@@ -60,6 +68,14 @@ jobs:
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
       - name: Fused Metal kernels vs CPU reference
         run: cargo test -p llm-kernel --features metal --lib fused_ -j 2 -- --nocapture && cargo test -p llm-kernel --features metal --lib ssm_conv -j 2 -- --nocapture
+      - name: Families of models, native and traced, against transformers
+        run: |
+          python3 -m venv ir && . ir/bin/activate
+          pip install -q "torch==2.14.*" "transformers==5.24.1" safetensors
+          cargo build -p llm-cli --bin llm --features metal -j 2
+          python scripts/aten_coverage.py --llm target/debug/llm --tokenizer llm-cli/tests/fixtures/tokenizer.json \
+            --out families --device metal --seconds 300 --all-ok \
+            llama qwen3 gemma2 gemma3_text phi3 mixtral gpt2 falcon gpt_oss deepseek_v3 qwen3_5_moe glm4_moe lfm2 mamba2 nemotron_h
 
   test-windows:
     name: Workspace Tests (Windows)

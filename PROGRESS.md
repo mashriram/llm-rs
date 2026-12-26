@@ -10,8 +10,9 @@
   device; CI runs all of them on software Vulkan.
 - 24 tiny families match transformers on Vulkan to 1.4e-3 (weights and KV cache
   are F16 there).
-- Seen once, not reproduced in 160 more loads: the NVIDIA driver lost the device
-  while a model was loading (Xid 32); the load failed with an error.
+- The NVIDIA driver lost the device once while a model was loading (Xid 32); the
+  load failed with an error. The machine's power was cutting in and out at the
+  time; 160 more loads were fine.
 
 Next: branch `aten-coverage`.
 

@@ -11,7 +11,7 @@ the greedy continuation with transformers' own plain ("eager") formulation.
 
 ends with a table (also in results.json) of: ok, wrong, refused (by the exporter
 or the engine, with the reason), untested (transformers itself cannot build or
-run the tiny one). `wrong` must be empty. `--device cuda` runs in F32, so that
+run the tiny one). `wrong` must be empty. `--device cuda` and `metal` run in F32, so that
 rounding is not taken for wrong math; `--device vulkan` computes in F16, has a
 wider limit, and notes whether the whole step ran on the device, single
 operations did, or weights stayed on the CPU. `--traced` skips native graphs.
@@ -37,6 +37,7 @@ HERE = Path(__file__).resolve().parent
 DEVICES = {
     "cpu": {"LLM_FORCE_CPU": "1"},
     "cuda": {"LLM_FORCE_CUDA": "1", "LLM_ACT_DTYPE": "f32", "LLM_MATMUL_DTYPE": "f32"},
+    "metal": {"LLM_ACT_DTYPE": "f32", "LLM_MATMUL_DTYPE": "f32"},
     "vulkan": {"LLM_FORCE_VULKAN": "1"},
 }
 # What the engine says of how it uses a Vulkan device, the slowest first.
@@ -212,6 +213,8 @@ def generate(d, args, **env):
     if not (prompt and new) or p.returncode != 0:
         lines = [line for line in text.splitlines() if "rror" in line or "panick" in line]
         return " ".join(lines[-1:]).replace(str(d), d.name)[-400:] or text[-200:]
+    if args.device in ("cuda", "metal") and "GiB on device" not in text:
+        return f"did not run on {args.device}"
     logits = load_file(dump).get("logits") if dump.exists() else None
     path = next((name for said, name in VULKAN_PATHS.items() if said in text), "unknown") if args.device == "vulkan" else args.device
     return json.loads(prompt.group(1)), json.loads(new.group(1)), logits, path
@@ -312,6 +315,7 @@ def main():
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--seconds", type=int, default=100, help="limit for each step of one family")
     ap.add_argument("--device", choices=list(DEVICES), default="cpu", help="a GPU gets one worker")
+    ap.add_argument("--all-ok", action="store_true", help="fail unless every family is ok (for a list of families known to be)")
     ap.add_argument("--traced", action="store_true", help="trace also the families that have a native graph")
     ap.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     ap.add_argument("kinds", nargs="*", help="model types (default: all)")
@@ -335,7 +339,8 @@ def main():
                 print("  not wholly on the device: " + (", ".join(f"{r['kind']} ({r['device']})" for r in of if r["device"] != "whole step") or "none"))
             print("  " + " ".join(r["kind"] for r in of) if result == "ok" else "\n".join(f"  {r['kind']}: {r['why'][:160]}" for r in of))
         print(f"\nat most {sum(max([r['mb'] for r in rows if r['worker'] == i] or [0]) for i in range(args.workers))} MB on disk at a time")
-        return 1 if any(r["result"] == "wrong" for r in rows) else 0
+        bad = [r for r in rows if r["result"] == "wrong" or (args.all_ok and r["result"] != "ok")]
+        return 1 if bad or any(w.returncode for w in workers) else 0
 
     warnings.filterwarnings("ignore")
     sys.dont_write_bytecode = True
