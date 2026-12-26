@@ -85,6 +85,19 @@ impl CandleBackend {
                 scores
             };
 
+            let scores = match la.chunk {
+                None => scores,
+                Some(c) => {
+                    // A window has cut the history: places are not what they were.
+                    anyhow::ensure!(la.window_len.is_none(), "attention with both a window and chunks is not supported");
+                    let mask: Vec<f32> = (seq_len_before..total_seq_len)
+                        .flat_map(|q| (0..total_seq_len).map(move |k| if k / c == q / c { 0.0 } else { f32::NEG_INFINITY }))
+                        .collect();
+                    let mask = Tensor::from_vec(mask, (1, this_seq_len, total_seq_len), dev)?;
+                    scores.broadcast_add(&mask.to_dtype(scores.dtype())?)?
+                }
+            };
+
             let scores = match la.sinks {
                 [] => scores,
                 sinks => {

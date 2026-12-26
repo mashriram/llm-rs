@@ -91,6 +91,10 @@ class Tests(unittest.TestCase):
         self.assertTrue(torch.allclose(torch.tensor(alibi["slopes"]), slopes, atol=1e-4))
         (sliding,) = described(lambda h, p: attention(h, lambda s, t: causal(s, t, 100)))
         self.assertEqual(sliding["window"], 100)
+        part = lambda t: torch.arange(t) // 100
+        chunk = lambda s, t: causal(s, t).masked_fill(part(t)[None] != part(t)[:, None], -1e30)
+        (chunked,) = described(lambda h, p: attention(h, chunk))
+        self.assertEqual((chunked["chunk"], "window" in chunked), (100, False))
 
     def test_a_window_inside_a_stored_mask(self):
         n = torch.arange(LONGEST)
@@ -101,6 +105,9 @@ class Tests(unittest.TestCase):
     def test_other_scores_are_refused(self):
         why = "mask or bias other than"
         distance = lambda t: (torch.arange(t)[None] - torch.arange(t)[:, None]).float()
+        # Sees the 30 tokens it scores highest: causal in short texts only.
+        best = lambda s, t: s.masked_fill(causal(s, t) < causal(s, t).topk(min(30, t), -1).values[..., -1:], -1e30)
+        self.refused(lambda h, p: attention(h, lambda s, t: causal(best(s, t), t)), why)
         self.refused(lambda h, p: attention(h, lambda s, t: s), why)  # sees later tokens
         self.refused(lambda h, p: attention(h, lambda s, t: causal(s - distance(t) ** 2 / 100, t)), why)
         self.refused(lambda h, p: attention(h, lambda s, t: causal(torch.tanh(s), t)), why)

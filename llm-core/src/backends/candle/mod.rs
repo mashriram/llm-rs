@@ -254,8 +254,8 @@ impl Drop for CandleBackend {
 }
 
 impl CandleBackend {
-    /// Whether an attention has a softcap, sinks or slopes, which only the
-    /// formulation in tensor operations computes.
+    /// Whether an attention has scores that only the formulation in tensor
+    /// operations computes.
     fn has_special_scores(&self, meta: &ModelMeta) -> bool {
         self.attn_softcap.is_some() || meta.has_special_scores()
     }

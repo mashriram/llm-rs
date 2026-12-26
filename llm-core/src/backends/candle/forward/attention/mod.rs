@@ -32,6 +32,8 @@ pub(super) struct LayerAttn<'a> {
     pub sinks: &'a [f32],
     /// Per head, what a score gains per token of distance (ALiBi).
     pub slopes: &'a [f32],
+    /// Tokens see only those since the last multiple of it.
+    pub chunk: Option<usize>,
 }
 
 impl CandleBackend {
@@ -136,6 +138,7 @@ impl CandleBackend {
             softcap: traced.map_or(self.attn_softcap, |a| a.softcap),
             sinks: traced.map_or(&[], |a| &a.sinks),
             slopes: traced.map_or(&[], |a| &a.slopes),
+            chunk: traced.and_then(|a| a.chunk),
         };
         let new_kv = new_kv.as_ref().map(|(k, v)| (k, v));
 
@@ -175,7 +178,7 @@ impl CandleBackend {
                 softmax_scale: la.softmax_scale,
                 window_len: la.window_len,
             };
-            if la.softcap.is_some() || !la.sinks.is_empty() || !la.slopes.is_empty() {
+            if la.softcap.is_some() || !la.sinks.is_empty() || !la.slopes.is_empty() || la.chunk.is_some() {
                 self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
             } else if let Some(flash_out) = flash_paged::try_run(self.kv_config.dtype, &dev, &flash_args)? {
                 flash_out.reshape((seq_len, n_heads * head_dim))?

@@ -191,6 +191,26 @@ def lower_exported_program(
         _fail(f"unsupported argument {a!r} ({type(a).__name__})")
 
     val_shape = lambda node: node.meta["val"].shape
+    emit = lambda t, args, out, **kw: ops.append({"op": "Aten", "target": t, "args": args, "kwargs": kw, "outputs": [out]})
+
+    def emit_attention(qkv, info, key_heads, value_dim, out):
+        """The runtime's heads have one size. Zeros after the smaller of q/k
+        and v change neither the scores nor what is read of the output."""
+        dim = info["head_dim"]
+        sdpa, act = "aten.scaled_dot_product_attention.default", lambda n: {"kind": "Act", "v": n}
+        if value_dim == dim:
+            emit(sdpa, qkv, out, **{k: conv(x) for k, x in info.items()})
+            return
+        size = max(dim, value_dim)
+        wide = []
+        for arg, d, name in zip(qkv, (dim, dim, value_dim), ("wide_q", "wide_k", "wide_v")):
+            if d < size:
+                emit("aten.constant_pad_nd.default", [arg, conv([0, size - d]), conv(0.0)], f"{out}.{name}")
+                arg = act(f"{out}.{name}")
+            wide.append(arg)
+        info = {"scale": dim**-0.5, **info, "head_dim": size, "kv_heads": int(key_heads)}
+        emit(sdpa, wide, out + ".wide", **{k: conv(x) for k, x in info.items()})
+        emit("aten.slice.Tensor", [act(out + ".wide"), conv(3), conv(0), conv(int(value_dim))], out)
 
     def noop_slice(node):
         start, end, step = [*node.args[2:], *(None, None, None)][:3]
@@ -242,7 +262,6 @@ def lower_exported_program(
                 continue
             if node.name in products:
                 # q, k^T and v are `[..., tokens, dim]`; attention is `[1, heads, tokens, dim]`.
-                emit = lambda t, args, out, **kw: ops.append({"op": "Aten", "target": t, "args": args, "kwargs": kw, "outputs": [out]})
                 info, heads = attention[node.name], attention[node.name]["kv_heads"]
                 q, kt, v = products[node.name]
                 view = "aten.view.default"
@@ -250,14 +269,13 @@ def lower_exported_program(
                 emit(view, [conv(kt), conv([1, heads, info["head_dim"], kt.meta["val"].shape[-1]])], node.name + ".kt")
                 emit("aten.permute.default", [{"kind": "Act", "v": node.name + ".kt"}, conv([0, 1, 3, 2])], node.name + ".k")
                 emit(view, [conv(v), conv([1, heads, *v.meta["val"].shape[-2:]])], node.name + ".v")
-                emit("aten.scaled_dot_product_attention.default", [{"kind": "Act", "v": f"{node.name}.{x}"} for x in ("q", "k", "v")],
-                     node.name + ".y", **{k: conv(x) for k, x in info.items()})
+                emit_attention([{"kind": "Act", "v": f"{node.name}.{x}"} for x in ("q", "k", "v")], info, heads, v.meta["val"].shape[-1], node.name + ".y")
                 emit(view, [{"kind": "Act", "v": node.name + ".y"}, conv(list(val_shape(node)))], node.name)
                 refs[node.name] = ("act", node.name)
                 continue
             if node.name in attention:
-                ops.append({"op": "Aten", "target": target, "args": [conv(a) for a in node.args[:3]],
-                            "kwargs": {k: conv(v) for k, v in attention[node.name].items()}, "outputs": [node.name]})
+                _, k, v = node.args[:3]
+                emit_attention([conv(a) for a in node.args[:3]], attention[node.name], k.meta["val"].shape[1], v.meta["val"].shape[-1], node.name)
                 refs[node.name] = ("act", node.name)
                 continue
             # Assertion / guard ops with no tensor users (e.g. torch._assert_scalar,
@@ -357,7 +375,8 @@ def _live_nodes(graph, attention, positions, folded=(), products=None) -> set:
 class _Evaluate:
     """Values of single nodes of an exported program for a text of `length`."""
 
-    def __init__(self, ep, length, literals=None):
+    def __init__(self, ep, length, literals=None, mixed=False):
+        """`mixed` gives a text of different tokens instead of one repeated."""
         import torch
 
         self.literals = literals or {}
@@ -365,7 +384,8 @@ class _Evaluate:
         # An id that no literal of the graph (a padding id, say) equals.
         token = next(i for i in range(3, 1000) if i not in self.literals)
         users = list(sig.user_inputs)
-        self.env = {users[0]: torch.full((1, length), token), users[1]: torch.arange(length)[None]}
+        tokens = torch.full((1, length), token) if not mixed else torch.arange(length)[None] * 7 % 89 + 3
+        self.env = {users[0]: tokens, users[1]: torch.arange(length)[None]}
         names = {**sig.inputs_to_parameters, **sig.inputs_to_buffers, **(sig.inputs_to_lifted_tensor_constants or {})}
         self.stored = {k: ep.state_dict[v] if v in ep.state_dict else ep.constants[v] for k, v in names.items()}
 
@@ -391,7 +411,9 @@ class _Evaluate:
                 args = torch.utils._pytree.tree_map(resolve, args, is_leaf=lambda x: isinstance(x, torch.fx.Node))
                 kwargs = torch.utils._pytree.tree_map(resolve, dict(n.kwargs), is_leaf=lambda x: isinstance(x, torch.fx.Node))
                 with torch.no_grad():
-                    self.env[n.name] = n.target(*args, **kwargs)
+                    v = n.target(*args, **kwargs)
+                # Memory with nothing in it yet would differ between runs.
+                self.env[n.name] = torch.zeros_like(v) if "empty" in str(n.target) else v
             todo.pop()
         return self.env[node.name]
 
@@ -439,8 +461,9 @@ def _allowed(mask):
 
 
 def _window(allowed):
-    """How many tokens up to its own one each query sees: 0 for all, None when
-    the mask is not of that kind."""
+    """What of the tokens up to its own one each query sees: `(None, 0)` for
+    all, `("window", w)` for the last w, `("chunk", c)` for those since the
+    last multiple of c, None when the mask is of no such kind."""
     import torch
 
     n = allowed.shape[-1]
@@ -448,9 +471,13 @@ def _window(allowed):
     if allowed.shape != full.shape:
         return None
     if torch.equal(allowed, full):
-        return 0
+        return None, 0
     w = int(allowed[-1].sum())
-    return w if torch.equal(allowed, full.triu(1 - w)) else None
+    if torch.equal(allowed, full.triu(1 - w)):
+        return "window", w
+    c = int((~allowed[:, 0]).int().argmax())
+    at = torch.arange(n) // max(c, 1)
+    return ("chunk", c) if c and torch.equal(allowed, full & (at[None] == at[:, None])) else None
 
 
 def _kv_heads(key) -> int:
@@ -468,8 +495,30 @@ def _kv_heads(key) -> int:
     return int(n.meta["val"].shape[1])
 
 
+def _kind_mask(kind, n):
+    """The mask that [`_window`] names so."""
+    import torch
+
+    seen, at = torch.ones(n, n, dtype=torch.bool).tril(), torch.arange(n)
+    if kind[0] == "window":
+        return seen.triu(1 - kind[1])
+    return seen & (at[None] // kind[1] == at[:, None] // kind[1]) if kind[0] == "chunk" else seen
+
+
 def _window_of(ep, node, longest, allowed, stop=lambda n: False):
-    """The window of the mask that `node` holds, as [`_window`] has it.
+    """[`_literal_window`], unless the mask turns out to depend on the tokens."""
+    import torch
+
+    kind = _literal_window(ep, node, longest, allowed, stop)
+    for n in {57, min(longest, 1024)} if kind else ():
+        m = allowed(_Evaluate(ep, n, mixed=True), n)
+        if m is None or not torch.equal(m, _kind_mask(kind, n)):
+            return None
+    return kind
+
+
+def _literal_window(ep, node, longest, allowed, stop=lambda n: False):
+    """The kind of the mask that `node` holds, as [`_window`] has it.
     `allowed(evaluate, length)` gives the mask as a boolean matrix; what is
     before the nodes to `stop` at has no part in it."""
     import torch
@@ -491,8 +540,8 @@ def _window_of(ep, node, longest, allowed, stop=lambda n: False):
     def at_full_length():
         if longest > min([4096, *(d for t in stored for d in t.shape[-2:])]):
             return None
-        m = allowed(_Evaluate(ep, longest), longest)
-        return None if m is None else _window(m)
+        kinds = {None if m is None else _window(m) for mixed in (False, True) for m in [allowed(_Evaluate(ep, longest, mixed=mixed), longest)]}
+        return kinds.pop() if len(kinds) == 1 else None
 
     if stored:  # a window inside a stored mask shows at full length only
         return at_full_length()
@@ -509,14 +558,15 @@ def _window_of(ep, node, longest, allowed, stop=lambda n: False):
         except RuntimeError:  # sizes of the model take part
             return at_full_length()
         found.append((None if m is None else _window(m), small))
-    (w, small), (w2, small2) = found
-    if w is None or w2 is None:
+    (one, small), (two, small2) = found
+    if one is None or two is None or one[0] != two[0]:
         return None
+    (kind, w), (_, w2) = one, two
     if w == w2:
-        return w
+        return one
     for x in large:
         if w - small[x] == w2 - small2[x] and abs(w - small[x]) <= 1:
-            return x + w - small[x]
+            return kind, x + w - small[x]
     return None
 
 
@@ -577,15 +627,14 @@ def written_out_attention(ep, sym_seq_name, longest) -> dict:
             m = bias > bias.amax(-1, keepdim=True) - 5e3
             return m[0] if bool((m == m[0]).all()) else None
 
-        window = _window_of(ep, soft.args[0], longest, allowed, is_product)
-        if window is None:
+        kind = _window_of(ep, soft.args[0], longest, allowed, is_product)
+        if kind is None:
             _fail(OTHER_MASK)
         length = min(longest, 512)
         x = torch.randn(heads, length, length, generator=torch.Generator().manual_seed(0)) * 5
         bias = scores(_Evaluate(ep, length), length, torch.zeros_like(x))
         change = scores(_Evaluate(ep, length), length, x) - bias
-        seen = torch.ones(length, length, dtype=torch.bool).tril()
-        seen = seen.triu(1 - window) if window else seen
+        seen = _kind_mask(kind, length)
         scale = float((change * x)[:, seen].double().sum() / (x * x)[:, seen].double().sum())
         distance = torch.arange(length)[None] - torch.arange(length)[:, None]
         # Softmax ignores what a whole row has in common.
@@ -595,8 +644,8 @@ def written_out_attention(ep, sym_seq_name, longest) -> dict:
         if scale <= 0 or not fits(change, scale * x) or not fits(bias, slopes[:, None, None] * distance):
             _fail(OTHER_MASK)
         info = {"is_causal": True, "head_dim": int(dim), "kv_heads": heads, "scale": scale}
-        if window:
-            info["window"] = window
+        if kind[0]:
+            info[kind[0]] = kind[1]
         if bool((slopes != 0).any()):
             info["slopes"] = slopes.tolist()
         out[last.name] = (info, (q, kt, v))
@@ -621,18 +670,18 @@ def classify_attention(ep, longest) -> dict:
         if mask is None:
             if not a.get("is_causal"):
                 _fail("the model's tokens attend to later ones: only causal decoders are supported")
-            window = 0
+            kind = (None, 0)
         else:
             if mask.name not in masks:
                 masks[mask.name] = _window_of(ep, mask, longest, lambda evaluate, _: _allowed(evaluate(mask)))
-            window = masks[mask.name]
-            if window is None:
+            kind = masks[mask.name]
+            if kind is None:
                 _fail(OTHER_MASK)
         info = {"is_causal": True, "head_dim": int(q[3]), "kv_heads": _kv_heads(a["key"])}
         if a.get("scale") is not None:
             info["scale"] = float(a["scale"])
-        if window:
-            info["window"] = window
+        if kind[0]:
+            info[kind[0]] = kind[1]
         out[n.name] = info
     return out
 

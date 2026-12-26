@@ -473,8 +473,8 @@ fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_d
         Some(AtenArg::Floats(s)) => Ok(s.iter().map(|&x| x as f32).collect()),
         Some(other) => Err(anyhow!("traced attention: {name} = {other:?}")),
     };
-    const KNOWN: [&str; 11] =
-        ["is_causal", "head_dim", "kv_heads", "window", "scale", "softcap", "sinks", "slopes", "attn_mask", "dropout_p", "enable_gqa"];
+    const KNOWN: [&str; 12] =
+        ["is_causal", "head_dim", "kv_heads", "window", "scale", "softcap", "sinks", "slopes", "chunk", "attn_mask", "dropout_p", "enable_gqa"];
     if let Some(name) = kwargs.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         bail!("traced attention: this version does not know its option {name}");
     }
@@ -482,6 +482,7 @@ fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_d
         head_dim: size("head_dim")?.unwrap_or(head_dim),
         n_kv_heads: size("kv_heads")?.unwrap_or(0),
         window: size("window")?,
+        chunk: size("chunk")?,
         scale: match kwargs.get("scale") {
             None | Some(AtenArg::None) => None,
             Some(AtenArg::Float(s)) => Some(*s as f32),
@@ -910,9 +911,13 @@ fn fuse_causal_lm_with_head_dim(
                     let head_dim = traced.head_dim as i64;
                     let k_raw = unwrap_repeat_kv(k, &orig_ops, &producer);
                     let v_raw = unwrap_repeat_kv(v, &orig_ops, &producer);
-                    if (k_raw == *k) != (v_raw == *v) {
-                        bail!("traced attention {layer_idx}: K and V have different numbers of heads");
-                    }
+                    // Only one of them repeated: keep both as they arrive, with
+                    // the head count after the repeat, as the exporter counts.
+                    let (k_raw, v_raw) = if (k_raw == *k) != (v_raw == *v) {
+                        (k.clone(), v.clone())
+                    } else {
+                        (k_raw, v_raw)
+                    };
                     stats.attention.push(traced);
 
                     let pfx = format!("__fused_pa_l{layer_idx}_{idx}");
@@ -1144,6 +1149,7 @@ mod tests {
                 ("softcap", AtenArg::Float(30.0)),
                 ("sinks", AtenArg::Floats(vec![0.25; 4])),
                 ("slopes", AtenArg::Floats(vec![0.5; 4])),
+                ("chunk", AtenArg::Int(6)),
             ],
         ));
         // Linear lm_head via permute + mm
@@ -1171,7 +1177,7 @@ mod tests {
         assert_eq!(stats.embed_fused, 1);
         assert_eq!(stats.sdpa_fused, 1);
         // What the exporter says wins over the config's head size.
-        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4], slopes: vec![0.5; 4] }]);
+        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4], slopes: vec![0.5; 4], chunk: Some(6) }]);
         assert_eq!(stats.matmul_fused, 1);
         // Causal mask op and repeat_kv ops and permute(lm_head) must be eliminated!
         assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.arange.start_step")));

@@ -155,8 +155,8 @@ impl Compiler<'_> {
                 if meta.ple_dim.is_some() {
                     return Err(anyhow!("per-layer-embedding attention (normalized values)"));
                 }
-                if self.be.has_special_scores(meta) {
-                    return Err(anyhow!("attention scores with a softcap, sinks or slopes"));
+                if meta.has_special_scores() {
+                    return Err(anyhow!("attention scores with sinks, slopes or chunks"));
                 }
                 let (q, k, v) = (self.get(q)?, self.get(k)?, self.get(v)?);
                 let head_dim = meta.get_head_dim(l);
