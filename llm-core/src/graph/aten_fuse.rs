@@ -584,7 +584,7 @@ fn fuse_causal_lm_with_head_dim(
             }
 
             // 1b. Fuse `aten.linear.default(Act(x), Weight(w), [Weight(b)])` -> `Operator::MatMul`
-            if target == "aten.linear.default" && outputs.len() == 1 {
+            if target == "aten.linear.default" && outputs.len() == 1 && matches!(args.get(2), None | Some(AtenArg::None | AtenArg::Weight(_))) {
                 if let (Some(AtenArg::Act(x)), Some(AtenArg::Weight(w))) =
                     (args.first(), args.get(1))
                 {
@@ -608,6 +608,7 @@ fn fuse_causal_lm_with_head_dim(
             if target == "aten.native_layer_norm.default"
                 && !outputs.is_empty()
                 && matches!(args.get(1), Some(AtenArg::Ints(shape)) if shape.len() == 1)
+                && args.iter().skip(2).take(2).all(|a| matches!(a, AtenArg::Weight(_) | AtenArg::None))
             {
                 if let (Some(AtenArg::Act(x)), Some(AtenArg::Float(eps))) =
                     (args.first(), args.get(4))
