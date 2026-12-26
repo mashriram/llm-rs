@@ -958,6 +958,101 @@ def _eager_logits(model, wrapper, ids, positions):
             c._attn_implementation = before[i]
 
 
+def _attention(q, k, v, mask, scale, softcap=None, sinks=None):
+    """Attention as the runtime computes it: scores go through
+    `softcap * tanh(x / softcap)`, and each head's sink is one more score,
+    whose value is zero. All F32, output `[1, T, H, D]`."""
+    import torch
+
+    repeat = q.shape[1] // k.shape[1]
+    k, v = k.repeat_interleave(repeat, dim=1).float(), v.repeat_interleave(repeat, dim=1).float()
+    scores = torch.matmul(q.float(), k.transpose(2, 3)) * scale
+    if softcap:
+        scores = torch.tanh(scores / softcap) * softcap
+    if mask is not None:
+        low = torch.finfo(scores.dtype).min
+        scores = scores.masked_fill(~mask, low) if mask.dtype == torch.bool else scores + mask
+    if sinks is not None:
+        scores = torch.cat([scores, sinks.float().view(1, -1, 1, 1).expand(1, -1, scores.shape[2], 1)], dim=-1)
+    return torch.matmul(scores.softmax(-1)[..., : k.shape[2]], v).transpose(1, 2).to(q.dtype)
+
+
+def _attention_form(fn, module, q, k, v, scaling, options) -> dict:
+    """The `softcap` and `sinks` with which [`_attention`] computes what the
+    model's own attention function does, found by trying the numbers that the
+    function is given; empty when none fit (or none are needed)."""
+    import torch
+
+    heads, tokens = q.shape[1], q.shape[2]
+    mask = torch.full((1, 1, tokens, tokens), torch.finfo(torch.float32).min).triu(1)
+    random = torch.Generator().manual_seed(0)
+    numbers = {float(x) for x in [*options.values(), *vars(module).values()] if type(x) in (int, float) and x > 0}
+    weights = [w for _, w in [*module.named_parameters(recurse=False), *module.named_buffers(recurse=False)] if w is not None and w.numel() == heads]
+    # Weak scores show a sink, strong ones a cap.
+    probes = []
+    for strength in (1.0, 25.0):
+        a, b, c = (torch.randn(t.shape, generator=random) for t in (q, k, v))
+        a = a * strength / (scaling * q.shape[3] ** 0.5)
+        probes.append((a, b, c, fn(module, a, b, c, mask, scaling=scaling, **options)[0]))
+    for sinks in [None, *weights]:
+        for cap in [None, *sorted(numbers)]:
+            if all(float((_attention(a, b, c, mask, scaling, cap, sinks) - want).abs().max()) < 1e-4 for a, b, c, want in probes):
+                return {**({"softcap": cap} if cap else {}), **({} if sinks is None else {"sinks": sinks.detach().float().reshape(-1).tolist()})}
+    return {}
+
+
+class _AttentionForms:
+    """Watches the model's attention functions: `of` has the form of each
+    attention module that needs more than scaled_dot_product_attention, and
+    `calls` those of the last run of the SDPA formulation in its order."""
+
+    def __init__(self):
+        self.of, self.calls, self.exact = {}, [], False
+
+    def watch_eager(self):
+        """Patches every modeling module's plain attention function."""
+        import torch
+
+        def watched(fn):
+            def eager_attention_forward(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
+                scaling = query.shape[-1] ** -0.5 if scaling is None else scaling
+                if id(module) not in self.of and isinstance(scaling, (int, float)):
+                    options = {k: x for k, x in kwargs.items() if type(x) in (int, float)}
+                    try:
+                        self.of[id(module)] = _attention_form(fn, module, query, key, value, float(scaling), options)
+                    except Exception as e:  # the comparison of the logits decides
+                        print(f"  note: {type(module).__name__} is not probed ({type(e).__name__}: {e})")
+                        self.of[id(module)] = {}
+                return fn(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kwargs)
+            return eager_attention_forward
+
+        for name, mod in list(sys.modules.items()):
+            fn = getattr(mod, "__dict__", {}).get("eager_attention_forward")
+            if name.startswith("transformers.models.") and callable(fn):
+                mod.eager_attention_forward = watched(fn)
+
+    def install_sdpa(self):
+        """Has the SDPA formulation leave the caps out, which go beside it."""
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+        def forward(module, query, key, value, attention_mask, dropout=0.0, scaling=None, is_causal=None, **kwargs):
+            form = self.of.get(id(module), {})
+            self.calls.append(form)
+            if form and self.exact:
+                scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+                if attention_mask is None:
+                    n = query.shape[2]
+                    attention_mask = query.new_ones((n, n), dtype=bool).tril()
+                sinks = query.new_tensor(form["sinks"]) if "sinks" in form else None
+                return _attention(query, key, value, attention_mask, scale, form.get("softcap"), sinks), None
+            kwargs = {k: x for k, x in kwargs.items() if "softcap" not in form or type(x) is not float or x != form["softcap"]}
+            return sdpa(module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs)
+
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = forward
+
+
 def export_text(model_dir: Path, out_dir: Path) -> None:
     """Export ANY Hugging Face CausalLM to universal ATen Graph IR (`graph.ir.json`).
 
@@ -1024,13 +1119,18 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     check_ids = torch.tensor([[(i * 7919 + 11) % vocab for i in range(32)]], dtype=torch.long)
     check_pos = torch.arange(32)[None]
     # What the model itself computes: the plain formulation of its attention.
+    forms = _AttentionForms()
+    forms.watch_eager()
     reference = _eager_logits(model, wrapper, check_ids, check_pos)
+    forms.install_sdpa()
 
     patched = _install_opaque_primitives(model)
     if patched:
         print(f"  opaque primitives: {', '.join(patched)}")
     with torch.no_grad(), _or_fail("the model's attention cannot run as scaled_dot_product_attention"):
+        forms.exact = True
         check_logits = wrapper(check_ids, check_pos)
+        forms.exact, calls = False, list(forms.calls)
     if reference is not None:
         off = float((check_logits - reference).abs().max()) / max(float(reference.max() - reference.min()), 1e-6)
         if not off < 0.01:
@@ -1069,6 +1169,11 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             _fail(f"the model computes differently for texts outside {r.lower}..{r.upper} tokens")
 
     attention = classify_attention(ep)
+    if any(calls):
+        if len(calls) != len(attention):
+            _fail(f"the trace has {len(attention)} attentions but the model ran {len(calls)}")
+        for info, form in zip(attention.values(), calls):
+            info.update(form)
     positions = absolute_positions(ep, sym_seq_name)
     check_tokens_stay_apart(ep, attention, positions, sym_seq_name)
 

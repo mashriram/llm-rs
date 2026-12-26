@@ -16,7 +16,7 @@ impl CandleBackend {
     /// The layer's paged pool, grown to hold this step's blocks.
     pub(super) fn paged_pool(
         &self,
-        la: &LayerAttn,
+        la: &LayerAttn<'_>,
         ps: &flash_paged::PagedStep,
         dev: &Device,
     ) -> Result<flash_paged::PagedPool> {
@@ -45,7 +45,7 @@ impl CandleBackend {
     pub(super) fn write_kv_blocks(
         &self,
         store: &mut HashMap<(usize, BlockId), BlockData>,
-        la: &LayerAttn,
+        la: &LayerAttn<'_>,
         batch: &BatchInput,
         kv_cache: &RawKvCache,
         k_new: &Tensor,
@@ -91,7 +91,7 @@ impl CandleBackend {
     }
 
     /// A zeroed block: U8 codes plus per-row scales when quantized, else compute dtype.
-    fn empty_kv_block(&self, la: &LayerAttn, dev: &Device) -> Result<BlockData> {
+    fn empty_kv_block(&self, la: &LayerAttn<'_>, dev: &Device) -> Result<BlockData> {
         let shape = (1, self.kv_config.block_size, la.n_kv_heads, la.head_dim);
         let scale_shape = (1, self.kv_config.block_size, la.n_kv_heads, 1);
         let half = || -> Result<(Tensor, Option<Tensor>)> {
@@ -143,7 +143,7 @@ impl CandleBackend {
     pub(super) fn fetch_histories(
         &self,
         store: &HashMap<(usize, BlockId), BlockData>,
-        la: &LayerAttn,
+        la: &LayerAttn<'_>,
         batch: &BatchInput,
         kv_cache: &RawKvCache,
         new_kv: Option<(&Tensor, &Tensor)>,

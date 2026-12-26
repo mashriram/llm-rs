@@ -14,7 +14,7 @@ use super::super::*;
 use super::step::{RangeState, Step};
 
 /// Per-layer attention parameters, identical for every sequence in a step.
-pub(super) struct LayerAttn {
+pub(super) struct LayerAttn<'a> {
     pub layer_idx: usize,
     /// Layer whose KV this layer reads (itself unless KV-shared).
     pub src_layer: usize,
@@ -27,6 +27,9 @@ pub(super) struct LayerAttn {
     pub head_dim: usize,
     pub window_len: Option<usize>,
     pub softmax_scale: f32,
+    pub softcap: Option<f32>,
+    /// A score per head beside those of the tokens; its value is zero.
+    pub sinks: &'a [f32],
 }
 
 impl CandleBackend {
@@ -113,6 +116,7 @@ impl CandleBackend {
             (Some((rotate(k_4d)?, v_4d)), n_kv_heads)
         };
 
+        let traced = meta.traced_attention.get(layer_idx);
         let la = LayerAttn {
             layer_idx,
             src_layer: if is_shared { meta.get_kv_source_layer(layer_idx) } else { layer_idx },
@@ -127,6 +131,8 @@ impl CandleBackend {
                 None if meta.ple_dim.is_some() => 1.0,
                 None => (1.0 / (head_dim as f64).sqrt()) as f32,
             },
+            softcap: traced.map_or(self.attn_softcap, |a| a.softcap),
+            sinks: traced.map_or(&[], |a| &a.sinks),
         };
         let new_kv = new_kv.as_ref().map(|(k, v)| (k, v));
 
@@ -166,7 +172,7 @@ impl CandleBackend {
                 softmax_scale: la.softmax_scale,
                 window_len: la.window_len,
             };
-            if self.attn_softcap.is_some() {
+            if la.softcap.is_some() || !la.sinks.is_empty() {
                 self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
             } else if let Some(flash_out) = flash_paged::try_run(self.kv_config.dtype, &dev, &flash_args)? {
                 flash_out.reshape((seq_len, n_heads * head_dim))?

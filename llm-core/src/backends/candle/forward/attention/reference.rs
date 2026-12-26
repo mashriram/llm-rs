@@ -9,7 +9,7 @@ impl CandleBackend {
     /// Attends each sequence's queries over its history; returns `(tokens, n_heads * d)`.
     pub(super) fn reference_attention(
         &self,
-        la: &LayerAttn,
+        la: &LayerAttn<'_>,
         meta: &ModelMeta,
         batch: &BatchInput,
         q_4d: &Tensor,
@@ -57,7 +57,7 @@ impl CandleBackend {
                 (scores / (la.head_dim as f64).sqrt())?
             };
 
-            let scores = match self.attn_softcap {
+            let scores = match la.softcap {
                 Some(cap) => ((scores / f64::from(cap))?.tanh()? * f64::from(cap))?,
                 None => scores,
             };
@@ -72,7 +72,16 @@ impl CandleBackend {
                 scores
             };
 
+            let scores = match la.sinks {
+                [] => scores,
+                sinks => {
+                    let sinks = Tensor::new(sinks, dev)?.to_dtype(scores.dtype())?.reshape((la.n_heads, 1, 1))?;
+                    Tensor::cat(&[scores, sinks.broadcast_as((la.n_heads, this_seq_len, 1))?.contiguous()?], 2)?
+                }
+            };
+
             let probs = candle_nn::ops::softmax(&scores, candle_core::D::Minus1)?;
+            let probs = probs.narrow(2, 0, total_seq_len)?.contiguous()?;
             // Softmax may upcast (Metal F16 -> F32); align V to it.
             let v_hist = v_hist.to_dtype(probs.dtype())?;
             let out_i = probs.matmul(&v_hist)?.transpose(0, 1)?.contiguous()?;

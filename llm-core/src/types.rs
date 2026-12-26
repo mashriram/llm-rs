@@ -257,6 +257,12 @@ pub struct TracedAttention {
     pub window: Option<usize>,
     /// Factor on the scores, unless it is `1 / sqrt(head_dim)`.
     pub scale: Option<f32>,
+    /// Scores `x` become `cap * tanh(x / cap)`.
+    #[serde(default)]
+    pub softcap: Option<f32>,
+    /// One more score for each head, whose value is zero; empty for none.
+    #[serde(default)]
+    pub sinks: Vec<f32>,
 }
 
 impl ModelMeta {
@@ -279,6 +285,12 @@ impl ModelMeta {
 
     pub fn get_attention_scale(&self, l_idx: usize) -> Option<f32> {
         self.traced_attention.get(l_idx).map_or(self.attention_scale, |a| a.scale)
+    }
+
+    /// An attention that is more than a softmax of scaled scores, which only
+    /// the formulation in tensor operations computes.
+    pub fn has_special_scores(&self) -> bool {
+        self.traced_attention.iter().any(|a| a.softcap.is_some() || !a.sinks.is_empty())
     }
 
     pub fn is_kv_shared(&self, l_idx: usize) -> bool {
