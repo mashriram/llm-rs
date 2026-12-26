@@ -30,7 +30,8 @@ jobs:
           LLM_REQUIRE_VULKAN=1 cargo test -p llm-kernel --features vulkan --lib vulkan -j 2 -- --nocapture
           LLM_REQUIRE_VULKAN=1 cargo test -p llm-kernel --features vulkan --test resident_tests -j 2 -- --nocapture
           set -o pipefail
-          cargo test -p llm-core --features vulkan --test reference_tests -j 2 -- --nocapture --test-threads=1 | tee vk.log
+          # Asked for by name: a software driver is not chosen by itself.
+          LLM_FORCE_VULKAN=1 cargo test -p llm-core --features vulkan --test reference_tests -j 2 -- --nocapture --test-threads=1 | tee vk.log
           # The wide models must have run on the device, not on the CPU.
           grep -q "whole-step device execution" vk.log
       - name: Check release CLI build
