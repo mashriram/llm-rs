@@ -123,12 +123,17 @@ struct Call<'a> {
 
 /// `t` on `device`. Nothing is copied for an empty tensor, as a GPU driver
 /// refuses that.
-fn moved(t: &Tensor, device: &Device) -> Result<Tensor> {
+pub fn moved(t: &Tensor, device: &Device) -> Result<Tensor> {
     Ok(if t.elem_count() == 0 {
         Tensor::zeros(t.dims(), t.dtype(), device)?
     } else {
         t.to_device(device)?
     })
+}
+
+/// `data` as a tensor on `device`, also when there is none of it.
+fn made<D: candle_core::WithDType>(data: Vec<D>, n: usize, device: &Device) -> Result<Tensor> {
+    moved(&Tensor::from_vec(data, n, &Device::Cpu)?, device)
 }
 
 impl<'a> Call<'a> {
@@ -433,7 +438,7 @@ fn slice(x: &Tensor, dim: usize, start: Option<i64>, end: Option<i64>, step: i64
         return Ok(x.narrow(dim, s as usize, (e - s) as usize)?);
     }
     let idx: Vec<i64> = (s..e).step_by(step as usize).collect();
-    let idx = Tensor::new(idx.as_slice(), x.device())?;
+    let idx = moved(&Tensor::new(idx.as_slice(), &Device::Cpu)?, x.device())?;
     pick(x, &idx, dim)
 }
 
@@ -463,7 +468,7 @@ fn linear_index(x: &Tensor, used: &[(usize, Tensor)]) -> Result<(Tensor, Vec<usi
         bail!("aten: {stride} rows to index are more than {}", u32::MAX);
     }
     let places: Vec<u32> = places.into_iter().map(|p| p as u32).collect();
-    Ok((Tensor::from_vec(places, n, x.device())?, shape, stride as usize))
+    Ok((made(places, n, x.device())?, shape, stride as usize))
 }
 
 /// Each row of `x` `[S, in]` through its own matrix of `weight` `[E, out, in]`
@@ -487,7 +492,7 @@ fn expert_linear(x: &Tensor, weight: &Tensor, experts: &Tensor, transposed: bool
     for (at, &r) in order.iter().enumerate() {
         back[r as usize] = at as u32;
     }
-    let sorted = pick(&x, &Tensor::from_vec(order.clone(), rows, x.device())?, 0)?;
+    let sorted = pick(&x, &made(order.clone(), rows, x.device())?, 0)?;
     let mut out = Vec::new();
     let mut at = 0;
     while at < rows {
@@ -498,7 +503,7 @@ fn expert_linear(x: &Tensor, weight: &Tensor, experts: &Tensor, transposed: bool
         out.push(sorted.narrow(0, at, len)?.matmul(&w.contiguous()?)?);
         at += len;
     }
-    Ok(Tensor::cat(&out, 0)?.index_select(&Tensor::from_vec(back, rows, x.device())?, 0)?)
+    Ok(Tensor::cat(&out, 0)?.index_select(&made(back, rows, x.device())?, 0)?)
 }
 
 /// Whether `cos` and `sin` hold one angle per token and dimension of `x`
@@ -517,7 +522,12 @@ fn rope_angle(x: &Tensor, angles: &Tensor) -> Result<Tensor> {
 }
 
 fn full(shape: &[usize], v: f64, dtype: DType, dev: &Device) -> Result<Tensor> {
-    Ok((Tensor::ones(shape, DType::F64, dev)? * v)?.to_dtype(dtype)?)
+    // The number is cast on the CPU: Metal has no F64.
+    let one = Tensor::new(v, &Device::Cpu)?.to_dtype(dtype)?;
+    if shape.contains(&0) {
+        return Ok(Tensor::zeros(shape, dtype, dev)?);
+    }
+    Ok(one.to_device(dev)?.broadcast_as(shape)?.force_contiguous()?)
 }
 
 fn as_u8(x: Tensor) -> Result<Tensor> {
@@ -721,7 +731,7 @@ where
                 single(x)
             } else {
                 let idx: Vec<u32> = (s..e).step_by(step as usize).map(|i| i as u32).collect();
-                let idx = Tensor::new(idx.as_slice(), x.device())?;
+                let idx = moved(&Tensor::new(idx.as_slice(), &Device::Cpu)?, x.device())?;
                 let mut shape = vec![1usize; x.rank()];
                 shape[dim] = idx.dim(0)?;
                 let idx_b = idx.reshape(shape)?.broadcast_as(src.shape())?.contiguous()?;
@@ -759,7 +769,7 @@ where
                 Some(V::Ts(ts)) => ts
                     .iter()
                     .map(|t| {
-                        let v = t.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?[0];
+                        let v = t.to_device(&Device::Cpu)?.to_dtype(DType::F64)?.flatten_all()?.to_vec1::<f64>()?[0];
                         Ok(v.round() as usize)
                     })
                     .collect::<Result<Vec<_>>>()?,
@@ -1184,7 +1194,7 @@ where
                 if n_keep == 0 {
                     single(full(&out_shape, 0.0, x.dtype(), x.device())?)
                 } else {
-                    let sel = Tensor::from_vec(nonzero, n_keep, x.device())?;
+                    let sel = made(nonzero, n_keep, x.device())?;
                     single(x_flat.index_select(&sel, 0)?.reshape(out_shape)?)
                 }
             } else if used.len() == 1 {
@@ -1196,7 +1206,7 @@ where
                     .into_iter()
                     .map(|v| (if v < 0 { v + dim_sz } else { v }) as u32)
                     .collect();
-                let flat = Tensor::from_vec(flat_u32, ix.elem_count(), x.device())?;
+                let flat = made(flat_u32, ix.elem_count(), x.device())?;
                 let picked = pick(&x, &flat, *d)?;
                 let mut shape: Vec<usize> = x.dims()[..*d].to_vec();
                 shape.extend_from_slice(ix.dims());
@@ -1334,7 +1344,7 @@ where
             let n = ((end - start) / step).ceil().max(0.0) as usize;
             let vals: Vec<f64> = (0..n).map(|i| start + i as f64 * step).collect();
             let dt = c.dtype("dtype").unwrap_or(if [start, end, step].iter().all(|v| v.fract() == 0.0) { DType::I64 } else { DType::F32 });
-            single(Tensor::new(vals.as_slice(), device)?.to_dtype(dt)?)
+            single(moved(&Tensor::new(vals.as_slice(), &Device::Cpu)?.to_dtype(dt)?, device)?)
         }
         "copy" => {
             let (dst, src) = (c.t(0, "self")?, c.t(1, "src")?);
@@ -1477,6 +1487,17 @@ mod tests {
         let outs: Vec<String> = (0..n_out).map(|i| format!("o{i}")).collect();
         execute(target, &args, &BTreeMap::new(), &outs, &mut map, &Device::Cpu, 1, |w| Err(anyhow!("no weight {w}")))?;
         Ok(outs.iter().map(|o| map[o].clone()).collect())
+    }
+
+    #[test]
+    fn constants_need_no_f64_and_may_be_empty() -> Result<()> {
+        let dev = Device::Cpu;
+        assert_eq!(full(&[2, 2], 1.5, DType::BF16, &dev)?.to_dtype(DType::F32)?.to_vec2::<f32>()?, [[1.5; 2]; 2]);
+        assert_eq!(full(&[], f64::NEG_INFINITY, DType::F32, &dev)?.to_scalar::<f32>()?, f32::NEG_INFINITY);
+        assert_eq!(full(&[3], (1i64 << 40) as f64, DType::I64, &dev)?.to_vec1::<i64>()?, [1 << 40; 3]);
+        assert_eq!(full(&[0, 4], 1.0, DType::F32, &dev)?.dims(), [0, 4]);
+        assert_eq!(made(Vec::<u32>::new(), 0, &dev)?.dims(), [0]);
+        Ok(())
     }
 
     #[test]
