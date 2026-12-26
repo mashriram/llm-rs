@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 
-use super::super::imp::{qparams, ResidentWeight, VulkanContext};
+use super::super::imp::{qparams, VulkanContext, WeightPiece};
+use crate::vulkan_quant::VkWeightFormat;
 use super::plan::{assign_slots, SlotPlan};
 use super::{shaders, DeviceOp, GateKind, ProgramSpec, Rows, StepInput};
 
@@ -62,7 +63,8 @@ impl Pipelines {
 enum Dispatch {
     RmsNorm { x: usize, w: String, out: usize, eps: f32, group: usize },
     AddRmsNorm { a: usize, b: usize, w: String, sum: usize, out: usize, eps: f32, group: usize },
-    MatMul { x: usize, w: ResidentWeight, out: usize },
+    /// One piece of a weight with `stride` output features in all.
+    MatMul { x: usize, w: WeightPiece, fmt: VkWeightFormat, stride: usize, k: usize, out: usize },
     Bias { bias: String, y: usize },
     Rope { x: usize, out: usize, head_dim: usize, half: usize, neox: bool, table: usize },
     KvWrite { k: usize, v: usize, layer: usize },
@@ -314,8 +316,12 @@ impl Program {
             // Doubling; existing pages are copied once per growth. The copy is
             // submitted here, not with the step: a step that fails later must
             // not leave the other sequences with empty pages.
-            let cap = pages.next_power_of_two().max(64);
             let bs = self.spec.block_size;
+            // Doubling stops at what the device can bind, so that rounding up
+            // never refuses pages that fit.
+            let words = self.kv_shapes.values().map(|(nkv, hd)| nkv * hd / 2).max().unwrap_or(1);
+            let fit = usize::try_from(limit / (bs * words * 4).max(1) as u64).unwrap_or(usize::MAX);
+            let cap = pages.next_power_of_two().max(64).min(fit).max(pages);
             let mut grown = BTreeMap::new();
             for (&layer, &(nkv, hd)) in &self.kv_shapes {
                 let words = nkv * hd / 2;
@@ -404,7 +410,7 @@ impl Program {
             Dispatch::AddRmsNorm { a, eps, group, .. } => {
                 put(&[u(self.rows(*a, d) * self.width(*a) / group), u(*group), eps.to_bits()])
             }
-            Dispatch::MatMul { x, w: wt, .. } => put(&qparams(wt.n, wt.k, self.rows(*x, d), wt.fmt)),
+            Dispatch::MatMul { x, w, fmt, stride, k, .. } => put(&qparams(w, *stride, *k, self.rows(*x, d), *fmt)),
             Dispatch::Bias { y, .. } => put(&[u(self.rows(*y, d) * self.width(*y)), u(self.width(*y))]),
             Dispatch::Rope { x, head_dim, half, neox, table, .. } => {
                 let heads = self.width(*x) / head_dim;
@@ -453,7 +459,7 @@ impl Program {
         match disp {
             Dispatch::RmsNorm { x, group, .. } => (p.rmsnorm.clone(), rows_grid(self.rows(*x, d) * self.width(*x) / group)),
             Dispatch::AddRmsNorm { a, group, .. } => (p.add_rmsnorm.clone(), rows_grid(self.rows(*a, d) * self.width(*a) / group)),
-            Dispatch::MatMul { x, w, .. } => self.vk.qmatmul_kernel(w.fmt, w.n, w.k, self.rows(*x, d)),
+            Dispatch::MatMul { x, w, fmt, k, .. } => self.vk.qmatmul_kernel(*fmt, w.n, *k, self.rows(*x, d)),
             Dispatch::Bias { y, .. } => (p.bias.clone(), elems_grid(self.rows(*y, d) * self.width(*y))),
             Dispatch::Rope { x, head_dim, .. } => {
                 (p.rope.clone(), elems_grid(self.rows(*x, d) * self.width(*x) / head_dim * (head_dim / 2)))
@@ -490,7 +496,7 @@ impl Program {
                     self.pipes.add_rmsnorm.get_bind_group_layout(0),
                     vec![params, slot(*a), slot(*b), vector(w)?, slot(*sum), slot(*out)],
                 ),
-                Dispatch::MatMul { x, w, out } => {
+                Dispatch::MatMul { x, w, out, .. } => {
                     (self.vk.qbind_layout().clone(), vec![params, w.buf.as_entire_binding(), slot(*x), slot(*out)])
                 }
                 Dispatch::Bias { bias, y } => (self.pipes.bias.get_bind_group_layout(0), vec![params, vector(bias)?, slot(*y)]),
@@ -570,7 +576,9 @@ fn lower(vk: &VulkanContext, spec: &ProgramSpec) -> Result<Vec<Dispatch>> {
                 }
                 same_rows(*x, *o)?;
                 let n_out = w.n;
-                out.push(Dispatch::MatMul { x: *x, w, out: *o });
+                for piece in w.pieces {
+                    out.push(Dispatch::MatMul { x: *x, w: piece, fmt: w.fmt, stride: n_out, k: w.k, out: *o });
+                }
                 if let Some(b) = bias {
                     if vector_len(b)? != n_out {
                         return Err(bad(format!("bias length {} != {n_out}", vector_len(b)?)));

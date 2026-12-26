@@ -230,7 +230,9 @@ pub fn shader_source(fmt: VkWeightFormat) -> String {
     };
     format!(
         r#"
-struct P {{ n: u32, k: u32, m: u32, row_bytes: u32 }}
+// This dispatch computes output columns `first..first + n` of rows `stride`
+// wide: all of them, or those of one piece of a weight too large to bind.
+struct P {{ n: u32, k: u32, m: u32, row_bytes: u32, first: u32, stride: u32, _pad0: u32, _pad1: u32 }}
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> w: array<u32>;
 @group(0) @binding(2) var<storage, read> x: array<vec4<f32>>;
@@ -315,7 +317,7 @@ fn {generic_gemv}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     if (lane < mn && r < p.n) {{
         var s = 0.0;
         for (var i = 0u; i < 32u; i++) {{ s += red[(lr * 32u + i) * GM + lane]; }}
-        y[(m0 + lane) * p.n + r] = s;
+        y[(m0 + lane) * p.stride + p.first + r] = s;
     }}
 }}
 
@@ -367,7 +369,7 @@ fn gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         if (mm >= p.m) {{ continue; }}
         for (var j = 0u; j < 4u; j++) {{
             let nn = n0 + tc * 4u + j;
-            if (nn < p.n) {{ y[mm * p.n + nn] = acc[i][j]; }}
+            if (nn < p.n) {{ y[mm * p.stride + p.first + nn] = acc[i][j]; }}
         }}
     }}
 }}
@@ -440,7 +442,7 @@ fn gemm128(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index
 fn st4(mm: u32, nn: u32, v: vec4<f32>) {{
     if (mm >= p.m) {{ return; }}
     for (var j = 0u; j < 4u; j++) {{
-        if (nn + j < p.n) {{ y[mm * p.n + nn + j] = v[j]; }}
+        if (nn + j < p.n) {{ y[mm * p.stride + p.first + nn + j] = v[j]; }}
     }}
 }}
 "#,
@@ -545,7 +547,7 @@ fn gemv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
         if (lane < mn && r < p.n) {
             var s = 0.0;
             for (var i = 0u; i < L; i++) { s += red[(lr * L + i) * GM + lane]; }
-            y[(m0 + lane) * p.n + r] = s;
+            y[(m0 + lane) * p.stride + p.first + r] = s;
         }
         workgroupBarrier();
     }

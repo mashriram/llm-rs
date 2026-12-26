@@ -140,9 +140,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     use crate::vulkan_quant::{shader_source, VkWeightFormat, GEMV_MAX_M};
     use std::collections::HashMap;
 
+    /// Consecutive rows of a weight in one buffer. A weight larger than the
+    /// device can bind at once is held as several of them.
+    #[derive(Clone)]
+    pub(crate) struct WeightPiece {
+        pub buf: wgpu::Buffer,
+        /// First output feature (row of the weight) in this piece.
+        pub first: usize,
+        pub n: usize,
+    }
+
+    /// Rows per piece so that each piece, with its spare word, binds within
+    /// `limit` bytes; `None` when not even one row does.
+    pub(crate) fn rows_per_piece(n: usize, row_bytes: usize, limit: u64) -> Option<usize> {
+        /// Largest GEMM tile: whole tiles keep pieces free of ragged edges.
+        const TILE: usize = 128;
+        let room = usize::try_from(limit / 4 * 4).unwrap_or(usize::MAX).saturating_sub(4);
+        let fit = room.checked_div(row_bytes)?;
+        match fit {
+            0 => None,
+            _ if fit >= n => Some(n),
+            _ if fit >= TILE => Some(fit / TILE * TILE),
+            _ => Some(fit),
+        }
+    }
+
     /// A weight resident in device memory in its storage format.
     struct VkWeight {
-        buf: wgpu::Buffer,
+        pieces: Vec<WeightPiece>,
         fmt: VkWeightFormat,
         n: usize,
         k: usize,
@@ -161,14 +186,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    /// Uniform parameters of the quantized matmul shaders.
-    pub(crate) fn qparams(n: usize, k: usize, m: usize, fmt: VkWeightFormat) -> [u32; 4] {
-        [n as u32, k as u32, m as u32, fmt.device_row_bytes(k) as u32]
+    /// Uniform parameters of the quantized matmul shaders for one piece of a
+    /// weight with `stride` output features in all.
+    pub(crate) fn qparams(piece: &WeightPiece, stride: usize, k: usize, m: usize, fmt: VkWeightFormat) -> [u32; 8] {
+        [piece.n as u32, k as u32, m as u32, fmt.device_row_bytes(k) as u32, piece.first as u32, stride as u32, 0, 0]
     }
 
     /// A resident weight as the device executor needs it.
     pub(crate) struct ResidentWeight {
-        pub buf: wgpu::Buffer,
+        pub pieces: Vec<WeightPiece>,
         pub fmt: VkWeightFormat,
         pub n: usize,
         pub k: usize,
@@ -193,20 +219,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     struct Scratch {
         uni: wgpu::Buffer,
+        /// Dispatches `uni` has room for.
+        uni_cap: usize,
         x: wgpu::Buffer,
         y: wgpu::Buffer,
         staging: wgpu::Buffer,
         x_cap: u64,
         y_cap: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct QParams {
-        n: u32,
-        k: u32,
-        m: u32,
-        row_bytes: u32,
     }
 
     pub struct VulkanContext {
@@ -343,6 +362,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // binding at 128 MiB, smaller than many embedding/lm_head tensors).
             let limits = adapter.limits();
             let max_binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+            // For testing on a large GPU what a small one does.
+            let max_binding = max_binding.min(env_usize("LLM_VULKAN_MAX_BINDING", usize::MAX) as u64);
             let limits_max_buffer = limits.max_buffer_size;
             let (device, queue) = run_sync(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("llm-rs-vulkan"),
@@ -418,9 +439,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         /// Upload weight `name` (`[n, k]`, rows of `fmt` blocks in `bytes`)
-        /// into a persistent device buffer. Called once at load; matmuls then
-        /// move only activations.
+        /// into persistent device memory, in as many pieces as the device's
+        /// binding limit requires. Called once at load; matmuls then move
+        /// only activations.
         pub fn upload_weight(&self, name: &str, fmt: VkWeightFormat, bytes: &[u8], n: usize, k: usize) -> Result<()> {
+            self.upload_weight_within(name, fmt, bytes, n, k, self.max_binding)
+        }
+
+        /// [`Self::upload_weight`] with pieces of at most `limit` bytes (or
+        /// the device's binding limit, if smaller).
+        pub fn upload_weight_within(&self, name: &str, fmt: VkWeightFormat, bytes: &[u8], n: usize, k: usize, limit: u64) -> Result<()> {
             let (be, _) = fmt.block();
             if n == 0 || k == 0 {
                 return Err(anyhow!("vulkan weight {name}: empty shape [{n}, {k}]"));
@@ -432,28 +460,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if bytes.len() < need {
                 return Err(anyhow!("vulkan weight {name}: {} bytes < {need} for [{n}, {k}] {fmt:?}", bytes.len()));
             }
-            let dev_need = fmt.device_row_bytes(k) * n;
-            // One spare word: unaligned shader reads load the following word.
-            let padded = (dev_need + 4).next_multiple_of(4) as u64;
-            if padded > self.max_binding {
-                return Err(anyhow!(
-                    "vulkan weight {name}: {padded} bytes exceeds the device's {} byte storage binding limit",
-                    self.max_binding
-                ));
+            let limit = limit.min(self.max_binding);
+            let (src_row, dev_row) = (fmt.row_bytes(k), fmt.device_row_bytes(k));
+            let rows = rows_per_piece(n, dev_row, limit)
+                .ok_or_else(|| anyhow!("vulkan weight {name}: one row ({dev_row} bytes) exceeds the device's {limit}-byte binding limit"))?;
+            let mut pieces = Vec::with_capacity(n.div_ceil(rows));
+            let mut total = 0u64;
+            for first in (0..n).step_by(rows) {
+                let pn = rows.min(n - first);
+                let dev_need = dev_row * pn;
+                // One spare word: unaligned shader reads load the following word.
+                let padded = (dev_need + 4).next_multiple_of(4) as u64;
+                let buf = self.new_buffer(&wgpu::BufferDescriptor {
+                    label: Some(name),
+                    size: padded,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: true,
+                })?;
+                {
+                    let mut view = buf.slice(..).get_mapped_range_mut();
+                    fmt.to_device_layout(&bytes[first * src_row..(first + pn) * src_row], &mut view[..dev_need]);
+                }
+                buf.unmap();
+                total += padded;
+                pieces.push(WeightPiece { buf, first, n: pn });
             }
-            let buf = self.new_buffer(&wgpu::BufferDescriptor {
-                label: Some(name),
-                size: padded,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: true,
-            })?;
-            {
-                let mut view = buf.slice(..).get_mapped_range_mut();
-                fmt.to_device_layout(&bytes[..need], &mut view[..dev_need]);
-            }
-            buf.unmap();
-            self.weight_bytes.fetch_add(padded, std::sync::atomic::Ordering::Relaxed);
-            self.weights.write().insert(name.to_string(), VkWeight { buf, fmt, n, k });
+            self.weight_bytes.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+            self.weights.write().insert(name.to_string(), VkWeight { pieces, fmt, n, k });
             Ok(())
         }
 
@@ -475,7 +508,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         pub(crate) fn resident_weight(&self, name: &str) -> Option<ResidentWeight> {
-            self.weights.read().get(name).map(|w| ResidentWeight { buf: w.buf.clone(), fmt: w.fmt, n: w.n, k: w.k })
+            self.weights.read().get(name).map(|w| ResidentWeight { pieces: w.pieces.clone(), fmt: w.fmt, n: w.n, k: w.k })
         }
 
         /// Pipeline and grid for a quantized matmul over `m` activation rows.
@@ -561,6 +594,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         /// per weight, one submit and one readback for all outputs.
         pub fn matmul_weights(&self, names: &[&str], x: &[f32], m: usize) -> Result<Vec<Vec<f32>>> {
             const ALIGN: u64 = 256; // >= every device's storage/uniform offset alignment
+            const QPARAM_BYTES: u64 = std::mem::size_of::<[u32; 8]>() as u64;
             if names.is_empty() || names.len() > MAX_BATCH {
                 return Err(anyhow!("vulkan matmul batch of {} weights (1..={MAX_BATCH})", names.len()));
             }
@@ -587,8 +621,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 return Err(anyhow!("vulkan matmul: {y_total} output bytes exceed the device buffer limit"));
             }
             let kernel = self.kernel_for(m);
+            // One dispatch per piece; the pieces of a weight share its output.
+            let runs: Vec<(&VkWeight, &WeightPiece, u64, u64)> =
+                plan.iter().flat_map(|&(w, off, bytes)| w.pieces.iter().map(move |p| (w, p, off, bytes))).collect();
             let mut sguard = self.scratch.lock();
-            let need_new = sguard.as_ref().is_none_or(|s| s.x_cap < x_bytes || s.y_cap < y_total);
+            let need_new = sguard.as_ref().is_none_or(|s| s.x_cap < x_bytes || s.y_cap < y_total || s.uni_cap < runs.len());
             if need_new {
                 let (old_x, old_y) = sguard.as_ref().map_or((0, 0), |s| (s.x_cap, s.y_cap));
                 // Grow by doubling, but never past what the device can allocate.
@@ -598,8 +635,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     self.new_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
                 };
                 use wgpu::BufferUsages as U;
+                let uni_cap = runs.len().max(MAX_BATCH).max(sguard.as_ref().map_or(0, |s| s.uni_cap));
                 *sguard = Some(Scratch {
-                    uni: mk("qparams", ALIGN * MAX_BATCH as u64, U::UNIFORM | U::COPY_DST)?,
+                    uni: mk("qparams", ALIGN * uni_cap as u64, U::UNIFORM | U::COPY_DST)?,
+                    uni_cap,
                     x: mk("qx", x_cap, U::STORAGE | U::COPY_DST)?,
                     y: mk("qy", y_cap, U::STORAGE | U::COPY_SRC)?,
                     staging: mk("qstaging", y_cap, U::MAP_READ | U::COPY_DST)?,
@@ -609,18 +648,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let s = sguard.as_ref().ok_or_else(|| anyhow!("vulkan scratch missing"))?;
             self.checked(|| {
-                let mut uni = vec![0u8; ALIGN as usize * plan.len()];
-                for (i, (w, _, _)) in plan.iter().enumerate() {
-                    let params = QParams { n: w.n as u32, k: w.k as u32, m: m as u32, row_bytes: w.fmt.device_row_bytes(w.k) as u32 };
+                let mut uni = vec![0u8; ALIGN as usize * runs.len()];
+                for (i, (w, piece, _, _)) in runs.iter().enumerate() {
+                    let params = qparams(piece, w.n, w.k, m, w.fmt);
                     let o = i * ALIGN as usize;
-                    uni[o..o + 16].copy_from_slice(bytemuck::bytes_of(&params));
+                    uni[o..o + QPARAM_BYTES as usize].copy_from_slice(bytemuck::bytes_of(&params));
                 }
                 self.queue.write_buffer(&s.uni, 0, &uni);
                 self.queue.write_buffer(&s.x, 0, bytemuck::cast_slice(x));
                 let mut enc = self.device.create_command_encoder(&Default::default());
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
-                    for (i, (w, y_off, y_bytes)) in plan.iter().enumerate() {
+                    for (i, (w, piece, y_off, y_bytes)) in runs.iter().enumerate() {
                         let pipe = self.qpipeline(w.fmt, kernel, w.k);
                         fn bind(buf: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
                             wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset, size: std::num::NonZeroU64::new(size) })
@@ -629,15 +668,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             label: Some("qmatmul_bg"),
                             layout: &pipe.get_bind_group_layout(0),
                             entries: &[
-                                wgpu::BindGroupEntry { binding: 0, resource: bind(&s.uni, i as u64 * ALIGN, 16) },
-                                wgpu::BindGroupEntry { binding: 1, resource: w.buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 0, resource: bind(&s.uni, i as u64 * ALIGN, QPARAM_BYTES) },
+                                wgpu::BindGroupEntry { binding: 1, resource: piece.buf.as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 2, resource: bind(&s.x, 0, x_bytes) },
                                 wgpu::BindGroupEntry { binding: 3, resource: bind(&s.y, *y_off, *y_bytes) },
                             ],
                         });
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &bg, &[]);
-                        let (gx, gy, gz) = qdispatch(kernel, w.fmt, w.n, m, w.k);
+                        let (gx, gy, gz) = qdispatch(kernel, w.fmt, piece.n, m, w.k);
                         pass.dispatch_workgroups(gx, gy, gz);
                     }
                 }
@@ -1028,6 +1067,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pieces_fit_the_binding_limit() {
+        use super::imp::rows_per_piece;
+        assert_eq!(rows_per_piece(100, 64, 1 << 20), Some(100));
+        assert_eq!(rows_per_piece(100, 64, 6404), Some(100));
+        assert_eq!(rows_per_piece(100, 64, 6403), Some(99)); // no room for the spare word
+        assert_eq!(rows_per_piece(100, 64, 63), None);
+        // Qwen3-0.6B's F16 lm_head on a device that binds 128 MiB.
+        assert_eq!(rows_per_piece(151_936, 2048, 1 << 27), Some(65_408));
+    }
+
+    /// A weight in several pieces gives exactly what it gives in one, in
+    /// every format and kernel, alone and in a batch with others.
+    #[test]
+    fn weights_in_pieces_match_whole_weights() {
+        let Ok(vk) = VulkanContext::try_new() else {
+            assert!(std::env::var_os("LLM_REQUIRE_VULKAN").is_none(), "LLM_REQUIRE_VULKAN set but no Vulkan adapter");
+            return;
+        };
+        let cpu = Device::Cpu;
+        let (n, k) = (300usize, 512usize);
+        let w = Tensor::randn(0f32, 1.0, (n, k), &cpu).unwrap();
+        for dt in [
+            GgmlDType::F16,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+        ] {
+            let fmt = VkWeightFormat::from_ggml(dt).unwrap();
+            let data = QTensor::quantize(&w, dt).unwrap();
+            let data = data.data().unwrap();
+            vk.upload_weight("whole", fmt, &data, n, k).unwrap();
+            // 128-row pieces, and 33-row ones: more pieces than a batch has weights.
+            for (name, rows) in [("tiles", 128usize), ("ragged", 33)] {
+                let limit = (rows * fmt.device_row_bytes(k) + 4).next_multiple_of(4) as u64;
+                vk.upload_weight_within(name, fmt, &data, n, k, limit).unwrap();
+                let pieces = vk.resident_weight(name).unwrap().pieces;
+                assert_eq!(pieces.len(), n.div_ceil(rows));
+                assert!(pieces.iter().all(|p| p.buf.size() <= limit));
+            }
+            for m in [1usize, 3, 8, 13, 70, 200] {
+                let x: Vec<f32> = Tensor::randn(0f32, 1.0, m * k, &cpu).unwrap().to_vec1().unwrap();
+                let got = vk.matmul_weights(&["whole", "tiles", "ragged"], &x, m).unwrap();
+                assert_eq!(got[0], got[1], "{dt:?} m={m}: 128-row pieces");
+                assert_eq!(got[0], got[2], "{dt:?} m={m}: 33-row pieces");
+            }
+        }
+    }
+
     /// Timing probe (run with --ignored --nocapture): per-call cost split.
     #[test]
     #[ignore]
@@ -1101,6 +1194,7 @@ mod tests {
             vk.clear_weights();
             vk.upload_weight("p", fmt, &q.data().unwrap(), n, k).unwrap();
             let rw = vk.resident_weight("p").unwrap();
+            assert_eq!(rw.pieces.len(), 1, "this probe times single-piece weights");
             let dev = vk.device();
             for &m in &ms {
                 let x = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1116,7 +1210,7 @@ mod tests {
                 });
                 let params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: None,
-                    contents: bytemuck::cast_slice(&imp::qparams(n, k, m, fmt)),
+                    contents: bytemuck::cast_slice(&imp::qparams(&rw.pieces[0], n, k, m, fmt)),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
                 let bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1124,7 +1218,7 @@ mod tests {
                     layout: vk.qbind_layout(),
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: rw.buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: rw.pieces[0].buf.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 2, resource: x.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 3, resource: y.as_entire_binding() },
                     ],
