@@ -442,14 +442,11 @@ impl Scheduler {
             index.insert(seq.seq_id, idx);
         }
 
-        // This step's tokens now have KV; offer newly full blocks to the cache.
+        // This step's tokens now have KV.
         for (seq_id, &(len, _)) in &chunk_state {
             let Some(&pos) = index.get(seq_id) else { continue };
             let seq = &mut self.running_queue[pos];
             seq.kv_len += len;
-            if let Some(cache) = self.prefix_cache.as_mut() {
-                register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
-            }
         }
 
         for (i, seq_id) in batch_output.seq_ids.iter().enumerate() {
@@ -488,6 +485,11 @@ impl Scheduler {
             } else {
                 batch_output.next_tokens[i]
             };
+            // A token could be drawn, so the KV before it is sound: offer its
+            // newly full blocks to other requests.
+            if let Some(cache) = self.prefix_cache.as_mut() {
+                register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
+            }
             // Append next token to history
             seq.token_history.push(next_token);
             seq.tokens_generated += 1;
@@ -585,6 +587,11 @@ impl Scheduler {
             let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
             self.backend.clear_sequence(seq_id);
         }
+    }
+
+    /// Why the backend can never answer again, if so.
+    pub fn backend_failure(&self) -> Option<String> {
+        self.backend.failure()
     }
 
     /// Abort all currently running sequences, freeing their allocated blocks.

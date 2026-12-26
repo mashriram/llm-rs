@@ -1,4 +1,4 @@
-; Windows installer (Inno Setup). Built with: iscc /DVersion=2026.12.25 packaging\windows.iss
+; Windows installer (Inno Setup). Built with: iscc /DVersion=2026.12.26 packaging\windows.iss
 [Setup]
 AppId={{7D0C3B52-5B0E-4C37-9C0C-2B1B0B0E6A11}
 AppName=llm-rs

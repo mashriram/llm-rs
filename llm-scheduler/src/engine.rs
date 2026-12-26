@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender, Receiver, TrySendError};
+use std::sync::mpsc::{self, SyncSender, Receiver, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -14,6 +14,9 @@ use crate::scheduler::{Scheduler, StepOutcome};
 
 /// Commands the engine thread has not picked up yet.
 const MAX_PENDING_COMMANDS: usize = 1024;
+
+/// How often an idle engine asks its backend whether it still works.
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Requests that may wait for their turn, unless [`ServingEngine::set_max_waiting`]
 /// says otherwise.
@@ -73,6 +76,8 @@ pub const FIRST_TOKEN_BOUNDS: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 
 #[derive(Default)]
 struct EngineMetrics {
     alive: AtomicBool,
+    /// Why the backend can never answer again.
+    failure: std::sync::OnceLock<String>,
     running_requests: AtomicUsize,
     /// Accepted requests that do not run yet.
     waiting_requests: AtomicUsize,
@@ -291,7 +296,10 @@ impl ServingEngine {
 
     fn enqueue(&self, cmd: EngineCommand) -> Result<()> {
         if !self.is_alive() {
-            return Err(anyhow!("ServingEngine background thread is not running"));
+            return Err(match self.failure() {
+                Some(why) => anyhow!("the engine has stopped: {why}"),
+                None => anyhow!("ServingEngine background thread is not running"),
+            });
         }
         self.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
         let limit = self.max_waiting.load(Ordering::Relaxed);
@@ -483,6 +491,11 @@ impl ServingEngine {
         self.metrics.alive.load(Ordering::SeqCst)
     }
 
+    /// Why the backend gave up for good, if it did.
+    pub fn failure(&self) -> Option<&str> {
+        self.metrics.failure.get().map(String::as_str)
+    }
+
     /// Live snapshot of queue depth, KV cache usage, and cumulative counters.
     pub fn metrics(&self) -> EngineMetricsSnapshot {
         EngineMetricsSnapshot {
@@ -549,9 +562,13 @@ impl ServingEngine {
             // applied after them, so none can miss its own request.
             let mut next = None;
             if scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0 {
-                match request_rx.recv() {
+                // Looks at the backend now and then: a machine of its group
+                // may go away between requests.
+                match request_rx.recv_timeout(IDLE_CHECK) {
                     Ok(cmd) => next = Some(cmd),
-                    Err(_) => break,
+                    Err(RecvTimeoutError::Timeout) if scheduler.backend_failure().is_none() => continue,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
             let cancelled = std::mem::take(&mut *metrics.cancelled());
@@ -634,6 +651,16 @@ impl ServingEngine {
                         arrived.retain(|id, _| direct_senders.contains_key(id));
                     }
                 }
+            }
+
+            if let Some(why) = scheduler.backend_failure() {
+                error!("the engine stops: {why}");
+                let _ = metrics.failure.set(why.clone());
+                metrics.alive.store(false, Ordering::SeqCst);
+                for (seq_id, tx) in direct_senders.drain() {
+                    let _ = tx.send(outcome_event(StepOutcome::Error { seq_id, message: why.clone() }));
+                }
+                break;
             }
 
             // Update live gauges

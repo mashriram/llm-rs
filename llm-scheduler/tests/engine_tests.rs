@@ -1,7 +1,7 @@
 //! The serving engine under pressure: full queues, clients that leave, and an
 //! engine thread that dies.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ const PANIC: TokenId = 13;
 struct Gated {
     gate: Arc<Mutex<()>>,
     steps: Arc<AtomicUsize>,
+    broken: Arc<AtomicBool>,
 }
 
 impl LlmBackend for Gated {
@@ -49,11 +50,18 @@ impl LlmBackend for Gated {
     fn name(&self) -> &str {
         "gated"
     }
+    fn failure(&self) -> Option<String> {
+        self.broken.load(Ordering::SeqCst).then(|| "rank 1 is gone".to_string())
+    }
 }
 
 fn engine() -> (ServingEngine, Arc<Mutex<()>>, Arc<AtomicUsize>) {
+    engine_that_breaks(Default::default())
+}
+
+fn engine_that_breaks(broken: Arc<AtomicBool>) -> (ServingEngine, Arc<Mutex<()>>, Arc<AtomicUsize>) {
     let (gate, steps) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
-    let backend = Gated { gate: Arc::clone(&gate), steps: Arc::clone(&steps) };
+    let backend = Gated { gate: Arc::clone(&gate), steps: Arc::clone(&steps), broken };
     (ServingEngine::new(Box::new(backend), 64), gate, steps)
 }
 
@@ -114,6 +122,37 @@ fn requests_nobody_reads_are_given_up() -> Result<()> {
     })?;
     assert!(engine.metrics().total_tokens_generated < 100);
     drop(kept);
+    Ok(())
+}
+
+#[test]
+fn a_backend_that_is_gone_ends_the_engine() -> Result<()> {
+    // Between requests.
+    let broken = Arc::new(AtomicBool::new(false));
+    let (idle, _, _) = engine_that_breaks(Arc::clone(&broken));
+    assert!(idle.is_alive() && idle.failure().is_none());
+    broken.store(true, Ordering::SeqCst);
+    wait_until("the idle engine notices", || !idle.is_alive())?;
+    assert_eq!(idle.failure(), Some("rank 1 is gone"));
+    let refused = idle.add_request(request(1, 1, 1)).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("rank 1 is gone"), "{refused}");
+    // With one request running and one waiting: both are told why.
+    let broken = Arc::new(AtomicBool::new(false));
+    let (busy, gate, steps) = engine_that_breaks(Arc::clone(&broken));
+    let held = gate.lock().map_err(|_| anyhow!("poisoned"))?;
+    let mut streams = vec![busy.add_request_stream(request(1, 1, 50))?];
+    wait_until("a step runs", || steps.load(Ordering::SeqCst) > 0)?;
+    streams.push(busy.add_request_stream(request(2, 1, 50))?);
+    broken.store(true, Ordering::SeqCst);
+    drop(held);
+    for rx in &mut streams {
+        let mut last = None;
+        while let Some(ev) = rx.blocking_recv() {
+            last = ev.error.or(last);
+        }
+        assert!(last.as_deref().is_none_or(|e| e.contains("rank 1 is gone")), "{last:?}");
+    }
+    wait_until("the busy engine stops", || !busy.is_alive())?;
     Ok(())
 }
 
