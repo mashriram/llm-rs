@@ -106,33 +106,10 @@ pub fn resolve_eos_token_ids(backend: &dyn LlmBackend, tokenizer: &LlmTokenizer)
     ids
 }
 
-/// Resolve the tokenizer.json path for `model_path`: look for `tokenizer.json`
-/// next to the model file (or inside the model directory). No model-specific
-/// guessing — if it isn't found, return a clear, actionable error telling the
-/// caller to pass `--tokenizer-path` explicitly (audit finding #6: this used
-/// to hardcode fallback guesses for two specific Qwen checkpoints).
+/// The file with the tokenizer of `model_path`: the `tokenizer.json` next to
+/// it, else the GGUF file itself.
 pub fn resolve_tokenizer_path(model_path: &Path) -> anyhow::Result<PathBuf> {
-    let candidate = if model_path.is_file() {
-        let parent = model_path.parent().ok_or_else(|| {
-            anyhow::anyhow!(
-                "model_path {:?} has no parent directory to look for a tokenizer in; pass --tokenizer-path explicitly",
-                model_path
-            )
-        })?;
-        parent.join("tokenizer.json")
-    } else {
-        model_path.join("tokenizer.json")
-    };
-
-    if candidate.exists() {
-        Ok(candidate)
-    } else {
-        anyhow::bail!(
-            "no tokenizer.json found at {} (next to model_path {}); pass --tokenizer-path explicitly with the path to a compatible tokenizer.json",
-            candidate.display(),
-            model_path.display()
-        )
-    }
+    llm_core::tokenizer::tokenizer_file(model_path)
 }
 
 /// Log, once at startup, which accelerator backends this binary was actually

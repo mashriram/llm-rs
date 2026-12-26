@@ -23,7 +23,7 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub prompt: Option<String>,
 
-    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    /// A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it.
     #[arg(long = "tokenizer", alias = "tokenizer-path")]
     pub tokenizer_path: Option<String>,
 
@@ -83,7 +83,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     };
     if !tokenizer_path.exists() {
         anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer explicitly with a valid path",
+            "no tokenizer at {}",
             tokenizer_path.display()
         );
     }

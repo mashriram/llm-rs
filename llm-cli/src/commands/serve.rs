@@ -27,7 +27,7 @@ pub struct ServeArgs {
     #[arg(short, long, default_value_t = 8080)]
     pub port: u16,
 
-    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    /// A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it.
     #[arg(long = "tokenizer", alias = "tokenizer-path")]
     pub tokenizer_path: Option<String>,
 
@@ -203,7 +203,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         };
         if !file.exists() {
             anyhow::bail!(
-                "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
+                "no tokenizer at {}",
                 file.display()
             );
         }

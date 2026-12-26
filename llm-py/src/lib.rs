@@ -158,25 +158,7 @@ fn resolve_tokenizer_path(model_path: &Path, tokenizer_path: Option<String>) -> 
         }
         return Ok(p);
     }
-    let dir = if model_path.is_file() {
-        model_path.parent().ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "model path {:?} has no parent directory to look for tokenizer.json in \
-                 — pass tokenizer_path=... explicitly",
-                model_path
-            ))
-        })?
-    } else {
-        model_path
-    };
-    let candidate = dir.join("tokenizer.json");
-    if !candidate.exists() {
-        return Err(PyFileNotFoundError::new_err(format!(
-            "no tokenizer.json found next to {:?} — pass tokenizer_path=... explicitly",
-            model_path
-        )));
-    }
-    Ok(candidate)
+    llm_core::tokenizer::tokenizer_file(model_path).map_err(|e| PyFileNotFoundError::new_err(format!("{e:#}; pass tokenizer_path=...")))
 }
 
 #[pymethods]

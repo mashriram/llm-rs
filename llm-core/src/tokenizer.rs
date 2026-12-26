@@ -1,14 +1,37 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tokenizers::Tokenizer;
+
+fn is_gguf(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+/// The file with the tokenizer of a model: the `tokenizer.json` in its folder,
+/// else the GGUF file itself, which holds one too.
+pub fn tokenizer_file(model: &Path) -> Result<PathBuf> {
+    let folder = if model.is_file() { model.parent().unwrap_or(Path::new("")) } else { model };
+    let json = folder.join("tokenizer.json");
+    if json.exists() {
+        Ok(json)
+    } else if model.is_file() && is_gguf(model) {
+        Ok(model.to_path_buf())
+    } else {
+        anyhow::bail!("no tokenizer.json found at {} (next to the model {}); name the model's one explicitly", json.display(), model.display())
+    }
+}
 
 pub struct LlmTokenizer {
     tokenizer: Tokenizer,
 }
 
 impl LlmTokenizer {
-    /// Load a tokenizer from a `tokenizer.json` file.
+    /// Load a tokenizer from a `tokenizer.json` file, or the one inside a GGUF file.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path = path.as_ref();
+        if is_gguf(path) {
+            let map = crate::loader::gguf_map::GgufMap::open(path)?;
+            return Self::from_bytes(&crate::loader::gguf_tokenizer::tokenizer_json(&map.content.metadata)?);
+        }
         let tokenizer = Tokenizer::from_file(path)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e))?;
         Ok(Self { tokenizer })

@@ -26,7 +26,7 @@ pub const INVALID_SEQ_ID: u64 = u64::MAX;
 #[repr(C)]
 pub struct EngineConfig {
     pub model_path: *const c_char,
-    /// Path to a `tokenizer.json` compatible with `llm_core::tokenizer::LlmTokenizer`.
+    /// Path to a `tokenizer.json`, or to a GGUF file to take the tokenizer from.
     /// May be null only if `use_dummy` is `true`.
     pub tokenizer_path: *const c_char,
     pub block_pool_size: usize,

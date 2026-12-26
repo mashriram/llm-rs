@@ -215,8 +215,13 @@ async fn download(args: PullArgs) -> Result<()> {
             println!("Downloading matching multimodal projector: {}", mmproj.filename);
             download_file(&client, &files_of(&repo), entry(&mmproj.filename)?, &flat(&mmproj.filename), &output_dir, args.force).await?;
         }
-        download_sidecars(&client, &repo, &entries, &output_dir, args.force).await?;
-        output_dir.join(flat(&text.first().context("no files")?.path))
+        let model = output_dir.join(flat(&text.first().context("no files")?.path));
+        if let Err(e) = download_sidecars(&client, &repo, &entries, &output_dir, args.force).await {
+            // The file holds a tokenizer itself.
+            llm_core::tokenizer::LlmTokenizer::from_file(&model).map_err(|inside| e.context(inside))?;
+            println!("\nUsing the tokenizer inside the model file.");
+        }
+        model
     } else {
         // Native HF safetensors repo.
         println!("\nNative HF safetensors repo ({} weight shard(s)):", safetensors_files.len());
