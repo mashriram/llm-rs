@@ -104,6 +104,19 @@ fn parse_user_input(line: &str, media: &mut MediaInputs) -> Result<String, Strin
     }
 }
 
+/// Forgets the oldest turns beyond `turns`, with their images and clips: each
+/// one left must belong to a place in the text. A turn begins with a question,
+/// so what is left does too, after the system prompt.
+fn trim(conversation: &mut Vec<ChatMessage>, media: &mut MediaInputs, turns: usize) {
+    let questions: Vec<usize> = (0..conversation.len()).filter(|&i| conversation[i].role == "user").collect();
+    let Some(&first) = questions.len().checked_sub(turns).filter(|n| *n > 0).and_then(|n| questions.get(n)) else { return };
+    let start = questions[0];
+    for m in conversation.drain(start..first) {
+        media.images.drain(..m.content.matches(IMAGE_MARKER).count().min(media.images.len()));
+        media.audio.drain(..m.content.matches(AUDIO_MARKER).count().min(media.audio.len()));
+    }
+}
+
 fn print_help() {
     println!("\n  Commands:");
     println!("    /clear        - Clear conversation history");
@@ -343,24 +356,8 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             conversation.push(ChatMessage { role: "assistant".to_string(), content: assistant_response.clone() });
         }
 
-        // Trim conversation to avoid exceeding context length
-        // Keep system prompt + last N turns
-        let max_turns = 20;
-        let start_idx = if conversation.len() > max_turns * 2 + 1 {
-            let sys_offset = if conversation.first().map(|m| m.role == "system").unwrap_or(false) { 1 } else { 0 };
-            conversation.len() - max_turns * 2 - sys_offset
-        } else {
-            0
-        };
-        if start_idx > 0 {
-            let sys = if conversation[0].role == "system" { Some(conversation[0].clone()) } else { None };
-            conversation = conversation[start_idx..].to_vec();
-            if let Some(s) = sys {
-                if conversation.first().map(|m| m.role != "system").unwrap_or(true) {
-                    conversation.insert(0, s);
-                }
-            }
-        }
+        // Room for the next question.
+        trim(&mut conversation, &mut conv_media, 20);
     }
 
     Ok(())
@@ -369,6 +366,22 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_turns_go_with_their_files() {
+        let say = |role: &str, content: String| ChatMessage { role: role.into(), content };
+        let file = |name: &str| MediaSource::Path(name.into());
+        let mut c = vec![say("system", "s".into())];
+        for i in 0..4 {
+            c.extend([say("user", if i % 2 == 0 { format!("{IMAGE_MARKER}\n{i}") } else { i.to_string() }), say("assistant", "a".into())]);
+        }
+        let mut m = MediaInputs { images: vec![file("0"), file("2")], audio: vec![] };
+        trim(&mut c, &mut m, 4);
+        assert_eq!((c.len(), m.images.len()), (9, 2));
+        trim(&mut c, &mut m, 2);
+        assert_eq!(c.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["system", "user", "assistant", "user", "assistant"]);
+        assert!(c[1].content.ends_with('2') && matches!(&m.images[..], [MediaSource::Path(p)] if p.ends_with("2")));
+    }
 
     #[test]
     fn files_of_a_line_are_attached_in_order() -> std::io::Result<()> {
