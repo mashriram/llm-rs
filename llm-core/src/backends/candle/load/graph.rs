@@ -134,7 +134,7 @@ impl CandleBackend {
                     .with_context(|| format!("the graph traced from this model's own code ({}) cannot run", ir_file.display()))?;
             }
             let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref)?;
-            traced = Some(stats.attention);
+            traced = Some((stats.attention, stats.token_masks));
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
                     "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} SSM primitives, {} RoPE, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
@@ -168,8 +168,10 @@ impl CandleBackend {
             tracing::info!("Compute graph built: {} operators", g.ops.len());
             (g, None)
         };
-        if let Some(attention) = traced {
+        self.token_masks.clear();
+        if let Some((attention, token_masks)) = traced {
             meta.follow_trace(attention);
+            self.token_masks = token_masks;
         }
         if let Some(plan) = &self.tp_plan {
             let weight_len = |name: &str| -> Option<usize> {

@@ -14,6 +14,7 @@ impl CandleBackend {
         batch: &BatchInput,
         q_4d: &Tensor,
         per_seq_hist: &[SeqHistory],
+        token_masks: Option<&[Tensor]>,
         dev: &Device,
     ) -> Result<Tensor> {
         let n_rep = la.n_heads / la.n_kv_heads;
@@ -83,6 +84,14 @@ impl CandleBackend {
                 scores.broadcast_add(&mask)?
             } else {
                 scores
+            };
+
+            let scores = match token_masks.and_then(|m| m.get(i)) {
+                None => scores,
+                Some(bias) => {
+                    anyhow::ensure!(la.window_len.is_none(), "attention with both a window and a mask computed from the tokens is not supported");
+                    scores.broadcast_add(&bias.to_dtype(scores.dtype())?)?
+                }
             };
 
             let scores = match la.chunk {
