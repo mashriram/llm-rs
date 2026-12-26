@@ -124,7 +124,7 @@ impl CandleBackend {
                             weights_map.insert(k, w);
                         }
                         None => {
-                            weights_map.insert(k, v.to_device(dev)?);
+                            weights_map.insert(k, llm_kernel::aten::moved(&v, dev)?);
                         }
                     }
                 }
