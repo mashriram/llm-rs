@@ -1256,12 +1256,7 @@ where
             if x.rank() == 4 {
                 let (b, _h, t, d) = x.dims4()?;
                 let half = d / 2;
-                if d % 2 == 0
-                    && cos.dim(D::Minus1)? == d
-                    && sin.dim(D::Minus1)? == d
-                    && cos.elem_count() == b * t * d
-                    && sin.elem_count() == b * t * d
-                {
+                if d % 2 == 0 && one_row_per_token(&cos, b, t, d) && one_row_per_token(&sin, b, t, d) {
                     let c_half = cos.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
                     let s_half = sin.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
                     let c_half = if b == 1 { c_half.squeeze(0)? } else { c_half };
@@ -1285,7 +1280,7 @@ where
             let sin = c.t(2, "sin")?;
             let (b, t, _h, d) = x.dims4()?;
             let half = d / 2;
-            if d % 2 == 0 && cos.elem_count() == b * t * d && sin.elem_count() == b * t * d {
+            if d % 2 == 0 && one_row_per_token(&cos, b, t, d) && one_row_per_token(&sin, b, t, d) {
                 let prep = |cs: &Tensor| -> Result<Tensor> {
                     let h = cs.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
                     let h = if b == 1 { h.squeeze(0)? } else { h };
@@ -1317,6 +1312,15 @@ where
         tensors.insert(name.clone(), t);
     }
     Ok(())
+}
+
+/// Whether a rotary table holds `[b, 1, t, d]` (leading ones may be missing).
+/// The number of elements does not tell: `[1, t, 1, d]` has as many, and
+/// against `[b, h, t, d]` that is a row per head when `t == h`.
+fn one_row_per_token(table: &Tensor, b: usize, t: usize, d: usize) -> bool {
+    let want = [b, 1, t, d];
+    let dims = table.dims();
+    dims.len() >= 2 && dims.len() <= 4 && want.ends_with(dims) && want[..4 - dims.len()].iter().all(|&n| n == 1)
 }
 
 #[cfg(test)]
@@ -1387,6 +1391,24 @@ mod tests {
         let expected = (x.broadcast_mul(&cos)? + rot.broadcast_mul(&sin)?)?;
         let max_diff = (out[0].clone() - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(max_diff < 1e-5, "max_diff={max_diff}");
+        Ok(())
+    }
+
+    /// `x` as `[B, T, H, D]` with as many tokens as heads: the table's rows
+    /// belong to dimension 1, though its size fits dimension 2 as well.
+    #[test]
+    fn fused_rope_neox_does_not_take_heads_for_tokens() -> Result<()> {
+        let x = Tensor::arange(1f32, 17., &Device::Cpu)?.reshape((1, 2, 2, 4))?;
+        let freqs = Tensor::new(&[0.1f32, 0.2, 0.3, 0.4], &Device::Cpu)?.reshape((1, 2, 1, 2))?;
+        let (cos, sin) = (Tensor::cat(&[&freqs.cos()?; 2], 3)?, Tensor::cat(&[&freqs.sin()?; 2], 3)?);
+        let args = || ["x", "cos", "sin"].map(|n| AtenArg::Act(n.into())).to_vec();
+        let both = run("aten._fused_rope_neox.default", args(), &[("x", x.clone()), ("cos", cos.clone()), ("sin", sin.clone())], 1)?;
+        for t in 0..2 {
+            let one = |v: &Tensor| v.narrow(1, t, 1);
+            let alone = run("aten._fused_rope_neox.default", args(), &[("x", one(&x)?), ("cos", one(&cos)?), ("sin", one(&sin)?)], 1)?;
+            let d = (one(&both[0])? - &alone[0])?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(d < 1e-6, "token {t}: {d}");
+        }
         Ok(())
     }
 
