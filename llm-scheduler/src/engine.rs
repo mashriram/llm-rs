@@ -301,7 +301,7 @@ impl ServingEngine {
             anyhow!(QueueFull(limit.min(MAX_PENDING_COMMANDS)))
         };
         let waiting = &self.metrics.waiting_requests;
-        waiting.fetch_update(Ordering::Relaxed, Ordering::Relaxed, place).map_err(|_| full())?;
+        waiting.try_update(Ordering::Relaxed, Ordering::Relaxed, place).map_err(|_| full())?;
         self.request_tx.try_send(cmd).map_err(|e| {
             waiting.fetch_sub(1, Ordering::Relaxed);
             match e {

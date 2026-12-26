@@ -37,7 +37,7 @@ pub fn list(folders: Folders) -> anyhow::Result<()> {
         println!("No models in {}. `llm pull` downloads one.", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
     }
     for m in found {
-        println!("{:>9}  {:<12} {}{}  ({})", size(m.bytes), m.format, m.name, if m.images { "  [images]" } else { "" }, m.path.display());
+        println!("{:>9}  {:<12} {}{}  ({})", size(m.bytes), m.format, m.name, if m.images { "  [images]" } else { "" }.to_string() + &if m.missing > 0 { format!("  [{} files missing]", m.missing) } else { String::new() }, m.path.display());
     }
     for (name, path) in adapters {
         println!("{:>9}  {:<12} {name}  ({})", "", "adapter", path.display());
