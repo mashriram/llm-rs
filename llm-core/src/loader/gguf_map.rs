@@ -502,6 +502,8 @@ mod tests {
         let table = HostTable::new(&map, "w")?.ok_or_else(|| anyhow!("not a table"))?;
         assert_eq!(table.rows(&[5, 0])?.to_vec2::<f32>()?, [want[5].clone(), want[0].clone()]);
         assert!(table.quantize(GgmlDType::Q8_0)?.is_some());
+        // Windows does not write to a mapped file.
+        drop((table, got, map));
         stored(77)?;
         let e = GgufMap::open(&path).err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(e.contains("w is stored as GGUF type 77"), "{e}");

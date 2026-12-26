@@ -897,7 +897,10 @@ mod tests {
             app.clone().oneshot(r.header(header::CONTENT_TYPE, "application/json").body(Body::from("[{\"role\":\"user\",\"content\":\"x\"}]")).unwrap())
         };
         assert_eq!((put(0).await?.status().as_u16(), put(0).await?.status().as_u16(), put(1).await?.status().as_u16()), (200, 409, 200));
-        std::fs::remove_dir_all(&d)?;
+        // Windows deletes no open file, and the page's own tasks may still
+        // hold the database.
+        drop(app);
+        let _ = std::fs::remove_dir_all(&d);
         Ok(())
     }
 
