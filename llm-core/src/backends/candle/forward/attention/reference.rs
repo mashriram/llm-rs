@@ -57,6 +57,11 @@ impl CandleBackend {
                 (scores / (la.head_dim as f64).sqrt())?
             };
 
+            let scores = match self.attn_softcap {
+                Some(cap) => ((scores / f64::from(cap))?.tanh()? * f64::from(cap))?,
+                None => scores,
+            };
+
             // Never underflows: narrowed branch guards `w >= this_seq_len`;
             // otherwise `total_seq_len - this_seq_len = offset`.
             let seq_len_before = total_seq_len - this_seq_len;

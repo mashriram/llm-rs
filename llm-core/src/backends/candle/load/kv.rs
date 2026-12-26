@@ -54,7 +54,8 @@ impl CandleBackend {
             // Default `auto`: compressed pages when the F16 cache would not fit.
             _ => auto,
         };
-        self.use_paged_kv = half_ok && flash_paged::paged_eligible(kv_dtype, &self.device, head_dims.iter().copied());
+        // The pool's kernels have no softcap.
+        self.use_paged_kv = half_ok && self.attn_softcap.is_none() && flash_paged::paged_eligible(kv_dtype, &self.device, head_dims.iter().copied());
         if matches!(kv_dtype, KvDtype::Q8 | KvDtype::Q4) && !self.use_paged_kv && !self.device.is_cpu() {
             tracing::info!("{kv_dtype:?} KV requested without paged KV support on this device; using the block-store path");
         }

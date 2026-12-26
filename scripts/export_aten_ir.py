@@ -649,6 +649,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             "sym_seq_len": -1000001,
             "sdpa_layers": sdpa_count,
             "vocab_size": int(getattr(model.config, "vocab_size", 0) or 0),
+            "checkpoint": checkpoint_fingerprint(model_dir),
         },
         "graph": {"ops": ops},
     }
@@ -716,6 +717,34 @@ def export_audio(model_dir: Path, out_dir: Path) -> None:
     (out_dir / "audio.ir.json").write_text(json.dumps(ir, allow_nan=False))
     save_file(weights, str(out_dir / "audio.ir.safetensors"))
     print(f"wrote {out_dir / 'audio.ir.json'}: {len(ops)} ops, {len(weights)} weights")
+
+
+def checkpoint_fingerprint(model_dir: Path) -> str:
+    """64-bit FNV-1a of config.json and of every checkpoint tensor's name, shape,
+    size and ends. The engine computes the same (`graph/ir.rs`) and does not run
+    a graph on another checkpoint than the one it was traced from."""
+    h = 0xCBF29CE484222325
+
+    def add(data: bytes) -> None:
+        nonlocal h
+        for b in data:
+            h = (h ^ b) * 0x100000001B3 & 0xFFFFFFFFFFFFFFFF
+
+    add((model_dir / "config.json").read_bytes())
+    skip = ("adapter_", "consolidated")
+    for path in sorted(p for p in model_dir.glob("*.safetensors") if ".ir." not in p.name and not p.name.startswith(skip)):
+        with open(path, "rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            tensors = json.loads(f.read(size))
+            tensors.pop("__metadata__", None)
+            for name in sorted(tensors, key=str.encode):
+                begin, end = tensors[name]["data_offsets"]
+                add(f"{name} {','.join(map(str, tensors[name]['shape']))} {end - begin} ".encode())
+                f.seek(8 + size + begin)
+                add(f.read(min(64, end - begin)))
+                f.seek(8 + size + max(begin, end - 64))
+                add(f.read(min(64, end - begin)))
+    return f"{h:016x}"
 
 
 def main() -> int:

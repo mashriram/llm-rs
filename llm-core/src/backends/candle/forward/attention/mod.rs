@@ -166,7 +166,9 @@ impl CandleBackend {
                 softmax_scale: la.softmax_scale,
                 window_len: la.window_len,
             };
-            if let Some(flash_out) = flash_paged::try_run(self.kv_config.dtype, &dev, &flash_args)? {
+            if self.attn_softcap.is_some() {
+                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
+            } else if let Some(flash_out) = flash_paged::try_run(self.kv_config.dtype, &dev, &flash_args)? {
                 flash_out.reshape((seq_len, n_heads * head_dim))?
             } else if dev.is_cpu() {
                 crate::backends::attention::host_attention(

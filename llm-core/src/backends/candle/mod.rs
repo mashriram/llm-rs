@@ -8,12 +8,14 @@ use parking_lot::Mutex;
 
 use crate::types::*;
 use crate::backend::LlmBackend;
+use crate::model::arch::{Arch, RopeOrder};
 use crate::model::config::parse_config;
+use crate::model::rope::{RopeScaling, RopeTable};
 use crate::sampler::sample_logits;
 use crate::graph::{ComputeGraph, Operator, scan_tensors, build_graph, map_gguf_name};
 use crate::backends::vision::VisionEncoder;
 use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_scale};
-use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_agnostic, meta_f32_agnostic, find_meta_key};
+use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_arch, meta_f32_arch, find_meta_key};
 use crate::backends::audio::AudioEncoder;
 use crate::backends::flash_paged;
 
@@ -208,6 +210,14 @@ pub struct CandleBackend {
     use_neox_rope: bool,
     /// Rotary positions with row and column axes for image tokens.
     mrope: Option<crate::backends::attention::Mrope>,
+    /// Rotations of a stretched context by `(rotated dims, theta bits)`;
+    /// without an entry they follow from theta alone.
+    rope_tables: HashMap<(usize, u32), RopeTable>,
+    /// Attention scores are squashed to this magnitude (Gemma 2).
+    attn_softcap: Option<f32>,
+    /// What the loaded file's architecture computes; `None` when a traced
+    /// graph says so instead.
+    arch: Option<&'static Arch>,
     /// Images of the sequences in the KV cache (only kept with `mrope`).
     image_grids: Mutex<HashMap<SeqId, Vec<crate::backends::attention::ImageGrid>>>,
     /// Fixed-address GPU state pools for `Mamba2` and `GatedDeltaNet` layers
@@ -318,6 +328,9 @@ impl CandleBackend {
             rope_dim: None,
             use_neox_rope: false,
             mrope: None,
+            rope_tables: HashMap::new(),
+            attn_softcap: None,
+            arch: None,
             image_grids: Mutex::new(HashMap::new()),
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
             vulkan: None,

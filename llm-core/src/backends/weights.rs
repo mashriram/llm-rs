@@ -240,29 +240,56 @@ pub(crate) fn meta_usizes(metadata: &GgufMeta, key: &str) -> Option<Vec<usize>> 
     }).collect()
 }
 
-/// Find the full key in `metadata` that ends with `.suffix` or equals `suffix`.
+/// The key `suffix` has in `metadata`: `{general.architecture}.{suffix}`, or
+/// `suffix` itself.
 ///
-/// GGUF keys are architecture-prefixed (e.g. `llama.context_length`). This
-/// helper lets callers pass just the suffix (`context_length`) and get back
-/// the actual key for whichever architecture the model uses.
+/// Files that hold more than one model (an image tower next to the text model)
+/// repeat suffixes, e.g. `gemma3.block_count` and `gemma3.vision.block_count`,
+/// so nothing but the exact key will do.
 pub(crate) fn find_meta_key(metadata: &GgufMeta, suffix: &str) -> Option<String> {
-    if metadata.contains_key(suffix) {
-        return Some(suffix.to_string());
-    }
-    for key in metadata.keys() {
-        if key.ends_with(&format!(".{}", suffix)) {
-            return Some(key.clone());
-        }
-    }
-    None
+    let own = match metadata.get("general.architecture") {
+        Some(GgufValue::String(arch)) => format!("{arch}.{suffix}"),
+        _ => suffix.to_string(),
+    };
+    [own, suffix.to_string()].into_iter().find(|k| metadata.contains_key(k))
 }
 
-/// Architecture-agnostic `u32` metadata lookup using suffix matching.
-pub(crate) fn meta_u32_agnostic(metadata: &GgufMeta, suffix: &str) -> Option<u32> {
+/// `u32` of the text model, see [`find_meta_key`].
+pub(crate) fn meta_u32_arch(metadata: &GgufMeta, suffix: &str) -> Option<u32> {
     find_meta_key(metadata, suffix).and_then(|k| meta_u32(metadata, &k))
 }
 
-/// Architecture-agnostic `f32` metadata lookup using suffix matching.
-pub(crate) fn meta_f32_agnostic(metadata: &GgufMeta, suffix: &str) -> Option<f32> {
+/// `f32` of the text model, see [`find_meta_key`].
+pub(crate) fn meta_f32_arch(metadata: &GgufMeta, suffix: &str) -> Option<f32> {
     find_meta_key(metadata, suffix).and_then(|k| meta_f32(metadata, &k))
+}
+
+/// String of the text model, see [`find_meta_key`].
+pub(crate) fn meta_str_arch<'a>(metadata: &'a GgufMeta, suffix: &str) -> Option<&'a str> {
+    match metadata.get(&find_meta_key(metadata, suffix)?) {
+        Some(GgufValue::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A HashMap iterates in another order in every run: ask often.
+    #[test]
+    fn a_text_models_key_is_not_its_image_towers() {
+        for _ in 0..64 {
+            let m: GgufMeta = [
+                ("general.architecture", GgufValue::String("gemma3".into())),
+                ("gemma3.vision.block_count", GgufValue::U32(27)),
+                ("gemma3.block_count", GgufValue::U32(34)),
+                ("gemma3.vision.embedding_length", GgufValue::U32(1152)),
+            ]
+            .map(|(k, v)| (k.to_string(), v))
+            .into();
+            assert_eq!(meta_u32_arch(&m, "block_count"), Some(34));
+            assert_eq!(meta_u32_arch(&m, "embedding_length"), None);
+        }
+    }
 }

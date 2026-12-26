@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use crate::graph::ops::ComputeGraph;
 
@@ -49,6 +49,23 @@ impl GraphIr {
             .with_context(|| format!("Failed to parse Graph IR JSON at {}", path.display()))?;
         ir.validate()?;
         Ok(ir)
+    }
+
+    /// Fails when the graph was traced from another checkpoint than the one in
+    /// `dir`. Files of older exporters do not say which one that was.
+    pub fn check_checkpoint(&self, dir: &Path) -> Result<()> {
+        let Some(traced) = self.meta.get("checkpoint").and_then(|v| v.as_str()) else {
+            tracing::warn!("{GRAPH_IR_FILENAME} does not say which checkpoint it was traced from; trace it again after changing the model");
+            return Ok(());
+        };
+        if traced != checkpoint_fingerprint(dir)? {
+            bail!(
+                "{GRAPH_IR_FILENAME} in {} was traced from another checkpoint than the one there now; \
+                 delete it and graph.ir.constants.safetensors to have it traced again",
+                dir.display()
+            );
+        }
+        Ok(())
     }
 
     pub fn to_file(&self, path: &Path) -> Result<()> {
@@ -104,9 +121,51 @@ impl GraphIr {
     }
 }
 
+/// `checkpoint_fingerprint` of `scripts/export_aten_ir.py`.
+fn checkpoint_fingerprint(dir: &Path) -> Result<String> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |data: &[u8]| {
+        for &b in data {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    add(&std::fs::read(dir.join("config.json")).with_context(|| format!("no config.json in {}", dir.display()))?);
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let other = name.contains(".ir.") || name.starts_with("adapter_") || name.starts_with("consolidated");
+        if name.ends_with(".safetensors") && !other {
+            files.push(path);
+        }
+    }
+    files.sort();
+    for path in files {
+        let map = crate::loader::st_map::SafetensorsMap::open(&[path], |_| true)?;
+        let mut names: Vec<&String> = map.names().collect();
+        names.sort();
+        for name in names {
+            let (shape, data) = map.raw(name).ok_or_else(|| anyhow!("cannot read {name}"))?;
+            let shape: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            add(format!("{name} {} {} ", shape.join(","), data.len()).as_bytes());
+            add(&data[..data.len().min(64)]);
+            add(&data[data.len().saturating_sub(64)..]);
+        }
+    }
+    Ok(format!("{h:016x}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The number is the exporter's own for this directory.
+    #[test]
+    fn a_graph_belongs_to_one_checkpoint() -> Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/mixtral");
+        assert_eq!(checkpoint_fingerprint(&dir)?, "decf22bf46d4fe69");
+        Ok(())
+    }
     use crate::graph::ops::Operator;
 
     #[test]

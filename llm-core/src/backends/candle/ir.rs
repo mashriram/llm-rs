@@ -113,6 +113,7 @@ impl CandleBackend {
                     let y = match act {
                         HiddenAct::SiLU => candle_nn::ops::silu(&x)?,
                         HiddenAct::GeLU => x.gelu()?,
+                        HiddenAct::GeLUExact => x.gelu_erf()?,
                         HiddenAct::ReLU2 => x.relu()?.sqr()?,
                     };
                     activations.insert(output.clone(), y);

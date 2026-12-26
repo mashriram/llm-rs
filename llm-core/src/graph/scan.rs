@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-use anyhow::{anyhow, Result};
+use std::collections::{HashMap, HashSet};
+use anyhow::{anyhow, bail, Context, Result};
+use crate::types::ModelMeta;
 use tracing::info;
 
 #[derive(Debug, Clone)]
@@ -135,6 +136,95 @@ pub fn map_gguf_name(name: &str) -> String {
     name.to_string()
 }
 
+/// Tensors that change nothing: tables the runtime computes itself, and the
+/// ranges of activation and KV quantization, neither of which it applies.
+fn unread(name: &str) -> bool {
+    const ENDS: &[&str] = &[
+        "inv_freq", "rope_freqs.weight", "attn_rot_embd.weight", "rope_factors_long.weight", "rope_factors_short.weight",
+        "masked_bias", ".input_scale", ".input_global_scale", ".input_zero_point", ".output_scale", ".output_zero_point", ".k_scale", ".v_scale",
+        "_quantizer._amax",
+    ];
+    ENDS.iter().any(|e| name.ends_with(e))
+}
+
+impl TensorGroupMap {
+    /// Whether every tensor `meta` implies is there: a missing shard, or a
+    /// block of another architecture, must not leave a layer out silently.
+    pub fn check_complete(&self, meta: &ModelMeta) -> Result<()> {
+        self.check_layers(meta.n_layers, meta.shared_kv_layers)
+    }
+
+    /// `shared_kv` layers at the end read the KV cache of earlier ones.
+    pub fn check_layers(&self, n_layers: usize, shared_kv: Option<usize>) -> Result<()> {
+        let own_kv = n_layers - shared_kv.unwrap_or(0).min(n_layers);
+        if self.embed_tokens.is_none() || self.final_norm.is_none() {
+            bail!("the checkpoint has no word table or no final norm");
+        }
+        let found: HashSet<usize> = self.layers.iter().map(|l| l.index).collect();
+        let missing: Vec<usize> = (0..n_layers).filter(|i| !found.contains(i)).collect();
+        if !missing.is_empty() || self.layers.len() != n_layers {
+            bail!(
+                "the model has {} layers and the checkpoint holds {}{}; a file of it may be missing",
+                n_layers,
+                self.layers.len(),
+                missing.first().map_or(String::new(), |m| format!(" (the first one missing is {m})")),
+            );
+        }
+        for l in &self.layers {
+            l.check_complete(l.index < own_kv).with_context(|| format!("layer {} is incomplete", l.index))?;
+        }
+        Ok(())
+    }
+}
+
+impl LayerTensors {
+    fn check_complete(&self, own_kv: bool) -> Result<()> {
+        let recurrent = self.ssm_conv1d.is_some();
+        let attention = self.q_proj.is_some() || self.attn_qkv.is_some();
+        let mlp = self.down_proj.is_some() || self.moe_router.is_some();
+        if !recurrent && !attention && !mlp {
+            bail!("no attention, recurrent or MLP weights");
+        }
+        let need = |what: &str, t: &Option<String>| match t {
+            Some(_) => Ok(()),
+            None => Err(anyhow!("{what} is missing")),
+        };
+        if recurrent {
+            need("the recurrent block's output projection", &self.ssm_out)?;
+            need("the recurrent block's norm", &self.ssm_norm)?;
+            need("the recurrent block's decay", &self.ssm_a)?;
+        } else if attention {
+            need("the attention's output projection", &self.o_proj)?;
+            if self.attn_qkv.is_none() && own_kv {
+                need("the K projection", &self.k_proj)?;
+                need("the V projection", &self.v_proj)?;
+            }
+        } else if self.k_proj.is_some() || self.v_proj.is_some() || self.o_proj.is_some() {
+            bail!("the Q projection is missing");
+        }
+        if self.q_norm.is_some() && self.k_norm.is_none() && own_kv {
+            bail!("the K norm is missing");
+        }
+        if self.moe_router.is_some() {
+            let whole = |e: &(Option<String>, Option<String>, Option<String>)| e.0.is_some() && e.1.is_some() && e.2.is_some();
+            let last = self.moe_experts.keys().next_back().map_or(0, |e| e + 1);
+            if !whole(&self.moe_packed_experts) && (last == 0 || last != self.moe_experts.len() || !self.moe_experts.values().all(whole)) {
+                bail!("{} of at least {last} experts are there", self.moe_experts.values().filter(|e| whole(e)).count());
+            }
+            let shared = &self.moe_shared_expert;
+            if (shared.0.is_some() || shared.1.is_some() || shared.2.is_some()) && !whole(shared) {
+                bail!("the shared expert is missing a projection");
+            }
+        } else if self.gate_proj.is_some() || self.up_proj.is_some() || self.gate_up_proj.is_some() || self.down_proj.is_some() {
+            need("the MLP's output projection", &self.down_proj)?;
+            if self.gate_up_proj.is_none() {
+                need("the MLP's input projection", &self.up_proj)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
     let mut embed_tokens = None;
     let mut final_norm = None;
@@ -144,18 +234,10 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
     let mut per_layer_model_proj = None;
     let mut per_layer_proj_norm = None;
 
-    // Config-declared architecture (e.g. `config.json`'s `layer_types`,
-    // checked in `model/config.rs`) can be missing, use a convention this
-    // codebase doesn't parse yet, or simply not exist for a GGUF file with
-    // no equivalent metadata key. The WEIGHTS themselves are the one signal
-    // that's always ground truth, so independently track any per-layer
-    // tensor suffix this match arm's `_ => {}` doesn't recognize - a
-    // genuinely new architecture (a recurrent/SSM-style mixer, say) shows up
-    // here as a real, substantive (`.weight`-suffixed) tensor name repeated
-    // across most layers, which this loop would otherwise silently drop on
-    // the floor and let a confusing "weight not found" error surface much
-    // later, deep in graph building or the forward pass.
+    // Tensors nothing reads, per-layer ones by suffix with the number of
+    // layers that have them. Each is math the graph would leave out.
     let mut unrecognized: HashMap<String, usize> = HashMap::new();
+    let mut unknown: Vec<String> = Vec::new();
 
     let mut layer_map: HashMap<usize, LayerTensors> = HashMap::new();
     
@@ -355,13 +437,15 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
                                     }
                                 }
                             }
-                            if !handled_moe && suffix.ends_with(".weight") {
+                            if !handled_moe && !unread(suffix) {
                                 *unrecognized.entry(suffix.to_string()).or_insert(0) += 1;
                             }
                         }
                     }
                 }
             }
+        } else if !unread(&name) {
+            unknown.push(name);
         }
     }
 
@@ -391,27 +475,16 @@ pub fn scan_tensors(names: &[String]) -> Result<TensorGroupMap> {
         }
     }
 
-    // A suffix recurring across at least half the layers is systematic, not
-    // a one-off/optional extra - real, independent (weight-derived, not
-    // config-derived) evidence that this checkpoint needs an architecture
-    // this graph builder doesn't implement. Fail now, naming exactly what
-    // was found, instead of silently dropping these tensors and surfacing a
-    // confusing downstream error (or worse, silently wrong output) later.
-    let half_layers = (layers.len() / 2).max(1);
-    let systematic: Vec<(&String, &usize)> = unrecognized.iter()
-        .filter(|(_, &count)| count >= half_layers)
-        .collect();
-    if !systematic.is_empty() && !layers.is_empty() {
-        let mut names: Vec<String> = systematic.iter()
-            .map(|(suffix, count)| format!("{suffix} ({count}/{} layers)", layers.len()))
-            .collect();
+    if !unrecognized.is_empty() || !unknown.is_empty() {
+        let mut names: Vec<String> =
+            unrecognized.iter().map(|(suffix, count)| format!("{suffix} ({count}/{} layers)", layers.len())).chain(unknown).collect();
         names.sort();
+        let more = names.len().saturating_sub(12);
+        names.truncate(12);
         return Err(anyhow!(
-            "this checkpoint has per-layer weight tensor(s) this graph builder does not \
-             recognize, repeated systematically across layers: {} - this looks like an \
-             architecture (or a per-layer mixing scheme) llm-rs does not support yet, not a \
-             naming-convention gap this loader can paper over",
+            "this checkpoint has tensors the native graph does not recognize: {}{}; its architecture is not supported",
             names.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() },
         ));
     }
 

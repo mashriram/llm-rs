@@ -1421,6 +1421,7 @@ mod tests {
             experts: vec![],
             packed_experts: None,
             shared_expert: None,
+            shared_expert_gate: None,
             top_k: 2,
             norm_topk_prob: true,
             act: HiddenAct::SiLU,

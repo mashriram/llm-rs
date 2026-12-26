@@ -8,8 +8,9 @@
 //!    as `I32` (`{base}.weight_packed`, `32 / bits` unsigned nibbles LSB-first
 //!    per 32-bit word) alongside `{base}.weight_scale` (`[out, in / group_size]`),
 //!    optional `{base}.weight_zero_point`, and `{base}.weight_shape` (`[out, in]`).
-//!    For symmetric INT4 (`symmetric: true`, no zero-point tensor), the implicit
-//!    zero point is `1 << (bits - 1)` (= 8 for 4-bit).
+//!    Codes are stored plus `1 << (bits - 1)` (8 for 4-bit), whether the layer
+//!    has zero points or not. Zero points are packed the same way, but down
+//!    each column.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,9 +33,25 @@ pub fn detect_compressed_tensors(config: &serde_json::Value) -> Result<Option<Co
     let Some(qc) = config.get("quantization_config") else {
         return Ok(None);
     };
-    let method = qc.get("quant_method").and_then(|v| v.as_str()).unwrap_or("");
-    if !method.eq_ignore_ascii_case("compressed-tensors") {
+    let text = |k: &str| qc.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    // ModelOpt's FP8 files hold the same tensors.
+    if text("quant_method").eq_ignore_ascii_case("modelopt") && text("quant_algo").eq_ignore_ascii_case("fp8") {
+        return Ok(Some(CompressedTensorsFormat::Fp8));
+    }
+    if !text("quant_method").eq_ignore_ascii_case("compressed-tensors") {
         return Ok(None);
+    }
+    if let Some(groups) = qc.get("config_groups").and_then(|g| g.as_object()) {
+        let scheme = |g: &serde_json::Value| {
+            let w = g.get("weights");
+            let of = |k: &str| w.and_then(|w| w.get(k)).cloned();
+            [of("num_bits"), of("type"), of("symmetric"), of("group_size"), of("strategy"), g.get("format").cloned()]
+        };
+        let mut all = groups.values().map(scheme);
+        let first = all.next();
+        if all.any(|s| Some(&s) != first.as_ref()) {
+            return Err(anyhow!("compressed-tensors: layers quantized in different ways (several config_groups) are not supported"));
+        }
     }
 
     let format = qc.get("format").and_then(|v| v.as_str()).unwrap_or("");
@@ -190,7 +207,6 @@ pub fn dequantize_pack_quantized_linear(
     }
     let per_word = 32 / bits;
     let mask = (1u32 << bits) - 1;
-    let default_zp = if symmetric { (1u32 << (bits - 1)) as f32 } else { 0.0f32 };
 
     let (out_features, packed_cols) = weight_packed.dims2()?;
     let in_features = if let Some(sh) = weight_shape {
@@ -212,11 +228,7 @@ pub fn dequantize_pack_quantized_linear(
         ));
     }
     let scales_f32: Vec<f32> = weight_scale.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-    let zps_f32: Option<Vec<f32>> = if let Some(zp_t) = weight_zero_point {
-        Some(zp_t.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?)
-    } else {
-        None
-    };
+    let zeros = zero_codes(weight_zero_point, bits, scale_rows, n_groups, symmetric)?;
 
     let mut out = vec![0.0f32; out_features * in_features];
     for r in 0..out_features {
@@ -232,16 +244,44 @@ pub fn dequantize_pack_quantized_linear(
                 }
                 let q = ((word >> (sub * bits)) & mask) as f32;
                 let g = (c / group_size).min(n_groups - 1);
-                let zp = zps_f32
-                    .as_ref()
-                    .map(|z| z[r * n_groups + g])
-                    .unwrap_or(default_zp);
-                row_out[c] = (q - zp) * row_scales[g];
+                row_out[c] = (q - zeros[r * n_groups + g]) * row_scales[g];
             }
         }
     }
 
     Ok(Tensor::from_vec(out, (out_features, in_features), device)?)
+}
+
+/// The stored code that stands for zero in each of `rows * groups` groups.
+fn zero_codes(zero_point: Option<&Tensor>, bits: usize, rows: usize, groups: usize, symmetric: bool) -> Result<Vec<f32>> {
+    let offset = 1i64 << (bits - 1);
+    let Some(z) = zero_point.filter(|_| !symmetric) else {
+        if !symmetric {
+            return Err(anyhow!("compressed-tensors: an asymmetric layer without weight_zero_point"));
+        }
+        return Ok(vec![offset as f32; rows * groups]);
+    };
+    let per_word = 32 / bits;
+    // I64 zero points are not packed (one for the whole tensor), nor are those
+    // of older files, which have one word per group.
+    if z.dtype() != DType::U32 || z.dims() == [rows, groups] && rows.div_ceil(per_word) != rows {
+        let v: Vec<i64> = match z.dtype() {
+            DType::U32 => z.flatten_all()?.to_vec1::<u32>()?.into_iter().map(|v| i64::from(v as i32)).collect(),
+            _ => z.to_dtype(DType::I64)?.flatten_all()?.to_vec1()?,
+        };
+        return match v.len() {
+            1 => Ok(vec![(v[0] + offset) as f32; rows * groups]),
+            n if n == rows * groups => Ok(v.into_iter().map(|v| (v + offset) as f32).collect()),
+            n => Err(anyhow!("compressed-tensors: {n} zero points for {rows} x {groups} groups")),
+        };
+    }
+    if z.dims() != [rows.div_ceil(per_word), groups] {
+        return Err(anyhow!("compressed-tensors: packed zero points of shape {:?} for {rows} x {groups} groups", z.dims()));
+    }
+    let words: Vec<u32> = z.flatten_all()?.to_vec1()?;
+    let mask = (1u32 << bits) - 1;
+    let code = |r: usize, g: usize| words[r / per_word * groups + g] >> (r % per_word * bits) & mask;
+    Ok((0..rows * groups).map(|i| code(i / groups, i % groups) as f32).collect())
 }
 
 /// The layer's 4-bit codes with their scales, unrounded. `None` when the row
@@ -268,13 +308,7 @@ pub fn pack_quantized_group_codes(
     }
     let words: Vec<u32> = packed.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?;
     let scales: Vec<f32> = scale.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
-    let zeros: Vec<f32> = match zero_point {
-        Some(z) => z.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?,
-        None => vec![if symmetric { 8.0 } else { 0.0 }; scales.len()],
-    };
-    if zeros.len() != scales.len() {
-        return Ok(None);
-    }
+    let zeros = zero_codes(zero_point, 4, n, k.div_ceil(group), symmetric)?;
     Ok(Some(GroupCodes {
         codes: words
             .chunks_exact(words_per_row)
@@ -317,6 +351,46 @@ mod tests {
             .to_vec2::<f32>()
             .unwrap();
         assert_eq!(out[0], vec![0.0, 0.5, -0.5, 1.0, -1.0, 0.0, 2.0, -2.0]);
+    }
+
+    /// A layer packed by the compressed-tensors library itself: ten rows, so
+    /// that the zero points fill more than one word per column.
+    #[test]
+    fn asymmetric_layers_are_the_librarys() -> Result<()> {
+        const PACKED: [u32; 10] = [
+            2712201180, 2736583206, 3098353285, 263305342, 1324686917, 1116735100, 3981936735, 3128250641, 15774540, 3741823520,
+        ];
+        #[rustfmt::skip]
+        const WEIGHT: [f32; 80] = [
+            1.0, 1.5, -1.5, 2.0, 0.0, 0.5, -1.75, 0.5, -1.5, -3.5, -3.5, 3.0, 2.25, -0.5, 0.0, 1.75,
+            -1.5, 0.0, 3.0, -3.5, 1.25, 0.5, 0.0, 0.75, 7.0, 3.5, 4.0, 5.5, -1.0, 1.5, 2.5, -1.25,
+            -4.0, -4.5, 0.5, -6.0, 0.5, 3.0, 2.75, 0.25, 1.0, -1.5, -2.0, -5.0, -2.75, -0.5, -2.25, -1.75,
+            3.0, -2.0, -0.5, -0.5, -0.5, -1.0, 1.0, 1.25, -4.5, -4.5, -4.5, -2.5, 0.0, 0.5, 1.25, 1.5,
+            2.5, -1.5, -2.0, 2.0, -1.5, 2.25, -1.5, -1.5, 0.0, 1.0, 1.0, 5.5, 0.75, -1.0, 2.75, 2.25,
+        ];
+        let dev = &Device::Cpu;
+        let packed = Tensor::from_slice(&PACKED, (10, 1), dev)?;
+        let scale = Tensor::from_vec([0.5f32, 0.25].repeat(10), (10, 2), dev)?;
+        let zero = Tensor::from_slice(&[2846689434u32, 1504925752, 7, 70], (2, 2), dev)?;
+        let shape = Tensor::new(&[10i64, 8], dev)?;
+        let dense = dequantize_pack_quantized_linear(&packed, &scale, Some(&zero), Some(&shape), 4, 4, false, dev)?;
+        assert_eq!(dense.flatten_all()?.to_vec1::<f32>()?, WEIGHT);
+        let codes = pack_quantized_group_codes(&packed, &scale, Some(&zero), Some(&shape), 4, false)?.ok_or_else(|| anyhow!("kept"))?;
+        assert_eq!(codes.dequantize()?.flatten_all()?.to_vec1::<f32>()?, WEIGHT);
+        assert!(dequantize_pack_quantized_linear(&packed, &scale, None, Some(&shape), 4, 4, false, dev).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn differing_groups_are_refused() {
+        let group = |bits: u32| serde_json::json!({"weights": {"num_bits": bits, "group_size": 128, "symmetric": true}});
+        let config = |a, b| {
+            serde_json::json!({"quantization_config": {
+                "quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {"group_0": group(a), "group_1": group(b)}
+            }})
+        };
+        assert!(detect_compressed_tensors(&config(4, 8)).is_err());
+        assert!(matches!(detect_compressed_tensors(&config(4, 4)), Ok(Some(_))));
     }
 
     /// A last group shorter than the rest, and one group per output.

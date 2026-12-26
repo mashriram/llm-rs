@@ -4,6 +4,30 @@
 
 use super::super::*;
 
+/// Traces the model at `dir` with its own (transformers) code into
+/// `graph.ir.json` beside it.
+pub(super) fn export_aten_ir(dir: &Path) -> Result<()> {
+    use std::io::Write;
+    const SCRIPT: &str = include_str!("../../../../../scripts/export_aten_ir.py");
+    let python = if Path::new(".venv/bin/python").exists() { ".venv/bin/python" } else { "python3" };
+    println!("  [aten-ir] {python} export_aten_ir.py text --model {}", dir.display());
+    // From standard input: an installed server has no script file.
+    let mut child = std::process::Command::new(python)
+        .args(["-", "text", "--model"])
+        .arg(dir)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow!("cannot start {python} to trace the model: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(SCRIPT.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("tracing {} failed ({status}); it needs Python with torch and transformers", dir.display());
+    }
+    Ok(())
+}
+
 impl CandleBackend {
     /// The model's compute graph, from `graph.ir.json` when present (or
     /// auto-exported) and otherwise from the checkpoint's tensor names.
@@ -31,8 +55,8 @@ impl CandleBackend {
         }
         // Check for a declarative Graph IR sidecar (`graph.ir.json`) exported from
         // HF/PyTorch/ONNX, or automatically export via `scripts/export_aten_ir.py text`
-        // when `LLM_USE_ATEN_IR=1` or when native `scan_tensors` does not recognize a
-        // novel HF architecture. Any ATen `causal_lm` graph is fused into our native
+        // when `LLM_USE_ATEN_IR=1` or when the native graph does not cover an HF
+        // architecture (`hf.rs`). Any ATen `causal_lm` graph is fused into our native
         // `PagedAttention` + `MatMul` + `Embed` ops with zero per-model Rust code.
         let ir_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
         let ir_path = ir_dir.join(crate::graph::GRAPH_IR_FILENAME);
@@ -41,42 +65,8 @@ impl CandleBackend {
             Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
         );
 
-        let try_auto_export_aten = |model_dir: &Path| -> Result<()> {
-            let script = Path::new("scripts/export_aten_ir.py");
-            if !script.exists() {
-                return Err(anyhow!(
-                    "cannot auto-export HF ATen IR: {} not found; run `python scripts/export_aten_ir.py text --model {}`",
-                    script.display(),
-                    model_dir.display()
-                ));
-            }
-            let python = if Path::new(".venv/bin/python").exists() {
-                ".venv/bin/python"
-            } else {
-                "python3"
-            };
-            println!(
-                "  [aten-ir] exporting universal HF graph via `{python} scripts/export_aten_ir.py text --model {}`...",
-                model_dir.display()
-            );
-            let status = std::process::Command::new(python)
-                .arg(script)
-                .arg("text")
-                .arg("--model")
-                .arg(model_dir)
-                .status()
-                .map_err(|e| anyhow!("failed to spawn {python} for ATen IR export: {e}"))?;
-            if !status.success() {
-                return Err(anyhow!(
-                    "ATen IR export failed (exit status: {status}) for {}",
-                    model_dir.display()
-                ));
-            }
-            Ok(())
-        };
-
         if force_aten_ir && !ir_path.exists() && !is_gguf && path.is_dir() {
-            try_auto_export_aten(path)?;
+            export_aten_ir(path)?;
         }
 
         let load_and_fuse_ir = |ir_file: &Path,
@@ -84,6 +74,10 @@ impl CandleBackend {
                                 dev: &Device,
                                 meta_ref: &ModelMeta|
          -> Result<ComputeGraph> {
+            let mut ir = crate::graph::GraphIr::from_file(ir_file)?;
+            if !is_gguf {
+                ir.check_checkpoint(ir_dir)?;
+            }
             let consts_path = ir_file.with_file_name("graph.ir.constants.safetensors");
             if consts_path.exists() {
                 // Load on the host first: a large lifted constant is usually a
@@ -124,7 +118,6 @@ impl CandleBackend {
                     }
                 }
             }
-            let mut ir = crate::graph::GraphIr::from_file(ir_file)?;
             let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
@@ -152,22 +145,11 @@ impl CandleBackend {
         let graph = if ir_path.exists() {
             load_and_fuse_ir(&ir_path, weights, &self.device, &meta)?
         } else {
-            match scan_tensors(&names) {
-                Ok(group) => {
-                    let g = build_graph(&meta, &group);
-                    tracing::info!("Compute graph built: {} operators", g.ops.len());
-                    g
-                }
-                Err(scan_err) if !is_gguf && path.is_dir() && self.tp_plan.is_none() => {
-                    tracing::warn!(
-                        "Native graph scanner did not recognize {} ({scan_err}); falling back to universal HF ATen IR export",
-                        path.display()
-                    );
-                    try_auto_export_aten(path)?;
-                    load_and_fuse_ir(&ir_path, weights, &self.device, &meta)?
-                }
-                Err(scan_err) => return Err(scan_err),
-            }
+            let group = scan_tensors(&names)?;
+            group.check_complete(meta)?;
+            let g = build_graph(meta, &group);
+            tracing::info!("Compute graph built: {} operators", g.ops.len());
+            g
         };
         let mut graph = graph;
         if let Some(plan) = &self.tp_plan {

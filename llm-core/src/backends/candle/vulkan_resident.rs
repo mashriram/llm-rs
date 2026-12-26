@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use candle_core::{DType, Device, Tensor};
 use llm_kernel::vulkan::resident::{DeviceOp, DeviceProgram, GateKind, ProgramSpec, Rows, StepInput, Value};
 
@@ -67,6 +67,9 @@ impl Compiler<'_> {
         let key = (rot_dim, theta.to_bits());
         if let Some(&i) = self.rope_keys.get(&key) {
             return Ok(i);
+        }
+        if self.be.rope_amplitude(&key).is_some() {
+            bail!("the device program has no rotation with an amplitude");
         }
         let inv: Vec<f32> = self.be.get_inv_freq(rot_dim, theta, &Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1()?;
         if inv.len() * 2 != rot_dim {
@@ -181,6 +184,7 @@ impl Compiler<'_> {
                 let act = match act {
                     HiddenAct::SiLU => GateKind::Silu,
                     HiddenAct::GeLU => GateKind::GeluTanh,
+                    HiddenAct::GeLUExact => bail!("exact GELU has no Vulkan kernel"),
                     HiddenAct::ReLU2 => GateKind::Relu2,
                 };
                 let o = self.new_value(output, self.width(g), self.values[g].rows);
