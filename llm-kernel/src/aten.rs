@@ -524,6 +524,12 @@ fn as_u8(x: Tensor) -> Result<Tensor> {
     Ok(if x.dtype() == DType::U8 { x } else { x.ne(0.0)? })
 }
 
+/// `ln(1 + x)` of F32, exact also where `1 + x` would drop the digits of `x`.
+fn ln_1p(x: &Tensor) -> Result<Tensor> {
+    let series = (x * ((x * ((x * ((x * -0.25)? + 1.0 / 3.0)?)? - 0.5)?)? + 1.0)?)?;
+    Ok(x.abs()?.lt(1e-2)?.where_cond(&series, &x.affine(1.0, 1.0)?.log()?)?)
+}
+
 /// Execute one ATen op, writing its result(s) into `tensors`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute<FW>(
@@ -915,8 +921,28 @@ where
         "abs" => single(c.t(0, "self")?.abs()?),
         "exp" => single(c.t(0, "self")?.exp()?),
         "log" => single(c.t(0, "self")?.log()?),
-        "log1p" => single((c.t(0, "self")?.affine(1.0, 1.0)?).log()?),
-        "expm1" => single(c.t(0, "self")?.exp()?.affine(1.0, -1.0)?),
+        "log1p" => {
+            let x = c.t(0, "self")?;
+            single(ln_1p(&x.to_dtype(DType::F32)?)?.to_dtype(if is_float(x.dtype()) { x.dtype() } else { DType::F32 })?)
+        }
+        "expm1" => {
+            let x = c.t(0, "self")?;
+            let y = x.to_dtype(DType::F32)?;
+            let series = (&y * ((&y * ((&y * ((&y * (1.0 / 24.0))? + 1.0 / 6.0)?)? + 0.5)?)? + 1.0)?)?;
+            let y = y.abs()?.lt(1e-2)?.where_cond(&series, &y.exp()?.affine(1.0, -1.0)?)?;
+            single(y.to_dtype(if is_float(x.dtype()) { x.dtype() } else { DType::F32 })?)
+        }
+        "softplus" => {
+            // max(x, 0) + ln(1 + exp(-|x|)): exact far below and above zero.
+            let x = c.t(0, "self")?;
+            let beta = match c.get(1, "beta") {
+                Some(v) => scalar_val(v)?,
+                None => 1.0,
+            };
+            let y = (x.to_dtype(DType::F32)? * beta)?;
+            let y = ((y.relu()? + ln_1p(&y.abs()?.neg()?.exp()?)?)? / beta)?;
+            single(y.to_dtype(x.dtype())?)
+        }
         "sqrt" => single(c.t(0, "self")?.sqrt()?),
         "rsqrt" => single(c.t(0, "self")?.sqrt()?.recip()?),
         "reciprocal" => single(c.t(0, "self")?.recip()?),
@@ -1473,6 +1499,34 @@ mod tests {
             1,
         )?;
         assert_eq!(o[0].to_vec2::<f32>()?, vec![vec![1., 3.], vec![6., 8.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn softplus_and_its_relatives_keep_small_numbers() -> Result<()> {
+        let device = Device::cuda_if_available(0)?;
+        let v = [-30f32, -12., -6., -4.7, -1., -1e-3, 0., 1e-4, 9e-3, 0.5, 3., 40.];
+        let x = Tensor::new(&v, &device)?;
+        for (op, f) in [
+            ("aten.softplus.default", (|x| x.exp().ln_1p()) as fn(f64) -> f64),
+            ("aten.log1p.default", |x| x.ln_1p()),
+            ("aten.expm1.default", |x| x.exp_m1()),
+        ] {
+            for half in [false, true] {
+                let t = if half { x.to_dtype(DType::BF16)? } else { x.clone() };
+                let seen = t.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                let y = run(op, vec![AtenArg::Act("x".into())], &[("x", t)], 1)?;
+                let y = y[0].to_dtype(DType::F32)?.to_vec1::<f32>()?;
+                for (x, y) in seen.iter().zip(y) {
+                    let want = f(f64::from(*x));
+                    // `ln(1 + x)` has no value from -1 down.
+                    if want.is_finite() {
+                        let limit = if half { 4e-3 } else { 2e-5 };
+                        assert!((f64::from(y) - want).abs() <= limit * want.abs(), "{op} of {x}: {y}, not {want}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

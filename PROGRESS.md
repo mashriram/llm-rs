@@ -14,6 +14,9 @@
   when there were as many as attention heads (also in v2026.12.26); operations on empty
   tensors failed on a GPU; candle's CUDA sort mixes equal values and takes no
   row over 8192; the KV pool of traced models was several times too large.
+- `log(1 + exp(x))`, a traced softplus, lost most digits in BF16; Mamba-like layers
+  compute from it how fast they forget. It is one exact op now: Kimi Linear in BF16
+  went from 4.3% off to 1.3%, where transformers has 1.4%.
 - New: masks computed from tokens (DeepSeek V3.2), Kimi delta attention, MiniMax, RWKV-4.
 
 Open: DeepSeek V4 (compressed KV) is the most used family that is refused;

@@ -1,6 +1,7 @@
 //! Work that a traced graph repeats and the native graphs do not: the same
 //! value computed in every layer, and heads swapped only to be swapped back.
-//! Pure rewriting of any fused graph; values stay the same bit for bit.
+//! Pure rewriting of any fused graph; values stay the same bit for bit, but
+//! for `log(1 + exp(x))`, which gets more exact.
 
 use super::aten_fuse::{aten_op, fold_aliases, permute_dims, rename_inputs};
 use super::ops::{AtenArg, Operator};
@@ -15,6 +16,7 @@ const ROPE: &str = "aten._fused_rope_neox_thd.default";
 pub(super) fn simplify(ir: &mut GraphIr) -> usize {
     let before = ir.graph.ops.len();
     keep_heads_flat(ir);
+    join_softplus(ir);
     share_repeats(ir);
     share_rope_angles(ir);
     fold_aliases(ir);
@@ -46,6 +48,37 @@ fn share_repeats(ir: &mut GraphIr) {
     let mut read: HashSet<String> = ir.outputs.iter().cloned().collect();
     ir.graph.ops.iter().for_each(|op| read.extend(op.input_names()));
     ir.graph.ops.retain(|op| !op.output_names().iter().all(|o| same.contains_key(o) && !read.contains(o)));
+}
+
+/// `log(1 + exp(x))`, which tracing makes of a softplus, as one op. In BF16 the
+/// sum drops most digits of a small `exp(x)`; recurrent layers compute from it
+/// how fast they forget.
+fn join_softplus(ir: &mut GraphIr) {
+    let one = |a: &AtenArg| matches!(a, AtenArg::Int(1)) || matches!(a, AtenArg::Float(v) if *v == 1.0);
+    // What is `exp(x)`, and what `1 + exp(x)`: the name of `x`.
+    let (mut exp, mut plus_one) = (HashMap::new(), HashMap::new());
+    for op in &mut ir.graph.ops {
+        let Operator::Aten { target, args, kwargs, outputs } = &*op else { continue };
+        let ([out], true) = (outputs.as_slice(), kwargs.is_empty()) else { continue };
+        let x = match (target.as_str(), args.as_slice()) {
+            ("aten.exp.default", [AtenArg::Act(x)]) => {
+                exp.insert(out.clone(), x.clone());
+                continue;
+            }
+            ("aten.add.Tensor" | "aten.add.Scalar", [AtenArg::Act(e), n] | [n, AtenArg::Act(e)]) if one(n) => {
+                if let Some(x) = exp.get(e) {
+                    plus_one.insert(out.clone(), x.clone());
+                }
+                continue;
+            }
+            ("aten.log.default", [AtenArg::Act(y)]) => plus_one.get(y),
+            ("aten.log1p.default", [AtenArg::Act(y)]) => exp.get(y),
+            _ => None,
+        };
+        if let Some(x) = x {
+            *op = aten_op("aten.softplus.default", vec![AtenArg::Act(x.clone())], out.clone());
+        }
+    }
 }
 
 /// The rotation's cos and sin are cut and converted once, not in each layer.
@@ -177,6 +210,21 @@ mod tests {
     fn attention() -> Operator {
         let n = || "x".to_string();
         Operator::PagedAttention { q: n(), k: n(), v: n(), mask_inputs: vec![], output: "a".into(), layer_idx: 0, n_heads: 0, n_kv_heads: 0, head_dim: 0 }
+    }
+
+    #[test]
+    fn a_traced_softplus_is_one_op() {
+        let op = |t: &str, args: Vec<AtenArg>, out: &str| aten_op(t, args, out.into());
+        let chain = |one: f64| {
+            vec![
+                op("aten.exp.default", vec![act("x")], "e"),
+                op("aten.add.Tensor", vec![act("e"), AtenArg::Float(one)], "s"),
+                op("aten.log.default", vec![act("s")], "out"),
+            ]
+        };
+        let ops = simplified(chain(1.0), "out");
+        assert!(matches!(ops.as_slice(), [Operator::Aten { target, args, .. }] if target == "aten.softplus.default" && args.len() == 1), "{ops:?}");
+        assert_eq!(simplified(chain(2.0), "out").len(), 3);
     }
 
     #[test]
