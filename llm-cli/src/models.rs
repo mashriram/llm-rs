@@ -386,6 +386,14 @@ mod tests {
         assert!(!there("busy/y-Q4.gguf") && there("busy/y-Q8.gguf.part") && there("busy/tokenizer.json"));
         assert!(remove(&dirs, &find(&dirs, "st")?).is_err() && there("st/model.safetensors"));
         drop(locked);
+        // A process another test is just starting holds copies of the open
+        // files, and with them the locks, until its own program runs.
+        for _ in 0..500 {
+            if !being_written(&d.join("st/model-2.safetensors.part")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         remove(&dirs, &find(&dirs, "st")?)?;
         assert!(!there("st"), "an abandoned part goes with the model");
         #[cfg(unix)]

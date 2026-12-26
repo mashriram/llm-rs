@@ -157,7 +157,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3
 /// Workgroup (head, token); keys in tiles of 64 with an online softmax.
 /// Each thread owns output dims `li + 64r` (head dim <= 256).
 pub const ATTENTION: &str = r#"
-struct P { rows: u32, nh: u32, nkv: u32, hd: u32, scale: f32, window: u32, bs: u32, mb: u32, off_pos: u32, off_seq: u32, off_tab: u32, cap: f32 }
+struct P { rows: u32, nh: u32, nkv: u32, hd: u32, scale: f32, window: u32, bs: u32, mb: u32, off_pos: u32, off_seq: u32, off_tab: u32, cap: f32, off_tile: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> md: array<u32>;
 @group(0) @binding(2) var<storage, read> q: array<f32>;
@@ -247,6 +247,133 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
 }
 "#;
+
+/// Keys one step of [`attention_tiled`] loads.
+const TILE_KEYS: usize = 32;
+
+/// Workgroup memory of [`attention_tiled`].
+pub fn attention_tiled_bytes(rows: usize, head_dim: usize) -> usize {
+    4 * (rows * head_dim + TILE_KEYS * head_dim / 2 + rows * TILE_KEYS + 4 * rows)
+}
+
+/// The attention of [`ATTENTION`] for prompts: up to `rows` successive tokens
+/// of a sequence share every key and value they load, where each token
+/// alone would read its whole history from memory.
+/// Workgroup (head, tile); `md` holds (first row, rows) of each tile at
+/// `off_tile`. Serves head dims up to `head_dim`.
+pub fn attention_tiled(rows: usize, head_dim: usize) -> String {
+    let consts = format!("const QR: u32 = {rows}u;\nconst TK: u32 = {TILE_KEYS}u;\nconst HW: u32 = {}u;\n", head_dim / 2);
+    consts
+        + r#"
+struct P { rows: u32, nh: u32, nkv: u32, hd: u32, scale: f32, window: u32, bs: u32, mb: u32, off_pos: u32, off_seq: u32, off_tab: u32, cap: f32, off_tile: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> md: array<u32>;
+@group(0) @binding(2) var<storage, read> q: array<f32>;
+@group(0) @binding(3) var<storage, read> kp: array<u32>;
+@group(0) @binding(4) var<storage, read> vp: array<u32>;
+@group(0) @binding(5) var<storage, read_write> o: array<f32>;
+var<workgroup> qs: array<vec2<f32>, QR * HW>;
+var<workgroup> kv: array<u32, TK * HW>;
+var<workgroup> sc: array<f32, QR * TK>;
+var<workgroup> best: array<f32, QR>;
+var<workgroup> total: array<f32, QR>;
+var<workgroup> fade: array<f32, QR>;
+
+const PAIRS: u32 = (QR * HW + 255u) / 256u;
+
+fn first_key(pos: u32) -> u32 {
+    return select(0u, pos + 1u - p.window, p.window > 0u && pos + 1u > p.window);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let h = wg.x;
+    let row0 = md[p.off_tile + 2u * wg.y];
+    let n = md[p.off_tile + 2u * wg.y + 1u];
+    let pos0 = md[p.off_pos + row0];
+    let tab = p.off_tab + md[p.off_seq + row0] * p.mb;
+    let hw = p.hd / 2u;
+    let w2 = p.nkv * hw;
+    let kvo = h / (p.nh / p.nkv) * hw;
+    let last = pos0 + n - 1u;
+    for (var i = li; i < n * hw; i += 256u) {
+        let a = ((row0 + i / hw) * p.nh + h) * p.hd + 2u * (i % hw);
+        qs[i] = vec2<f32>(q[a], q[a + 1u]);
+    }
+    if (li < n) {
+        best[li] = -1e30;
+        total[li] = 0.0;
+    }
+    var acc: array<vec2<f32>, PAIRS>;
+    workgroupBarrier();
+    for (var base = first_key(pos0); base <= last; base += TK) {
+        let keys = min(TK, last + 1u - base);
+        for (var i = li; i < keys * hw; i += 256u) {
+            let key = base + i / hw;
+            kv[i] = kp[(md[tab + key / p.bs] * p.bs + key % p.bs) * w2 + kvo + i % hw];
+        }
+        workgroupBarrier();
+        for (var i = li; i < n * TK; i += 256u) {
+            let r = i / TK;
+            let j = i % TK;
+            let key = base + j;
+            var s = -1e30;
+            if (key <= pos0 + r && key >= first_key(pos0 + r)) {
+                var d = 0.0;
+                for (var e = 0u; e < hw; e++) { d += dot(unpack2x16float(kv[j * hw + e]), qs[r * hw + e]); }
+                s = d * p.scale;
+                // Clamped: some drivers overflow inside tanh.
+                if (p.cap > 0.0) { s = p.cap * tanh(clamp(s / p.cap, -20.0, 20.0)); }
+            }
+            sc[i] = s;
+        }
+        workgroupBarrier();
+        // Online softmax: earlier sums fade as a larger score turns up.
+        if (li < n) {
+            var top = best[li];
+            for (var j = 0u; j < TK; j++) { top = max(top, sc[li * TK + j]); }
+            let f = exp(best[li] - top);
+            var sum = 0.0;
+            for (var j = 0u; j < TK; j++) {
+                let s = sc[li * TK + j];
+                let e = select(0.0, exp(s - top), s > -1e29);
+                sc[li * TK + j] = e;
+                sum += e;
+            }
+            fade[li] = f;
+            best[li] = top;
+            total[li] = total[li] * f + sum;
+        }
+        workgroupBarrier();
+        for (var i = li; i < keys * hw; i += 256u) {
+            let key = base + i / hw;
+            kv[i] = vp[(md[tab + key / p.bs] * p.bs + key % p.bs) * w2 + kvo + i % hw];
+        }
+        workgroupBarrier();
+        for (var a = 0u; a < PAIRS; a++) {
+            let i = li + 256u * a;
+            if (i < n * hw) {
+                let r = i / hw;
+                var s = vec2<f32>(0.0);
+                for (var j = 0u; j < keys; j++) { s += sc[r * TK + j] * unpack2x16float(kv[j * hw + i % hw]); }
+                acc[a] = acc[a] * fade[r] + s;
+            }
+        }
+        workgroupBarrier();
+    }
+    for (var a = 0u; a < PAIRS; a++) {
+        let i = li + 256u * a;
+        if (i < n * hw) {
+            let r = i / hw;
+            let v = acc[a] / total[r];
+            let b = ((row0 + r) * p.nh + h) * p.hd + 2u * (i % hw);
+            o[b] = v.x;
+            o[b + 1u] = v.y;
+        }
+    }
+}
+"#
+}
 
 /// `y = act(g) * u`; act 0 = SiLU, 1 = GELU (tanh), 2 = ReLU².
 pub const GATED: &str = r#"

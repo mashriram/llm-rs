@@ -5,6 +5,7 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 **GPUs**
 - AMD, Intel and other GPUs work in the Linux and Windows downloads, through Vulkan and their normal driver. Common text models run whole on the GPU. On chips that share the computer's memory, other models use the processor, and a message says so.
 - Tested on a Radeon 780M (Qwen3-4B Q4_K_M reads 118 tokens/s and writes 14.9, against 64 and 9.7 on its processor), on a phone's Adreno 735 and on NVIDIA. Not yet tested on an Intel GPU or a separate Radeon card: please [report](https://github.com/mashriram/llm-rs/issues) how it goes. If the GPU is slower than the processor, use `--cpu`.
+- Known issue: once in testing, the Radeon answered two long prompts with nonsense. We could not make it happen again in 97 further runs and have not found the cause. If you see it, use `--cpu` and please report it.
 - Weights larger than a GPU can bind at once are split, so phones and small GPUs run the whole model.
 
 **Models**

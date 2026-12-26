@@ -25,33 +25,62 @@ struct Pipelines {
     rope: wgpu::ComputePipeline,
     kv_write: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
+    /// For prompts, and how many tokens share a tile; where the device has
+    /// the workgroup memory for it.
+    attention_tiled: Option<(wgpu::ComputePipeline, usize)>,
+    /// Of both attention kernels, so that one bind group serves either.
+    attention_binds: wgpu::BindGroupLayout,
     gated: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Self {
-        let make = |label: &str, src: &str| {
+    fn new(device: &wgpu::Device, max_head_dim: usize) -> Self {
+        let attention_binds = {
+            use wgpu::{BindGroupLayoutEntry as E, BindingType as B, BufferBindingType as T, ShaderStages as S};
+            let entry = |binding, ty| E { binding, visibility: S::COMPUTE, ty: B::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
+            let read = T::Storage { read_only: true };
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vk_attention"),
+                entries: &[entry(0, T::Uniform), entry(1, read), entry(2, read), entry(3, read), entry(4, read), entry(5, T::Storage { read_only: false })],
+            })
+        };
+        let attention_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vk_attention"),
+            bind_group_layouts: &[&attention_binds],
+            push_constant_ranges: &[],
+        });
+        let room = device.limits().max_compute_workgroup_storage_size as usize;
+        let tile = [16, 8, 4].into_iter().find(|&rows| {
+            // Up to 32 KiB, what every current GPU has.
+            max_head_dim > 0 && shaders::attention_tiled_bytes(rows, max_head_dim) <= room.min(32 << 10)
+        });
+        let make_with = |label: &str, src: &str, layout: Option<&wgpu::PipelineLayout>| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
-                layout: None,
+                layout,
                 module: &module,
                 entry_point: Some("main"),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
+        let make = |label: &str, src: &str| make_with(label, src, None);
         Self {
             rmsnorm: make("vk_rmsnorm", shaders::RMSNORM),
             add_rmsnorm: make("vk_add_rmsnorm", shaders::ADD_RMSNORM),
             bias: make("vk_bias", shaders::BIAS),
             rope: make("vk_rope", shaders::ROPE),
             kv_write: make("vk_kv_write", shaders::KV_WRITE),
-            attention: make("vk_attention", shaders::ATTENTION),
+            attention: make_with("vk_attention", shaders::ATTENTION, Some(&attention_layout)),
+            attention_tiled: tile.map(|rows| {
+                (make_with("vk_attention_tiled", &shaders::attention_tiled(rows, max_head_dim), Some(&attention_layout)), rows)
+            }),
+            attention_binds,
             gated: make("vk_gated", shaders::GATED),
             gather: make("vk_gather_last", shaders::GATHER_LAST),
         }
@@ -85,8 +114,6 @@ struct StepDims {
     /// Tokens, and how many of them are the last of their sequence.
     t: usize,
     s: usize,
-    /// Sequences.
-    seqs: usize,
     mb: usize,
     off_pos: usize,
     off_seq: usize,
@@ -94,6 +121,9 @@ struct StepDims {
     off_tab: usize,
     /// Start of each RoPE table's rows in `trig`.
     trig_off: Vec<usize>,
+    /// (first row, rows) for the tiled attention, which runs if there are any.
+    tiles: Vec<(u32, u32)>,
+    off_tile: usize,
 }
 
 pub(super) struct Program {
@@ -162,9 +192,10 @@ impl Program {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })?;
+        let max_head_dim = kv_shapes.values().map(|&(_, hd)| hd).max().unwrap_or(0);
         let speed = measured_speed(&vk, &spec);
         Ok(Self {
-            pipes: vk.checked(|| Ok(Pipelines::new(vk.device())))?,
+            pipes: vk.checked(|| Ok(Pipelines::new(vk.device(), max_head_dim)))?,
             vk,
             spec,
             plan,
@@ -201,7 +232,7 @@ impl Program {
         let dims = self.check_step(step)?;
         let max_page = step.block_tables.iter().flatten().copied().max().unwrap_or(0) as usize;
         // Only what grows with the tokens: the output layer runs once a sequence.
-        let few = StepDims { t: 16, s: 0, trig_off: Vec::new(), ..dims };
+        let few = StepDims { t: 16, s: 0, trig_off: Vec::new(), tiles: Vec::new(), ..dims };
         let per_token = self.dispatches.iter().map(|d| self.cost(d, &few) / 16.0).fold(1.0, f64::max);
         let pass = ((self.speed * JOB_SECONDS / per_token) as usize).clamp(MIN_PASS_TOKENS, MAX_PASS_TOKENS);
         let t0 = std::time::Instant::now();
@@ -364,7 +395,26 @@ impl Program {
             trig_off.push(acc);
             acc += t * 2 * table.len();
         }
-        Ok(StepDims { t, s, seqs, mb, off_pos: 0, off_seq: t, off_last: 2 * t, off_tab: 2 * t + s, trig_off })
+        let tiles = self.tiles(step);
+        Ok(StepDims { tiles, off_tile: 2 * t + s + seqs * mb, t, s, mb, off_pos: 0, off_seq: t, off_last: 2 * t, off_tab: 2 * t + s, trig_off })
+    }
+
+    /// Rows that can share keys: successive tokens of one sequence. None when
+    /// most tokens stand alone, as in decoding.
+    fn tiles(&self, step: &StepInput<'_>) -> Vec<(u32, u32)> {
+        let Some((_, most)) = self.pipes.attention_tiled else { return Vec::new() };
+        let mut tiles: Vec<(u32, u32)> = Vec::new();
+        for i in 0..step.positions.len() {
+            let follows = i > 0 && step.token_seq[i] == step.token_seq[i - 1] && step.positions[i] == step.positions[i - 1] + 1;
+            match tiles.last_mut() {
+                Some((_, n)) if follows && (*n as usize) < most => *n += 1,
+                _ => tiles.push((i as u32, 1)),
+            }
+        }
+        if tiles.len() * 2 > step.positions.len() {
+            tiles.clear();
+        }
+        tiles
     }
 
     /// Grows activation, metadata, readback and KV buffers to fit the step.
@@ -390,7 +440,7 @@ impl Program {
             self.bind_groups.clear();
         }
 
-        let meta_words = 2 * d.t + d.s + d.seqs * d.mb;
+        let meta_words = d.off_tile + 2 * d.tiles.len();
         if self.meta.as_ref().is_none_or(|(_, cap)| *cap < meta_words) {
             let cap = meta_words.next_power_of_two().max(64);
             self.meta = Some((mk("vk_step_meta", (cap * 4) as u64, storage)?, cap));
@@ -453,7 +503,7 @@ impl Program {
         let input_slot = &self.slots[self.plan.slot_of[self.spec.input]];
         queue.write_buffer(input_slot, 0, bytemuck::cast_slice(step.input));
 
-        let mut meta: Vec<u32> = Vec::with_capacity(2 * d.t + d.s + d.seqs * d.mb);
+        let mut meta: Vec<u32> = Vec::with_capacity(d.off_tile + 2 * d.tiles.len());
         meta.extend_from_slice(step.positions);
         meta.extend_from_slice(step.token_seq);
         meta.extend_from_slice(step.last_token);
@@ -461,6 +511,7 @@ impl Program {
             meta.extend_from_slice(table);
             meta.extend(std::iter::repeat_n(0, d.mb - table.len()));
         }
+        meta.extend(d.tiles.iter().flat_map(|&(row, n)| [row, n]));
         let (meta_buf, _) = self.meta.as_ref().ok_or_else(|| anyhow!("meta buffer missing"))?;
         queue.write_buffer(meta_buf, 0, bytemuck::cast_slice(&meta));
 
@@ -534,6 +585,7 @@ impl Program {
                 u(d.off_seq),
                 u(d.off_tab),
                 softcap.to_bits(),
+                u(d.off_tile),
             ]),
             Dispatch::Gated { g, act, .. } => {
                 let act = match act {
@@ -566,7 +618,10 @@ impl Program {
                 (p.rope.clone(), elems_grid(self.rows(*x, d) * self.width(*x) / head_dim * (head_dim / 2)))
             }
             Dispatch::KvWrite { k, .. } => (p.kv_write.clone(), elems_grid(self.rows(*k, d) * self.width(*k) / 2)),
-            Dispatch::Attention { q, nh, .. } => (p.attention.clone(), (*nh as u32, self.rows(*q, d) as u32, 1)),
+            Dispatch::Attention { q, nh, .. } => match &p.attention_tiled {
+                Some((tiled, _)) if !d.tiles.is_empty() => (tiled.clone(), (*nh as u32, d.tiles.len() as u32, 1)),
+                _ => (p.attention.clone(), (*nh as u32, self.rows(*q, d) as u32, 1)),
+            },
             Dispatch::Gated { g, .. } => (p.gated.clone(), elems_grid(self.rows(*g, d) * self.width(*g))),
             Dispatch::Gather { x, .. } => (p.gather.clone(), elems_grid(d.s * self.width(*x))),
         }
@@ -615,7 +670,7 @@ impl Program {
                 Dispatch::Attention { q, out, layer, .. } => {
                     let l = kv(*layer)?;
                     (
-                        self.pipes.attention.get_bind_group_layout(0),
+                        self.pipes.attention_binds.clone(),
                         vec![params, meta()?, slot(*q), l.k.as_entire_binding(), l.v.as_entire_binding(), slot(*out)],
                     )
                 }

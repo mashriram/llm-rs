@@ -13,6 +13,14 @@
 - Radeon 780M, Qwen3-4B Q4_K_M, 720 tokens: 118/14.9 tok/s, CPU 64/9.7, llama.cpp b7952 on the
   same GPU 371/18.9. RTX 2000 Ada through Vulkan: 285/22.5, llama.cpp 1811/55.
 - Tried and dropped: choosing GPU or CPU by timing one matmul on each. It chose wrong for two of three models.
+- Long prompts: up to 16 successive tokens share each part of the history they read, where each
+  read all of it before. 3472 tokens of Qwen3-4B on the Radeon: 98.7 s before, 23.7 s now.
+- Open: the first server run with this change answered prompts of 2272 and 3472 tokens on the
+  Radeon with nonsense. Cause not found. Since then 97 fresh servers (80 with Qwen2.5-0.5B, 17 with
+  Qwen3-4B, three long prompts each) gave one and the same answer per prompt, and a full-size
+  stress test was the same bit for bit over 13 rounds on the Radeon and 30 on NVIDIA.
+- Checked: 525 CPU tests; kernel tests on llvmpipe, Radeon and NVIDIA; reference models on both
+  GPUs; five requests at once on the Radeon, each with the answer it gets alone.
 - Not tested: any Intel GPU, any separate Radeon card, Windows with a GPU.
 
 Next: faster Vulkan matmuls (F16 arithmetic, cooperative matrices), vision models on Vulkan, then NPUs.
