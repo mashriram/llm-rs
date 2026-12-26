@@ -140,6 +140,7 @@ impl CandleBackend {
                 let gate_active = match act_fn {
                     HiddenAct::SiLU => (&gate_input * &candle_nn::ops::sigmoid(&gate_input)?)?,
                     HiddenAct::GeLU => gate_input.gelu()?,
+                    HiddenAct::GeLUExact => gate_input.gelu_erf()?,
                     HiddenAct::ReLU2 => gate_input.relu()?.sqr()?,
                 };
 

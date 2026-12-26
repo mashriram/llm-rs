@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use llm_core::types::{InferRequest, SampleParams};
 use llm_cli::{
-    ChatMessage, load_candle_backend, log_compiled_backend_support, maybe_prepend_bos,
+    ChatMessage, encode_prompt, load_candle_backend, log_compiled_backend_support,
     render_prompt, resolve_eos_token_ids, resolve_tokenizer_path,
 };
 use llm_scheduler::engine::ServingEngine;
@@ -42,7 +42,7 @@ pub struct BenchArgs {
     #[arg(value_name = "MODEL")]
     pub model_path: String,
 
-    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    /// A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it.
     #[arg(long = "tokenizer", alias = "tokenizer-path")]
     pub tokenizer_path: Option<String>,
 
@@ -103,6 +103,7 @@ struct RequestOutcome {
 }
 
 pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     log_compiled_backend_support();
 
     args.model_path = llm_cli::models::resolve(&args.model_path)?;
@@ -116,13 +117,13 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     };
     if !tokenizer_path.exists() {
         anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer explicitly",
+            "no tokenizer at {}",
             tokenizer_path.display()
         );
     }
     let tokenizer = Arc::new(
         llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", tokenizer_path.display(), e))?,
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {:#}", tokenizer_path.display(), e))?,
     );
 
     let levels: Vec<usize> = args
@@ -147,9 +148,8 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     let prompt = render_prompt(
         &[ChatMessage { role: "user".to_string(), content: args.prompt.clone() }],
         &meta,
-    );
-    let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
-    maybe_prepend_bos(&mut prompt_tokens, &meta);
+    )?;
+    let prompt_tokens = encode_prompt(&prompt, &tokenizer, &meta)?;
 
     // One engine, loaded once, reused across every concurrency level below -
     // the realistic way a server is actually used (load once, serve many
@@ -192,7 +192,7 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
                         ignore_eos,
                     },
                     media: Default::default(),
-                    adapter: None,
+                    adapters: Default::default(),
                 };
                 engine.add_request(req)?;
 

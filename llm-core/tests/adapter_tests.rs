@@ -9,6 +9,7 @@ mod common;
 use anyhow::{anyhow, Result};
 use candle_core::{DType, Device, Tensor, D};
 use common::{write_model, Shape};
+use llm_core::adapter::AdapterMix;
 use llm_core::backend::LlmBackend;
 use llm_core::backends::candle::CandleBackend;
 use llm_core::types::BatchInput;
@@ -64,6 +65,10 @@ fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
 /// Runs one batch holding several sequences (each with its own adapter)
 /// through prefill + 2 decode steps; returns per-sequence logits rows.
 fn run(b: &CandleBackend, adapters: &[Option<u32>]) -> Result<Vec<Vec<Vec<f32>>>> {
+    run_mixes(b, &adapters.iter().map(|a| a.map(AdapterMix::one).unwrap_or_default()).collect::<Vec<_>>())
+}
+
+fn run_mixes(b: &CandleBackend, adapters: &[AdapterMix]) -> Result<Vec<Vec<Vec<f32>>>> {
     let n = adapters.len();
     let bs = b.kv_cache_config().block_size.max(1) as u32;
     let per = 16 / bs + 1;
@@ -325,6 +330,91 @@ fn m_embed_and_head(base: &HashMap<String, Tensor>) -> Result<(serde_json::Value
     Ok((serde_json::json!({"peft_type": "LORA", "r": r, "lora_alpha": alpha, "modules_to_save": ["lm_head"]}), ad, merged))
 }
 
+const METHODS: &[(&str, Builder)] = &[
+    ("lora", m_lora),
+    ("rslora_lora_bias", m_rslora_bias),
+    ("dora", m_dora),
+    ("adalora", m_adalora),
+    ("vera", m_vera),
+    ("loha", m_loha),
+    ("lokr", m_lokr),
+    ("ia3", m_ia3),
+    ("embedding_lora_and_modules_to_save", m_embed_and_head),
+];
+
+/// `base + Σ w · (merged − base)`: what a blend means, whatever the methods.
+fn blend_weights(base: &HashMap<String, Tensor>, parts: &[(&HashMap<String, Tensor>, f32)]) -> Result<HashMap<String, Tensor>> {
+    let mut out: HashMap<String, Tensor> = HashMap::new();
+    for (merged, w) in parts {
+        for (k, m) in merged.iter() {
+            let b = base.get(k).ok_or_else(|| anyhow!("{k} is not in the base model"))?;
+            let sum = out.get(k).unwrap_or(b);
+            out.insert(k.clone(), (sum + ((m - b)? * *w as f64)?)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Every pair of methods, at weights other than 1, equals the checkpoint
+/// merged with the same weights.
+#[test]
+fn blends_match_weights_merged_in_the_same_proportions() -> Result<()> {
+    let _turn = gpu_turn();
+    let base_dir = tmp("blend_base");
+    write_model(&base_dir, &shape())?;
+    let base_w = candle_core::safetensors::load(base_dir.join("model.safetensors"), &Device::Cpu)?;
+    let mut b = CandleBackend::new();
+    b.load_weights(&base_dir)?;
+    let mut merged = Vec::new();
+    // A second LoRA, so that two of one method are blended too.
+    let all: Vec<_> = METHODS.iter().chain([&("lora2", m_lora as Builder)]).collect();
+    for (i, (name, build)) in all.iter().enumerate() {
+        let (cfg, ad, m) = build(&base_w)?;
+        let dir = tmp(&format!("blend_{name}"));
+        write_adapter(&dir, cfg, &ad)?;
+        b.load_adapter(i as u32 + 1, &dir)?;
+        merged.push(m);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let dir = tmp("blend_merged");
+    let merged_run = |parts: &[(usize, f32)]| -> Result<Vec<Vec<f32>>> {
+        let parts: Vec<_> = parts.iter().map(|&(i, w)| (&merged[i], w)).collect();
+        write_merged(&base_dir, &dir, &blend_weights(&base_w, &parts)?)?;
+        let mut m = CandleBackend::new();
+        m.load_weights(&dir)?;
+        Ok(run(&m, &[None])?.swap_remove(0))
+    };
+    let mix = |parts: &[(usize, f32)]| AdapterMix::new(parts.iter().map(|&(i, w)| (i as u32 + 1, w)));
+    let plain = run(&b, &[None, None])?;
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            let (name, parts) = (format!("{} + {}", all[i].0, all[j].0), [(i, 0.6), (j, 0.3)]);
+            let got = run_mixes(&b, &[mix(&parts)?])?;
+            close(&got[0], &merged_run(&parts)?, &name)?;
+            // Next to a base sequence, only its own rows change.
+            let mixed = run_mixes(&b, &[mix(&parts)?, AdapterMix::default()])?;
+            close(&mixed[0], &got[0], &format!("{name}, mixed batch"))?;
+            close(&mixed[1], &plain[1], &format!("{name}, base row"))?;
+        }
+    }
+    // Three at once, one subtracted; and one batch with different weights.
+    let last = all.len() - 1;
+    let three = [(0, 0.5), (last, -0.4), (5, 0.8)];
+    let one = run_mixes(&b, &[mix(&three)?])?;
+    close(&one[0], &merged_run(&three)?, "three adapters")?;
+    let rows = run_mixes(&b, &[mix(&three)?, mix(&[(0, 0.5)])?, mix(&[(0, 1.0), (last, 0.25)])?, mix(&[(0, 1.0)])?])?;
+    close(&rows[0], &one[0], "three adapters, mixed weights")?;
+    close(&rows[3], &run_mixes(&b, &vec![mix(&[(0, 1.0)])?; 4])?[3], "one adapter next to blends")?;
+    // The order of the parts and zero weights do not matter; full weight on
+    // one adapter is that adapter.
+    assert_eq!(mix(&[(3, 0.5), (0, 1.0), (3, -0.5)])?, AdapterMix::one(1));
+    assert!(mix(&[(0, f32::NAN)]).is_err());
+    assert!(b.check_adapters(&AdapterMix::one(99)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&base_dir);
+    Ok(())
+}
+
 #[test]
 fn every_adapter_method_matches_its_merged_weights() -> Result<()> {
     let _turn = gpu_turn();
@@ -335,18 +425,7 @@ fn every_adapter_method_matches_its_merged_weights() -> Result<()> {
     base.load_weights(&base_dir)?;
     let plain = run(&base, &[None])?;
 
-    let methods: &[(&str, Builder)] = &[
-        ("lora", m_lora),
-        ("rslora_lora_bias", m_rslora_bias),
-        ("dora", m_dora),
-        ("adalora", m_adalora),
-        ("vera", m_vera),
-        ("loha", m_loha),
-        ("lokr", m_lokr),
-        ("ia3", m_ia3),
-        ("embedding_lora_and_modules_to_save", m_embed_and_head),
-    ];
-    for (id, (name, build)) in methods.iter().enumerate() {
+    for (id, (name, build)) in METHODS.iter().enumerate() {
         let id = id as u32 + 1;
         let (cfg, ad, merged) = build(&base_w)?;
         let ad_dir = tmp(&format!("ad_{name}"));
@@ -411,7 +490,7 @@ fn a_base_sequence_keeps_its_history_when_an_adapted_one_joins() -> Result<()> {
             need_logits: vec![true; rows.len()],
             sampling: vec![],
             penalty_tokens: vec![],
-            adapters: rows.iter().map(|r| r.2).collect(),
+            adapters: rows.iter().map(|r| r.2.map(AdapterMix::one).unwrap_or_default()).collect(),
         })?;
         Ok(o.logits.ok_or_else(|| anyhow!("no logits"))?.swap_remove(0))
     };
@@ -504,8 +583,22 @@ fn real_peft_adapters_match_peft() -> Result<()> {
         let prompt = ids("prompt");
         let want_tokens = ids("greedy");
         let want_logits: Vec<f32> = r["logits"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64().map(|x| x as f32)).collect()).unwrap_or_default();
-        let id = i as u32 + 1;
-        b.load_adapter(id, dir)?;
+        // A blend names its adapters (sibling directories) and their weights.
+        let mix = match r["parts"].as_object() {
+            Some(parts) => {
+                let mut mix = Vec::new();
+                for (j, (part, w)) in parts.iter().enumerate() {
+                    let id = (i * 100 + j) as u32 + 1000;
+                    b.load_adapter(id, &Path::new(&refs).join(part))?;
+                    mix.push((id, w.as_f64().ok_or_else(|| anyhow!("{name}: weight of {part}"))? as f32));
+                }
+                AdapterMix::new(mix)?
+            }
+            None => {
+                b.load_adapter(i as u32 + 1, dir)?;
+                AdapterMix::one(i as u32 + 1)
+            }
+        };
         let bs = b.kv_cache_config().block_size.max(1) as u32;
         let blocks: Vec<u32> = (0..(64 / bs + 1)).collect();
         let mut hist = prompt.clone();
@@ -523,7 +616,7 @@ fn real_peft_adapters_match_peft() -> Result<()> {
                 need_logits: vec![step == 0],
                 sampling: vec![],
                 penalty_tokens: vec![],
-                adapters: vec![Some(id)],
+                adapters: vec![mix.clone()],
             };
             let o = b.forward_pass(&batch)?;
             if step == 0 {
@@ -565,19 +658,8 @@ fn every_adapter_method_matches_under_tensor_parallelism() -> Result<()> {
     let base_dir = tmp("tp_base");
     write_model(&base_dir, &shape())?;
     let base_w = candle_core::safetensors::load(base_dir.join("model.safetensors"), &Device::Cpu)?;
-    let methods: &[(&str, Builder)] = &[
-        ("lora", m_lora),
-        ("rslora_lora_bias", m_rslora_bias),
-        ("dora", m_dora),
-        ("adalora", m_adalora),
-        ("vera", m_vera),
-        ("loha", m_loha),
-        ("lokr", m_lokr),
-        ("ia3", m_ia3),
-        ("embedding_lora_and_modules_to_save", m_embed_and_head),
-    ];
     let mut dirs = Vec::new();
-    for (name, build) in methods {
+    for (name, build) in METHODS {
         let (cfg, ad, _) = build(&base_w)?;
         let d = tmp(&format!("tp_ad_{name}"));
         write_adapter(&d, cfg, &ad)?;
@@ -590,11 +672,14 @@ fn every_adapter_method_matches_under_tensor_parallelism() -> Result<()> {
         single.load_adapter(i as u32 + 1, d)?;
         want.push(run(&single, &[Some(i as u32 + 1), None])?);
     }
+    // Every method at once.
+    let all = AdapterMix::new((1..=dirs.len() as u32).map(|id| (id, 0.2)))?;
+    want.push(run_mixes(&single, &[all.clone(), AdapterMix::default()])?);
 
     let group = llm_core::tp::LocalGroup::new(2);
     let handles: Vec<_> = (0..2)
         .map(|r| {
-            let (member, base_dir, dirs) = (group.member(r), base_dir.clone(), dirs.clone());
+            let (member, base_dir, dirs, all) = (group.member(r), base_dir.clone(), dirs.clone(), all.clone());
             std::thread::spawn(move || -> Result<Vec<Vec<Vec<Vec<f32>>>>> {
                 let mut b = CandleBackend::new();
                 b.set_tensor_parallel(member);
@@ -604,13 +689,14 @@ fn every_adapter_method_matches_under_tensor_parallelism() -> Result<()> {
                     b.load_adapter(i as u32 + 1, d)?;
                     out.push(run(&b, &[Some(i as u32 + 1), None])?);
                 }
+                out.push(run_mixes(&b, &[all, AdapterMix::default()])?);
                 Ok(out)
             })
         })
         .collect();
     for (r, h) in handles.into_iter().enumerate() {
         let got = h.join().map_err(|_| anyhow!("rank {r} panicked"))??;
-        for (((name, _), g), w) in methods.iter().zip(&got).zip(&want) {
+        for ((name, g), w) in METHODS.iter().map(|m| m.0).chain(["all blended"]).zip(&got).zip(&want) {
             close(&g[0], &w[0], &format!("{name} tp rank {r}"))?;
             close(&g[1], &w[1], &format!("{name} tp rank {r} (base row)"))?;
         }

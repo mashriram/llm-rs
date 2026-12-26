@@ -65,7 +65,7 @@ impl CandleBackend {
         let LoadedTensors { mut weights, quantized_weights, packed_qmatmuls, group_q4, config_rope_freqs } = loaded;
         self.group_q4 = group_q4;
 
-        let mut graph = self.build_model_graph(path, is_gguf, &mut meta, &mut weights, &quantized_weights, packed_qmatmuls)?;
+        let (mut graph, ir_check) = self.build_model_graph(path, is_gguf, &mut meta, &mut weights, &quantized_weights, packed_qmatmuls)?;
         drop_zero_biases(&mut graph, &weights)?;
         self.repack_shared_group_q4(&graph)?;
         self.prepare_dense_weights(&mut weights, &graph, config_rope_freqs)?;
@@ -90,6 +90,9 @@ impl CandleBackend {
         self.reserve_requested_kv(&meta)?;
         self.meta = Some(meta.clone());
         llm_kernel::weight_view::release_freed_memory();
+        if let Some(check) = ir_check {
+            self.run_ir_check(&check)?;
+        }
 
         Ok(meta)
     }

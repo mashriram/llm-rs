@@ -93,6 +93,10 @@ impl LlmBackend for VulkanBackend {
         self.inner.load_adapter(id, path)
     }
 
+    fn check_adapters(&self, mix: &crate::adapter::AdapterMix) -> Result<()> {
+        self.inner.check_adapters(mix)
+    }
+
     fn unload_adapter(&self, id: crate::adapter::AdapterId) {
         self.inner.unload_adapter(id)
     }

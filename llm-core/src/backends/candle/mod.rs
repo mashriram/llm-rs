@@ -8,12 +8,14 @@ use parking_lot::Mutex;
 
 use crate::types::*;
 use crate::backend::LlmBackend;
+use crate::model::arch::{Arch, RopeOrder};
 use crate::model::config::parse_config;
+use crate::model::rope::{RopeScaling, RopeTable};
 use crate::sampler::sample_logits;
-use crate::graph::{ComputeGraph, Operator, scan_tensors, build_graph, map_gguf_name};
+use crate::graph::{ComputeGraph, IrCheck, Operator, scan_tensors, build_graph, map_gguf_name};
 use crate::backends::vision::VisionEncoder;
 use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_scale};
-use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_agnostic, meta_f32_agnostic, find_meta_key};
+use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_arch, meta_f32_arch, find_meta_key};
 use crate::backends::audio::AudioEncoder;
 use crate::backends::flash_paged;
 
@@ -208,6 +210,14 @@ pub struct CandleBackend {
     use_neox_rope: bool,
     /// Rotary positions with row and column axes for image tokens.
     mrope: Option<crate::backends::attention::Mrope>,
+    /// Rotations of a stretched context by `(rotated dims, theta bits)`;
+    /// without an entry they follow from theta alone.
+    rope_tables: HashMap<(usize, u32), RopeTable>,
+    /// Attention scores are squashed to this magnitude (Gemma 2).
+    attn_softcap: Option<f32>,
+    /// What the loaded file's architecture computes; `None` when a traced
+    /// graph says so instead.
+    arch: Option<&'static Arch>,
     /// Images of the sequences in the KV cache (only kept with `mrope`).
     image_grids: Mutex<HashMap<SeqId, Vec<crate::backends::attention::ImageGrid>>>,
     /// Fixed-address GPU state pools for `Mamba2` and `GatedDeltaNet` layers
@@ -245,8 +255,8 @@ impl Drop for CandleBackend {
 
 impl CandleBackend {
     pub fn new() -> Self {
-        let explicit_dequantize = std::env::var("LLM_EXPLICIT_DEQUANTIZE").is_ok();
-        let use_vram_embeddings = std::env::var("LLM_USE_VRAM_EMBEDDINGS").is_ok();
+        let explicit_dequantize = crate::profile::env_flag("LLM_EXPLICIT_DEQUANTIZE");
+        let use_vram_embeddings = crate::profile::env_flag("LLM_USE_VRAM_EMBEDDINGS");
         let cpu_cores = crate::profile::HardwareProfile::get().cpu_cores;
         if cpu_cores > 0 && std::env::var("RAYON_NUM_THREADS").is_err() {
             std::env::set_var("RAYON_NUM_THREADS", cpu_cores.to_string());
@@ -318,6 +328,9 @@ impl CandleBackend {
             rope_dim: None,
             use_neox_rope: false,
             mrope: None,
+            rope_tables: HashMap::new(),
+            attn_softcap: None,
+            arch: None,
             image_grids: Mutex::new(HashMap::new()),
             ssm_pool: Mutex::new(crate::backends::ssm_pool::SsmStatePool::new()),
             vulkan: None,
@@ -393,7 +406,7 @@ impl LlmBackend for CandleBackend {
         // The Vulkan device program keeps its own KV pages and has only base
         // weights. A sequence must stay on one side for life, so a batch that
         // mixes base and adapted sequences runs as one step for each.
-        let adapted = |i: &usize| batch.adapters.get(*i).is_some_and(Option::is_some);
+        let adapted = |i: &usize| batch.adapters.get(*i).is_some_and(|m| !m.is_empty());
         let n = batch.seq_ids.len();
         let mixed = (0..n).any(|i| adapted(&i)) && !(0..n).all(|i| adapted(&i));
         if self.vk_resident.is_none() || !mixed || batch.cu_seqlens.len() != n + 1 {
@@ -478,6 +491,7 @@ impl LlmBackend for CandleBackend {
         self.decode_graphs.lock().disable("device ran out of memory during a step".to_string());
         self.segment_graphs.lock().disable("device ran out of memory during a step".to_string());
         drop(self.ssm_pool.lock().take_retired());
+        self.causal_mask_cache.lock().clear();
         crate::backends::cuda_graph::trim_graph_memory(&self.device);
     }
 
@@ -501,6 +515,10 @@ impl LlmBackend for CandleBackend {
 
     fn load_adapter(&self, id: crate::adapter::AdapterId, path: &Path) -> Result<()> {
         self.load_adapter_impl(id, path)
+    }
+
+    fn check_adapters(&self, mix: &crate::adapter::AdapterMix) -> Result<()> {
+        self.check_adapters_impl(mix)
     }
 
     fn unload_adapter(&self, id: crate::adapter::AdapterId) {
@@ -542,6 +560,10 @@ impl LlmBackend for CandleBackend {
     }
 
     fn sample(&self, logits: &[f32], params: &SampleParams, token_history: &[TokenId]) -> Result<TokenId> {
+        // `forward_pass` hands such a row back for exactly this answer.
+        if logits.iter().all(|l| l.is_nan()) {
+            bail!("the model produced no usable output for this request (every logit is NaN)");
+        }
         sample_logits(logits, params, token_history)
     }
 

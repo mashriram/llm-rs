@@ -292,8 +292,14 @@ impl HardwareProfile {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Whether an environment variable switches something on: it is set, and not
+/// to nothing, `0` or `false`.
+pub fn env_flag(name: &str) -> bool {
+    !matches!(std::env::var(name).as_deref(), Err(std::env::VarError::NotPresent) | Ok("") | Ok("0") | Ok("false"))
+}
+
 /// Query nvidia-smi for (total_MiB, free_MiB). Returns None on any failure.
-fn query_nvidia_smi() -> Option<(u64, u64)> {
+pub fn query_nvidia_smi() -> Option<(u64, u64)> {
     let output = Command::new("nvidia-smi")
         .args(["--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"])
         .output()
@@ -382,6 +388,16 @@ fn query_metal_vram() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_switches_an_option_off() {
+        for (value, on) in [("1", true), ("true", true), ("0", false), ("false", false), ("", false)] {
+            std::env::set_var("LLM_TEST_ENV_FLAG", value);
+            assert_eq!(env_flag("LLM_TEST_ENV_FLAG"), on, "{value:?}");
+        }
+        std::env::remove_var("LLM_TEST_ENV_FLAG");
+        assert!(!env_flag("LLM_TEST_ENV_FLAG"));
+    }
 
     const GB: u64 = 1 << 30;
 

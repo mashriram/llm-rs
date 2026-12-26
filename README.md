@@ -12,26 +12,32 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
-**Current release: `v2026.12.25`** — single unified `llm` binary, universal
-Hugging Face ATen IR + native fusion, whole-graph & piecewise CUDA Graphs,
-32-token paged KV cache with fused FlashAttention, and chunked prefill.
+**Current release: `v2026.12.26`** ([download](https://mashriram.github.io/llm-rs/),
+[what changed](https://github.com/mashriram/llm-rs/releases/latest)): models split
+over several GGUF files, GGUF files without a separate tokenizer, blended
+fine-tuning adapters, and the fixes of a full audit.
 
 ## Why `llm-rs`?
 
-- **True model-agnosticism (zero per-model Rust code for new HF architectures):**
-  Loads GGUF and Hugging Face safetensors directly via weight-driven graph
-  construction, and automatically exports any unrecognized HF architecture via
-  `torch.export` ATen IR (`scripts/export_aten_ir.py text|vision|audio`) and
-  fuses `SDPA → PagedAttention`, `Linear → MatMul`, `RMSNorm`, and `SiLU` into
-  the same fast serving runtime.
+- **Models run with their own math, or not at all:**
+  Loads GGUF and Hugging Face safetensors directly. For the families in
+  [Which models run](#which-models-run) the graph is built from the weights and
+  the settings in the file. For other Hugging Face models the engine traces the
+  model's own code with `torch.export` to ATen IR (this step needs Python with
+  PyTorch and Transformers, see [below](#models-the-engine-does-not-recognize)),
+  fuses attention, products and norms into the same fast kernels, and compares
+  the result with the model's own output before serving it. A model it cannot run
+  correctly is refused, with the reason.
 - **One hardware-aware codebase across CUDA, Metal, and CPU (x86 AVX2/AVX-512 & ARM64 NEON):**
+  There is one build for each kind of hardware (CUDA, Metal, CPU).
   `HardwareProfile::get()` inspects live GPU VRAM / unified memory, system RAM,
   and CPU SIMD at startup and dispatches cleanly with zero silent degradation.
 - **Single-stream & high-concurrency CUDA Graph engine:**
-  Captures whole-graph decode steps (dense transformers, Mamba-2 SSM, GatedDeltaNet,
-  small-E MoE, multimodal VLMs, and fused ATen IR graphs) and piecewise CUDA graph
-  segments around barrier ops (large-E MoE, CPU-offloaded PLE tables).
-- **Single native Rust binary (`llm`) — zero Python runtime required:**
+  Captures whole-graph decode steps (dense transformers, small-E MoE, multimodal
+  VLMs, and fused ATen IR graphs) and piecewise CUDA graph segments around barrier
+  ops (large-E MoE, CPU-offloaded PLE tables). Models with Mamba-2 or GatedDeltaNet
+  layers decode without captured graphs.
+- **Single native Rust binary (`llm`) — no Python needed to run it:**
   `llm serve`, `llm chat`, `llm run`, `llm pull`, `llm devices`, `llm bench`,
   and `llm graph` ship in one static-friendly CLI with an OpenAI-compatible HTTP
   server (Bearer auth, SSE streaming, `/health`, `/ready`, `/metrics`, graceful
@@ -108,9 +114,9 @@ Reproduce: start any engine's server, then
 
 | Capability | `llm-rs` | `llama.cpp` | `vLLM` |
 |---|---|---|---|
-| **Runtime** | Single native Rust binary (`llm`), zero Python runtime | C++ binary | Python + PyTorch + CUDA extensions |
-| **Hardware** | CUDA, Metal, x86 AVX2/AVX-512, ARM64 NEON (one binary) | CUDA, Vulkan, Metal, CPU | Primarily NVIDIA/AMD datacenter GPUs |
-| **New HF architecture onboarding** | Weight-driven native graph + automatic `torch.export` ATen IR + generic fusion | Hand-written C++ per model family | Hand-written Python per model family |
+| **Runtime** | Single native Rust binary (`llm`); Python only to export architectures it does not recognize | C++ binary | Python + PyTorch + CUDA extensions |
+| **Hardware** | CUDA, Metal, x86 AVX2/AVX-512, ARM64 NEON (one build per kind of GPU, or CPU only) | CUDA, Vulkan, Metal, CPU | Primarily NVIDIA/AMD datacenter GPUs |
+| **New HF architecture onboarding** | Weight-driven native graph + `torch.export` ATen IR (runs by itself where Python and PyTorch are installed) + generic fusion | Hand-written C++ per model family | Hand-written Python per model family |
 | **Paged KV + FlashAttention + Chunked Prefill** | ✅ Yes | Partial (continuous batching, no paged flash-attn) | ✅ Yes |
 | **CUDA Graphs** | ✅ Whole-graph for dense models, image models' text and ATen IR; SSM and DeltaNet layers decode without | ✅ Yes | ✅ Yes |
 | **OpenAI-compatible HTTP server** | ✅ Built-in (`llm serve`: auth, SSE, `/metrics`, SIGTERM) | ✅ Built-in | ✅ Built-in |
@@ -131,7 +137,7 @@ Reproduce: start any engine's server, then
 | **Gemma-4-E2B** | **PLE + SWA + Shared KV + Vision + Audio** | GGUF `Q4_0` + `Q8_0` | Piecewise (719/720 ops) | **88 tok/s @1**, **1,152 @32**; images and audio verified |
 | **TimesFM** | 515-op Time-Series Transformer | Declarative `graph.ir.json` | ATen/IR CUDA graph | Finite forecast tensors, zero model-specific Rust |
 
-*Also covered structurally & unit-tested: Llama 2/3, Mistral, Mixtral (pure-GPU Top-K MoE), OLMo 2/3 (post-norm), Phi 3/4 (fused QKV/gate_up), SmolLM, Qwen2-VL (2D spatial RoPE), MLX / BitsAndBytes NF4 / FP8 checkpoints.*
+*Every other family listed under [Which models run](#which-models-run) is checked on small models with random weights, not on a released checkpoint, unless it says otherwise there.*
 
 ## Status at a glance
 
@@ -140,15 +146,8 @@ Reproduce: start any engine's server, then
 - **CUDA** (NVIDIA): verified (RTX 2000 Ada, 8GB VRAM) with 32-token paged KV
   cache, fused FlashAttention, chunked prefill, whole-graph & piecewise CUDA
   Graph decode capture (see the comparison above).
-- **Verified architectures on real checkpoints:** Llama 2/3, Qwen 2/2.5/3,
-  **Qwen 3.5 (GatedDeltaNet)**, **Nemotron-3-Nano (Mamba-2 SSM)**, **Gemma 3/4**
-  (GGUF & HF safetensors), **Granite & Granite Vision**, Mistral, OLMo 2/3,
-  Phi 3/4, SmolLM, and **TimesFM** (515-op Graph IR).
-- **Universal HF ATen IR (`scripts/export_aten_ir.py text` + `aten_fuse.rs`):**
-  Any Hugging Face CausalLM can be exported via `torch.export` and automatically
-  fused into `PagedAttention`, `MatMul`, `RMSNorm`, `SiLU`, and CUDA graphs
-  with zero per-model Rust code (auto-triggered on unrecognized HF architectures
-  or via `LLM_USE_ATEN_IR=1`).
+- **Model families:** see [Which models run](#which-models-run) for what is
+  supported, how it was checked, and what is refused.
 - **Multimodal:** images on Granite Vision, Gemma-4 and Qwen3.5 (shapes,
   colours, positions, two images per prompt) and speech on Gemma-4 are
   verified on real checkpoints. Gemma-4 and Qwen3.5 see images at their own
@@ -167,37 +166,80 @@ things that only real hardware testing (not unit tests) caught.
 
 | Crate | Role |
 |---|---|
-| `llm-core` | The engine: `LlmBackend` trait, model loaders (GGUF/safetensors/AWQ/GPTQ/MLX), the Candle-based backend (`backends/candle.rs`), hardware detection (`profile/`), tokenizer, sampler, chat templates. |
+| `llm-core` | The engine: `LlmBackend` trait, model loaders (GGUF/safetensors/AWQ/GPTQ/MLX), the Candle-based backend (`backends/candle/`), hardware detection (`profile/`), tokenizer, sampler, chat templates. |
 | `llm-scheduler` | Serving engine: paged KV-cache block allocator, prefix cache, continuous-batching scheduler, the `ServingEngine` background task. |
 | `llm-cli` | CLI binaries and an Axum-based OpenAI-compatible HTTP server (SSE streaming). |
-| `llm-cluster` | Multi-node distributed inference (TCP-based today, not the USB/Zenoh mesh `goal.md` describes). |
-| `llm-kernel` | CubeCL GPU-kernel scaffolding. Not currently wired into the real inference path — see "Why no custom GPU kernels yet" below. |
+| `llm-cluster` | Tensor parallelism over TCP for `llm serve --tp-size` (see [Several GPUs or machines](#several-gpus-or-machines)). Its own `llm-cluster` program only keeps a list of the nodes that are up; it runs no inference. |
+| `llm-kernel` | The compute kernels the engine runs: paged and compressed KV attention, quantized matrix products, mixture-of-experts, Mamba-2, GatedDeltaNet, sampling, for CUDA, Metal and CPU. |
 | `llm-ffi` | C-ABI bindings for embedding llm-rs in non-Rust hosts. |
 | `llm-py` | PyO3 Python bindings with a vLLM-style `LLM`/`generate()` API. Has its own `README.md`/build flow (see below). |
 | `llm-tests` | Cross-crate integration/regression tests. |
 
-### Why no custom GPU kernels yet
+### Where the kernels come from
 
-`llm-kernel` (CubeCL-based attention/gemv/rmsnorm/rope/silu kernels) exists
-but isn't used by real inference — everything currently dispatches through
-Candle's own CUDA/Metal/CPU device backends. A CubeCL attention kernel was
-investigated and rejected with real measurements: at this project's current
-per-operator-per-layer graph granularity, the interop tax between Candle and
-CubeCL measured 12.1x versus Candle's own equivalent op — enough to erase
-the benefit before any kernel math runs. See `CHANGELOG.md`'s "part 13"
-entry for the full writeup. Performance work instead targets Candle's own
-kernel ecosystem (e.g. switching to its fused `rms_norm` kernel gave a real,
-measured 52% decode throughput improvement on Gemma-4).
+Plain tensor operations run on Candle's CUDA, Metal and CPU backends. What
+decides the speed of a model runs on `llm-kernel`'s own kernels, written for
+each kind of hardware. CubeCL is not used: moving tensors between it and Candle
+for each operation cost more than its kernels saved (`CHANGELOG.md`, "part 13").
 
 ## Supported model formats
 
-- **GGUF** — the full GGML quant family (Q4_0, Q4_K_M, Q8_0, K-quants,
-  IQ-quants, F16/BF16) via `candle_core::quantized`.
-- **HF safetensors** — plain FP16/BF16/F32 checkpoints, plus universal ATen IR
-  fallback (`graph.ir.json`) for arbitrary HF architectures.
-- **AWQ, GPTQ, MLX, BitsAndBytes NF4, FP8 / compressed-tensors** — unpacked at
-  load and packed into compact `Q4_0`/`Q8_0` `QMatMul` with VRAM-budget-aware
-  placement across CUDA, Metal, and CPU.
+- **GGUF** — F32, F16, BF16, Q4_0 to Q8_0 and the K-quants run as stored. The
+  IQ formats (IQ1 to IQ4), ternary (TQ), one- and two-bit, MXFP4, NVFP4 and FP8
+  blocks are read too, but converted at load to `Q5_K`, `Q6_K`, `Q8_0` or F16:
+  they take more memory than the file's size suggests. A model split over several
+  files (`...-00001-of-00003.gguf`) works like one file: name any of its parts.
+  Without a `tokenizer.json` next to the file, the tokenizer inside it is used.
+- **HF safetensors** — plain FP16/BF16/F32 checkpoints, plus ATen IR
+  (`graph.ir.json`) for architectures the engine does not recognize.
+- **AWQ, GPTQ, MLX, BitsAndBytes NF4, FP8 / compressed-tensors** — on CUDA, layers
+  in 4-bit groups (AWQ, GPTQ) run on their codes as stored. Everything else is
+  converted at load to a compact GGML format such as `Q4_0` or `Q8_0`, or kept
+  dense where memory allows.
+
+### Which models run
+
+These families run from GGUF and from Hugging Face files (safetensors), except
+where one is named:
+
+| Family | Notes |
+|---|---|
+| Llama 2, 3 and models built like it (InternLM 3, Mellum, IQuest Coder, CWM) | |
+| Mistral, Ministral, Mixtral | |
+| Qwen 2, 2.5, 3, and their mixture-of-experts models | |
+| Qwen 2-VL, 2.5-VL, 3-VL | text; images only where the vision part is recognized, otherwise images are refused |
+| Qwen 3.5 | with images |
+| Gemma 1, 2, 3, 4, VaultGemma | images and sound on Gemma 4; VaultGemma from Hugging Face files only |
+| Phi 3, 4 | |
+| OLMo 2, 3, OLMoE | |
+| Granite 3, Granite Vision | |
+| SmolLM 2, 3 | |
+| ERNIE 4.5, EXAONE 4, Seed-OSS, StableLM, Arcee, Nemotron | |
+| GLM 4, Helium | Hugging Face files only |
+| StarCoder 2, Nemotron-3 Nano (Mamba-2) | GGUF |
+
+How this is checked: tiny models of the families are compared, number by number,
+with the logits of transformers or llama.cpp in every test run. Released models
+of Qwen 2.5, 3 and 3.5, Gemma 3 and 4, SmolLM 3, OLMo 2, ERNIE 4.5, EXAONE 4,
+Granite and Nemotron-3 Nano were also run.
+
+**Refused, with the reason:** GPT-2, Falcon, Command R, Phi 2 and GPT-NeoX in
+GGUF; DeepSeek V2 and V3, GPT-OSS, Llama 4, Gemma 3n, GLM 4 MoE, MiniMax,
+Jamba, Falcon-H1, LFM 2, RWKV and plain Mamba; text diffusion and embedding
+models. Several of these work from Hugging Face files through tracing, for example
+Phi 2, OLMo 1, StarCoder 2, BitNet and Persimmon. GGUF files hold only weights and
+no description of the math, so a GGUF file of an unknown family cannot be traced.
+
+### Models the engine does not recognize
+
+A Hugging Face model (safetensors) whose weight names are not recognized is
+exported once: `llm` runs its exporter with the `python3` on your `PATH`
+(`python` on Windows), which needs the packages `torch`, `transformers` and
+`safetensors`. The result, `graph.ir.json`, is kept next to the model, and from
+then on Python is not used. Without Python the model fails to load, with an
+error that says what is missing. `LLM_USE_ATEN_IR=1` forces the export;
+`python scripts/export_aten_ir.py text|vision|audio --model DIR` does it by hand.
+Models in GGUF cannot be exported.
 
 ## Hardware detection
 
@@ -208,7 +250,7 @@ compile-time-only choice. A missing kernel or unsupported combination is an
 explicit error, never a silent fallback to a slower or different backend
 (set `LLM_ALLOW_CPU_FALLBACK=1` to opt into a CPU fallback instead of erroring).
 
-Useful environment variables:
+Useful environment variables (`0`, `false` or nothing leave a switch off):
 
 | Variable | Effect |
 |---|---|
@@ -217,7 +259,7 @@ Useful environment variables:
 | `LLM_USE_VRAM_EMBEDDINGS` | Same as `--use-vram-embeddings`: keep embedding tables on GPU instead of system RAM. |
 | `LLM_KV_DTYPE` | KV-cache storage: `f16`, `q8`, `q4` or `auto` (default: the widest that fits the context, checked against exact predictions at load). |
 | `LLM_IMAGE_MAX_TOKENS` | Most embeddings one image may take on models that see images at their own size. Lower is faster and uses less context. |
-| `LLM_ALLOW_CPU_FALLBACK` | Opt into a silent CPU fallback instead of erroring on a backend/kernel mismatch. |
+| `LLM_ALLOW_CPU_FALLBACK` | Run on the CPU, with a warning, when the GPU fails to start, instead of stopping with an error. |
 | `LLM_PROFILE_STEP=1` | Print a per-operator-category timing breakdown for one forward pass (matmul/norm/rope/attention/...) — used throughout this project's own perf work. |
 
 ## Installing
@@ -286,7 +328,7 @@ llm pull Qwen/Qwen2.5-3B-Instruct-GGUF
 | **Apple Silicon (16–64+ GB Unified)** | `--features metal` | GGUF `Q4_K_M`/`Q8_0` or `mlx-community/*` safetensors | Unified memory lets large models (8B–32B+) run fully on Metal without PCIe transfers. |
 | **x86_64 CPU (AVX2 / AVX-512)** | default (CPU) | GGUF `Q4_K_M` or `Q4_0` (0.5B–8B) | `RAYON_NUM_THREADS` auto-tunes to physical cores; keep models within ~70% of free RAM. |
 | **ARM64 CPU (NEON — Pi / Graviton)** | default (CPU) | GGUF `Q4_0` / `Q4_K_M` (0.5B–3B) | Use `llm devices` to confirm `NEON=true` and available RAM before pulling. |
-| **Any brand-new HF architecture** | any of the above | HF safetensors directory | Unrecognized HF architectures auto-export via `scripts/export_aten_ir.py text` (or force with `LLM_USE_ATEN_IR=1`). |
+| **Any brand-new HF architecture** | any of the above | HF safetensors directory | Needs Python with PyTorch once, see [Models the engine does not recognize](#models-the-engine-does-not-recognize). |
 
 `llm-py` (Python bindings) builds separately via `maturin` — see
 `llm-py/README.md`.
@@ -315,7 +357,7 @@ Do all of it in the browser instead. `llm ui` prints an address that contains th
 llm ui
 ```
 
-Chat interactively (supports inline `/image <path>` and `/audio <path>` for multimodal models; `tokenizer.json` is auto-discovered next to the model):
+Chat interactively (supports inline `/image <path>` and `/audio <path>` for multimodal models; the tokenizer is the `tokenizer.json` next to the model, else the one inside the GGUF file):
 
 ```bash
 llm chat <path/to/model.gguf>
@@ -330,8 +372,38 @@ llm run <path/to/model.gguf> "Explain the theory of relativity in 2 sentences."
 Run an OpenAI-compatible HTTP server (`/v1/chat/completions`, `/v1/models`, `/health`, `/ready`, `/metrics`):
 
 ```bash
-llm serve <path/to/model.gguf> --port 8080 --api-key <secret>
+LLM_API_KEY=<secret> llm serve <path/to/model.gguf> --port 8080
 ```
+
+`--api-key` does the same, but other users of the machine can see a command
+line. At most 1024 requests wait at once (`--max-waiting`); further ones get
+status 429 and can be sent again later. Fields of a request the server does not
+support are refused with status 400, not ignored. `/health` and `/ready` answer
+503 with the reason when the engine cannot go on.
+
+### Several GPUs or machines
+
+`llm serve` can split a model over several GPUs or machines (tensor
+parallelism). Start one process per rank; rank 0 answers the requests:
+
+```bash
+# rank 0, and the same with --tp-rank 1 for the second
+llm serve MODEL --tp-size 2 --tp-rank 0 --tp-peers 127.0.0.1:29500,127.0.0.1:29501
+```
+
+- `--tp-peers` lists the address of every rank in order and is the same for all.
+  Each rank uses the GPU with its own number unless `--gpu-id` says otherwise.
+- Give every rank the same model file and the same options. Ranks that loaded
+  another model, context or KV cache format are refused; two quantizations of
+  one model are not told apart.
+- Between machines, set the same secret `LLM_TP_KEY` on every rank and use a
+  network you trust. The key keeps others from joining; the traffic itself is
+  not encrypted.
+- Adapters are loaded by every rank from the same path.
+- If a rank fails a request, that request fails and the group goes on. If a rank
+  is gone, all of them have to be started again.
+- Models with Mamba-2 or GatedDeltaNet layers, and those that run from a
+  `graph.ir.json`, cannot be split.
 
 Check what hardware was detected without loading a model:
 
@@ -351,7 +423,7 @@ Execute a declarative Graph IR / HF-exported ATen IR model (`graph.ir.json`):
 llm graph <path/to/model-dir>
 ```
 
-Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to the model), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
+Subcommands share `--tokenizer <path>` (a `tokenizer.json`, or a GGUF file to take it from; only needed to override the model's own), `--mmproj <path>`, `--explicit-dequantize`, and `--use-vram-embeddings` where applicable.
 
 ### The page and the command line do the same
 
@@ -362,7 +434,7 @@ Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to 
 | Delete a model, measure its speed | `llm rm`, `llm bench` |
 | Instructions, temperature, top-p, top-k, repetition penalty, answer length | `llm chat` options, or the same fields of an API request |
 | Attach images and sound, or record your voice | `llm run --image FILE --audio FILE`, `/image` and `/audio` in `llm chat` |
-| Choose a fine-tuning adapter | `llm serve --lora-dir`, then its name as `model` in a request |
+| Choose fine-tuning adapters and blend them | `llm chat --adapter legal=0.7 --adapter french=0.3`, also for `llm run`; `llm serve --lora NAME=PATH --blend mix=legal:0.7,french:0.3` |
 | Saved chats | `llm chats list`, `show`, `rm` |
 | Tools for models (MCP) | `llm tools list`, `add`, `on`, `off`, `rm` |
 | Metrics, this computer | `llm dashboard`, `llm devices` |
@@ -382,7 +454,7 @@ run as programs with your rights, so add only those you trust.
 
 ### Watching a server
 
-Open `http://HOST:PORT/dashboard` in a browser, or run
+Open `http://HOST:PORT/dashboard` of a model server (`llm serve`) in a browser, or run
 `llm dashboard --url http://HOST:PORT` in a terminal: throughput, requests, KV
 cache, time to first token and memory, live. Prometheus can scrape `/metrics`.
 With `--api-key`, both need the key: Prometheus sends it as a bearer token, a

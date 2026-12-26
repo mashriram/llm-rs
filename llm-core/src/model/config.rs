@@ -2,7 +2,11 @@ use std::path::Path;
 use std::fs::File;
 use std::io::Read;
 use anyhow::{Result, anyhow};
+use crate::model::arch::{Arch, Window};
 use crate::types::{ModelMeta, WeightDtype, HiddenAct};
+
+/// More layers than any model has; a larger number is a damaged file's.
+pub(crate) const MAX_LAYERS: usize = 10_000;
 
 pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     let mut file = File::open(path)?;
@@ -11,27 +15,6 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
 
     let val: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|e| anyhow!("Failed to parse config.json: {}", e))?;
-
-    // All major HF pre-quantized formats (AWQ, GPTQ, MLX, compressed-tensors
-    // FP8/W4A16, bitsandbytes NF4/FP4) are handled at load time in
-    // `CandleBackend::load_weights` and packed directly into compact `QMatMul`
-    // weights so they fit in VRAM on 8 GB GPUs across CUDA, Metal, and CPU.
-    if let Some(qc) = val.get("quantization_config") {
-        let method = qc.get("quant_method").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let lower = method.to_lowercase();
-        let known = matches!(
-            lower.as_str(),
-            "awq" | "gptq" | "compressed-tensors" | "bitsandbytes" | "bnb" | "bnb_4bit"
-                | "fp8" | "fbgemm_fp8" | "nvfp4" | "mxfp4" | "mxfp8" | "modelopt"
-                | "bitnet" | "ternary" | "bitlinear" | "unknown"
-        );
-        if !known {
-            tracing::warn!(
-                "config.json declares quantization_config.quant_method = '{}' — will attempt standard loading if weights are unquantized",
-                method
-            );
-        }
-    }
 
     // Real multimodal HF configs (LLaVA-style, Qwen2-VL, Gemma3/Gemma4, ...)
     // commonly nest the actual text-decoder dimensions under a `text_config`
@@ -49,8 +32,11 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // to `text_config` only when the top-level key is absent.
     let text_config = val.get("text_config");
     let lookup = |key: &str| -> Option<&serde_json::Value> {
-        val.get(key).or_else(|| text_config.and_then(|tc| tc.get(key)))
+        let set = |v: &&serde_json::Value| !v.is_null();
+        val.get(key).filter(set).or_else(|| text_config.and_then(|tc| tc.get(key)).filter(set))
     };
+    // `None`: not run by the native graph, whose loader refuses it.
+    let arch = Arch::of_config(&val).ok();
 
     let vocab_size = lookup("vocab_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("vocab_size missing from config"))? as usize;
     let hidden_size = lookup("hidden_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("hidden_size missing from config"))? as usize;
@@ -59,13 +45,22 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     if num_attention_heads == 0 {
         return Err(anyhow!("num_attention_heads must be nonzero (malformed config.json)"));
     }
+    if num_hidden_layers > MAX_LAYERS {
+        return Err(anyhow!("config.json declares {num_hidden_layers} layers (malformed config.json)"));
+    }
 
     let num_key_value_heads = lookup("num_key_value_heads").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(num_attention_heads);
     let head_dim = lookup("head_dim").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(hidden_size / num_attention_heads);
 
     let intermediate_size = lookup("intermediate_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("intermediate_size missing from config"))? as usize;
     let max_position_embeddings = lookup("max_position_embeddings").and_then(|v| v.as_u64()).unwrap_or(2048) as usize;
-    let mut rope_theta = lookup("rope_theta").and_then(|v| v.as_f64()).unwrap_or(10000.0) as f32;
+    // transformers 5 writes the base into `rope_parameters` only.
+    let rope_parameters = lookup("rope_parameters").or_else(|| lookup("rope_scaling"));
+    let mut rope_theta = rope_parameters
+        .and_then(|r| r.get("rope_theta"))
+        .and_then(|v| v.as_f64())
+        .or_else(|| lookup("rope_theta").and_then(|v| v.as_f64()))
+        .unwrap_or_else(|| arch.map_or(10_000.0, |a| a.hf_theta.into())) as f32;
 
     // Gemma3/Gemma4-style hybrid local/global attention: real HF configs
     // (confirmed against `mlx-community/gemma-4-e2b-it-4bit`'s own
@@ -119,12 +114,43 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
             ));
         }
     }
-    let sliding_window_pattern: Option<Vec<bool>> = lookup("layer_types")
+    let mut sliding_window = lookup("sliding_window").and_then(|v| v.as_u64()).map(|v| v as usize).filter(|&w| w > 0);
+    let states_window = val.get("sliding_window").or_else(|| text_config?.get("sliding_window")).is_some();
+    if !states_window && arch.is_some_and(|a| a.hf_window == Window::Period) {
+        // The default of every model of this kind.
+        sliding_window = Some(4096);
+    }
+    let declared: Option<Vec<bool>> = lookup("layer_types")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().map(|v| v.as_str() == Some("sliding_attention")).collect());
-    let sliding_window = lookup("sliding_window").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let sliding_window_pattern = match (declared, arch.map(|a| (a, a.hf_window))) {
+        (Some(p), _) => Some(p),
+        (None, Some((a, Window::Period))) => {
+            let period = lookup("sliding_window_pattern")
+                .and_then(|v| v.as_u64().map(|n| n as usize).or_else(|| v.as_str().map(str::len)));
+            sliding_window.and_then(|_| a.sliding_layers(period, num_hidden_layers))
+        }
+        (None, Some((_, Window::AllLayers))) => sliding_window.map(|_| vec![true; num_hidden_layers]),
+        (None, Some((_, Window::OnRequest))) if lookup("use_sliding_window").and_then(|v| v.as_bool()) == Some(true) => {
+            let first = lookup("max_window_layers").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            sliding_window.map(|_| (0..num_hidden_layers).map(|i| i >= first).collect())
+        }
+        _ => None,
+    };
+    let windowed = sliding_window.is_some();
+    if !windowed && sliding_window_pattern.is_some() {
+        // Sliding layers without a window see everything.
+        sliding_window = Some(max_position_embeddings);
+    }
+    // SmolLM3 lists 1 for the layers that DO rotate.
+    let no_rope_layers = match lookup("no_rope_layers").and_then(|v| v.as_array()) {
+        Some(uses) => uses.iter().map(|v| v.as_bool() == Some(false) || v.as_u64() == Some(0)).collect(),
+        None => arch.map_or_else(
+            || vec![false; num_hidden_layers],
+            |a| a.no_rope_layers(a.hf_rope, sliding_window_pattern.as_deref().filter(|_| windowed), num_hidden_layers),
+        ),
+    };
     let shared_kv_layers = lookup("num_kv_shared_layers").and_then(|v| v.as_u64()).map(|v| v as usize);
-    let rope_parameters = lookup("rope_parameters");
     let rope_theta_full = rope_parameters
         .and_then(|rp| rp.get("full_attention"))
         .and_then(|t| t.get("rope_theta"))
@@ -132,8 +158,10 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     let rope_theta_swa = rope_parameters
         .and_then(|rp| rp.get("sliding_attention"))
         .and_then(|t| t.get("rope_theta"))
+        .or_else(|| lookup("rope_local_base_freq"))
         .and_then(|v| v.as_f64())
-        .map(|v| v as f32);
+        .map(|v| v as f32)
+        .or(arch.and_then(|a| a.sliding_theta));
     // `rope_parameters.full_attention.rope_theta`, when present, is this
     // family's real primary/non-sliding rope_theta - takes priority over
     // the flat `rope_theta` field read above (which this family's configs
@@ -149,7 +177,10 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // `head_dim` computed above serves sliding-window layers via
     // `ModelMeta::get_head_dim`'s swa branch.
     let key_length_swa = Some(head_dim);
-    let key_length = lookup("global_head_dim").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let key_length = match lookup("per_layer_config") {
+        Some(v) => full_layer_head_dim(v, lookup("layer_types"))?,
+        None => lookup("global_head_dim").and_then(|v| v.as_u64()).map(|v| v as usize),
+    };
 
     let torch_dtype = lookup("torch_dtype").or_else(|| lookup("dtype")).and_then(|v| v.as_str()).unwrap_or("float16");
     let weight_dtype = match torch_dtype {
@@ -159,7 +190,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         _ => WeightDtype::F16,
     };
 
-    let rms_norm_eps = lookup("rms_norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
+    let rms_norm_eps = ["rms_norm_eps", "layer_norm_eps", "norm_epsilon", "norm_eps"].into_iter().find_map(lookup).and_then(|v| v.as_f64()).unwrap_or(1e-5) as f32;
     let tie_word_embeddings = lookup("tie_word_embeddings").and_then(|v| v.as_bool()).unwrap_or(false);
     // Matches candle.rs's GGUF-metadata activation detection: substring match
     // so variants like "gelu_new"/"gelu_pytorch_tanh" still resolve to GeLU,
@@ -185,11 +216,15 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // file/candle.rs) exists to prevent.
     let hidden_act_raw = lookup("hidden_act").or_else(|| lookup("hidden_activation"));
     let hidden_act = match hidden_act_raw.and_then(|v| v.as_str()) {
-        Some(s) if s.contains("gelu") => HiddenAct::GeLU,
-        Some(s) if s.contains("silu") || s.contains("swish") => HiddenAct::SiLU,
+        // The first Gemma's config says "gelu" and means the tanh form.
+        Some(s) if s.contains("gelu") && arch.is_some_and(|a| a.act == HiddenAct::GeLU) => HiddenAct::GeLU,
+        Some("gelu_new" | "gelu_pytorch_tanh" | "gelu_fast" | "gelu_accurate") => HiddenAct::GeLU,
+        Some("gelu" | "gelu_python") => HiddenAct::GeLUExact,
+        Some("silu" | "swish") => HiddenAct::SiLU,
+        Some("relu2") => HiddenAct::ReLU2,
         Some(other) => return Err(anyhow!(
             "config.json's hidden_act = \"{other}\" is not a recognized activation \
-             function (this codebase currently supports SiLU and GeLU variants only) - \
+             function (SiLU, GeLU and squared ReLU are) - \
              defaulting silently here would run the wrong MLP math with no warning"
         )),
         None => return Err(anyhow!(
@@ -197,22 +232,6 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
              MLP activation function without guessing, which risks running the wrong MLP \
              math silently"
         )),
-    };
-
-    let no_rope_layers = if let Some(arr) = val.get("no_rope_layers").and_then(|v| v.as_array()) {
-        arr.iter().map(|v| {
-            if let Some(b) = v.as_bool() {
-                b
-            } else if let Some(i) = v.as_i64() {
-                i != 0
-            } else if let Some(u) = v.as_u64() {
-                u != 0
-            } else {
-                false
-            }
-        }).collect()
-    } else {
-        vec![false; num_hidden_layers]
     };
 
     let mut has_vision_encoder = false;
@@ -334,7 +353,10 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // see `is_gemma_arch`'s doc comment for why this must not be duplicated independently.
     let is_gemma = crate::types::is_gemma_arch(model_type, &architectures);
 
-    let ple_dim = lookup("hidden_size_per_layer_input").and_then(|v| v.as_u64()).map(|v| v as usize);
+    // `Some` also selects Gemma-4's other math (value norm, unscaled scores),
+    // which its large models without per-layer embeddings share.
+    let ple_dim = lookup("hidden_size_per_layer_input").and_then(|v| v.as_u64()).map(|v| v as usize)
+        .or(arch.filter(|a| a.gguf.contains(&"gemma4")).map(|_| 0));
 
     // Real, generic BOS-prepending signal (not an `is_gemma` special case -
     // see `ModelMeta::add_bos_token`'s own doc comment): `bos_token_id` is
@@ -362,9 +384,14 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         })
         .or_else(|| path.parent().and_then(|d| std::fs::read_to_string(d.join("chat_template.jinja")).ok()))
         .filter(|t| !t.trim().is_empty());
+    // Either the text itself or `{"content": text, ..}`.
+    let token_text = |key: &str| {
+        let token = tokenizer_config.as_ref()?.get(key)?;
+        token.as_str().or_else(|| token.get("content")?.as_str()).map(str::to_string)
+    };
     // Prepend BOS when the tokenizer says so, or - when it says nothing - when
-    // the model's own chat template opens with `bos_token` (HF renders it as
-    // text; our renderer leaves it empty and prepends the id instead).
+    // the model's own chat template opens with `bos_token`. A prompt that
+    // already starts with it does not get a second one.
     let add_bos_token = tokenizer_config.as_ref()
         .and_then(|v| v.get("add_bos_token").and_then(|b| b.as_bool()))
         .unwrap_or_else(|| chat_template.as_deref().map(|t| t.contains("bos_token")).unwrap_or(false));
@@ -404,7 +431,8 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         .map(|v| v as usize);
     let norm_topk_prob = lookup("norm_topk_prob")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        // The families that have the field leave it off; Mixtral has none.
+        .unwrap_or(!matches!(crate::model::arch::hf_model_type(&val), Some("qwen2_moe" | "qwen3_moe" | "olmoe")));
 
     Ok(ModelMeta {
         vocab_size,
@@ -456,10 +484,38 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         norm_topk_prob,
         arch: model_type.to_string(),
         chat_template,
-        eos_token_str: if is_gemma { Some("<end_of_turn>".to_string()) } else { None },
+        eos_token_str: token_text("eos_token"),
+        bos_token_str: token_text("bos_token"),
         add_bos_token,
         bos_token_id,
     })
+}
+
+/// Newer transformers write Gemma-4's `global_head_dim` as `per_layer_config`:
+/// `{"5": {"head_dim": 512}}`, one entry for each full-attention layer.
+fn full_layer_head_dim(config: &serde_json::Value, layer_types: Option<&serde_json::Value>) -> anyhow::Result<Option<usize>> {
+    let unsupported = || anyhow!("config.json sets per_layer_config to {config}; only one head_dim for all full-attention layers is implemented");
+    let layers = config.as_object().ok_or_else(unsupported)?;
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let full: std::collections::BTreeSet<String> = layer_types
+        .and_then(|v| v.as_array())
+        .ok_or_else(unsupported)?
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.as_str() == Some("full_attention"))
+        .map(|(i, _)| i.to_string())
+        .collect();
+    let mut dims = std::collections::BTreeSet::new();
+    for set in layers.values() {
+        let set = set.as_object().filter(|s| s.len() == 1).ok_or_else(unsupported)?;
+        dims.insert(set.get("head_dim").and_then(|v| v.as_u64()).ok_or_else(unsupported)?);
+    }
+    if dims.len() != 1 || layers.len() != full.len() || !layers.keys().all(|k| full.contains(k)) {
+        return Err(unsupported());
+    }
+    Ok(dims.first().map(|d| *d as usize))
 }
 
 #[cfg(test)]
@@ -498,13 +554,13 @@ mod hidden_act_tests {
     }
 
     /// A real but unrecognized `hidden_act` value (this codebase only
-    /// supports SiLU/GeLU today) must also be a clear error, not silently
+    /// supports SiLU/GeLU/squared ReLU today) must also be a clear error, not silently
     /// treated as SiLU.
     #[test]
     fn unrecognized_hidden_act_is_an_error_not_a_silent_default() {
-        let path = write_config(&std::env::temp_dir(), r#", "hidden_act": "relu""#);
+        let path = write_config(&std::env::temp_dir(), r#", "hidden_act": "xielu""#);
         let err = parse_config(&path).unwrap_err();
-        assert!(err.to_string().contains("relu"));
+        assert!(err.to_string().contains("xielu"));
     }
 
     #[test]

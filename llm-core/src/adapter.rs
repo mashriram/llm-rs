@@ -25,8 +25,71 @@ use candle_core::{DType, Device, Tensor, D};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Adapter id carried by a request (`None` = base model).
+/// A loaded adapter.
 pub type AdapterId = u32;
+
+/// The adapters a sequence generates with and their weights; empty = the base
+/// model. The blended model is the base plus `weight · (adapted − base)` summed
+/// over the adapters, for every method.
+///
+/// Sorted by id, each id once, no zero weight: equal blends compare equal
+/// however they were written down.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterMix(std::sync::Arc<[(AdapterId, f32)]>);
+
+impl AdapterMix {
+    pub fn new(parts: impl IntoIterator<Item = (AdapterId, f32)>) -> Result<Self> {
+        let mut sum = std::collections::BTreeMap::new();
+        for (id, w) in parts {
+            *sum.entry(id).or_insert(0f32) += w;
+        }
+        if let Some((_, w)) = sum.iter().find(|(_, w)| !w.is_finite()) {
+            bail!("adapter weight {w} is not a finite number");
+        }
+        Ok(Self(sum.into_iter().filter(|(_, w)| *w != 0.0).collect()))
+    }
+
+    /// One adapter, as trained.
+    pub fn one(id: AdapterId) -> Self {
+        Self([(id, 1.0)].into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn parts(&self) -> &[(AdapterId, f32)] {
+        &self.0
+    }
+
+    pub fn uses(&self, id: AdapterId) -> bool {
+        self.0.iter().any(|p| p.0 == id)
+    }
+
+    /// At most one adapter, at full weight.
+    pub fn is_plain(&self) -> bool {
+        matches!(*self.0, [] | [(_, 1.0)])
+    }
+
+    fn bits(&self) -> impl Iterator<Item = (AdapterId, u32)> + '_ {
+        self.0.iter().map(|&(id, w)| (id, w.to_bits()))
+    }
+}
+
+impl PartialEq for AdapterMix {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits().eq(other.bits())
+    }
+}
+
+impl Eq for AdapterMix {}
+
+impl std::hash::Hash for AdapterMix {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        self.bits().for_each(|p| p.hash(state));
+    }
+}
 
 /// `W x` replaced for one linear layer by
 /// `post ⊙ (out ⊙ (W (x ⊙ in) + s·B A (x ⊙ in) + ΔW (x ⊙ in)) + bias)`
@@ -86,9 +149,52 @@ pub struct Adapter {
     /// tied `lm_head`), by base weight name -> shape. They must match the
     /// model's own weights in shape; the model's weights are used.
     pub base_copies: HashMap<String, Vec<usize>>,
+    /// `general.architecture` of a GGUF adapter, whose layers have the row
+    /// order of that architecture's GGUF files; PEFT ones have Hugging Face's.
+    pub gguf_arch: Option<String>,
+}
+
+/// Row order of the Q and K projections, whose rotated pairs GGUF files of
+/// some architectures store side by side ([`crate::model::arch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowOrder {
+    HuggingFace,
+    Gguf,
 }
 
 impl LinearAdapter {
+    /// Brings everything that goes by output row of a Q or K projection with
+    /// `heads` heads into the order of the base weight, `to`.
+    pub fn reorder_rows(&mut self, heads: usize, to: RowOrder) -> Result<()> {
+        let reorder = |t: &mut Tensor| -> Result<()> {
+            let rows = t.dim(0)?;
+            if heads == 0 || rows % (2 * heads) != 0 {
+                bail!("adapter: {rows} rows do not divide into {heads} attention heads");
+            }
+            let (dim, half) = (rows / heads, rows / heads / 2);
+            let from = |i: usize| match to {
+                RowOrder::Gguf => i % 2 * half + i / 2,
+                RowOrder::HuggingFace => i % half * 2 + i / half,
+            };
+            let index: Vec<u32> = (0..rows).map(|r| (r / dim * dim + from(r % dim)) as u32).collect();
+            *t = t.index_select(&Tensor::new(index, t.device())?, 0)?;
+            Ok(())
+        };
+        if let Some(lr) = &mut self.low_rank {
+            reorder(&mut lr.b)?;
+            lr.b_bias.as_mut().map_or(Ok(()), reorder)?;
+        }
+        for v in [&mut self.post_scale, &mut self.dora_magnitude] {
+            if let Some(t) = v {
+                *t = t.flatten_all()?;
+            }
+        }
+        [&mut self.delta, &mut self.out_scale, &mut self.post_scale, &mut self.dora_magnitude, &mut self.replace, &mut self.replace_bias]
+            .into_iter()
+            .flatten()
+            .try_for_each(reorder)
+    }
+
     /// DoRA: `out_scale = m / ‖W + s·B A‖₂` per output row. `w` is the base
     /// weight `[out, in]` (dequantized), as PEFT computes it.
     pub fn resolve_dora(&mut self, w: &Tensor) -> Result<()> {
@@ -492,7 +598,7 @@ fn load_gguf(path: &Path) -> Result<Adapter> {
     }
     let alpha = c.metadata.get("adapter.lora.alpha").and_then(|v| v.to_f32().ok()).unwrap_or(0.0) as f64;
     let names: Vec<String> = c.tensor_infos.keys().cloned().collect();
-    let mut out = Adapter { method: "LORA (gguf)".into(), ..Default::default() };
+    let mut out = Adapter { method: "LORA (gguf)".into(), gguf_arch: s("general.architecture"), ..Default::default() };
     for n in &names {
         let Some(base) = n.strip_suffix(".lora_a") else { continue };
         if base == "token_embd.weight" {
@@ -534,6 +640,24 @@ mod tests {
         assert!(pattern_matches("model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.q_proj")?);
         assert!(!pattern_matches("proj", "model.layers.0.self_attn.q_proj")?);
         assert!(pattern_matches(".*q_proj", "x").is_err());
+        Ok(())
+    }
+
+    /// What the converters do to the weight: `reshape(heads, 2, d/2, in)`,
+    /// swap the middle axes, flatten.
+    #[test]
+    fn rows_are_reordered_as_the_gguf_converter_does() -> Result<()> {
+        let (heads, d) = (3, 8);
+        let w = Tensor::arange(0f32, (heads * d) as f32, &Device::Cpu)?.reshape((heads * d, 1))?;
+        let want = w.reshape((heads, 2, d / 2, 1))?.transpose(1, 2)?.contiguous()?.reshape((heads * d, 1))?;
+        let mut la = LinearAdapter { delta: Some(w.clone()), dora_magnitude: Some(w.t()?), ..Default::default() };
+        la.reorder_rows(heads, RowOrder::Gguf)?;
+        let rows = |t: &Option<Tensor>| -> Result<Vec<f32>> { Ok(t.as_ref().context("lost")?.flatten_all()?.to_vec1()?) };
+        assert_eq!(rows(&la.delta)?, want.flatten_all()?.to_vec1::<f32>()?);
+        assert_eq!(rows(&la.dora_magnitude)?, rows(&la.delta)?);
+        la.reorder_rows(heads, RowOrder::HuggingFace)?;
+        assert_eq!(rows(&la.delta)?, w.flatten_all()?.to_vec1::<f32>()?);
+        assert!(la.reorder_rows(5, RowOrder::Gguf).is_err());
         Ok(())
     }
 

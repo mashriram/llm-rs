@@ -201,12 +201,13 @@ impl CandleBackend {
         self.key_centers.lock().measuring = false;
         self.key_centers.lock().angles.clear();
         self.drop_kv_pools();
-        let mut votes = [run?];
+        // A format asked for on one rank is meant for all.
+        let mut votes = [run?, chosen as u8 as f32];
         if let Some(tp) = &self.tp {
             tp.all_reduce_sum(&mut votes)?;
             votes[0] /= tp.world_size() as f32;
         }
-        let divergence = votes[0];
+        let (divergence, chosen) = (votes[0], votes[1] > 0.0);
         // NaN counts as too much.
         let fits = divergence <= MOST_DIVERGENCE;
         println!("  [kv] {dtype:?} pages: predictions differ by {divergence:.4} nats from exact KV");

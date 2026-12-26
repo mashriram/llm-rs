@@ -228,8 +228,10 @@ pub struct ModelMeta {
     pub arch: String,
     /// Raw Jinja2 chat template string from tokenizer.chat_template GGUF metadata
     pub chat_template: Option<String>,
-    /// EOS token string (e.g. "<|im_end|>", "<end_of_turn>")
+    /// The tokenizer's end and begin tokens as text; chat templates write them.
     pub eos_token_str: Option<String>,
+    #[serde(default)]
+    pub bos_token_str: Option<String>,
     /// Whether this tokenizer's own convention is to prepend a BOS token to
     /// every prompt (GGUF's real `tokenizer.ggml.add_bos_token` / HF's real
     /// `tokenizer_config.json`'s `add_bos_token`) - a real, generic signal,
@@ -279,7 +281,7 @@ impl ModelMeta {
 
     pub fn get_head_dim(&self, l_idx: usize) -> usize {
         if self.is_swa_layer(l_idx) {
-            self.key_length_swa.unwrap_or(256)
+            self.key_length_swa.or(self.key_length).unwrap_or(self.head_dim)
         } else {
             self.key_length.unwrap_or(self.head_dim)
         }
@@ -287,7 +289,7 @@ impl ModelMeta {
 
     pub fn get_rope_theta(&self, l_idx: usize) -> f32 {
         if self.is_swa_layer(l_idx) {
-            self.rope_theta_swa.unwrap_or(10000.0)
+            self.rope_theta_swa.unwrap_or(self.rope_theta)
         } else {
             self.rope_theta
         }
@@ -302,6 +304,12 @@ impl ModelMeta {
     }
 }
 
+
+/// Tokens that end a turn or a text in one chat format or another. A model
+/// whose vocabulary has one stops there, whether its files say so or not.
+pub const END_TOKENS: &[&str] = &[
+    "<|im_end|>", "<end_of_turn>", "<turn|>", "<|eot_id|>", "<|eom_id|>", "<|end|>", "<|end_of_text|>", "<|endoftext|>", "</s>",
+];
 
 /// Weight quantization format. Maps to MLC-LLM's dtype strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,8 +386,8 @@ pub struct InferRequest {
     pub sample_params: SampleParams,
     /// Images/audio for this request's prompt (empty for text-only).
     pub media: MediaInputs,
-    /// Fine-tuning adapter to generate with (`None` = base model).
-    pub adapter: Option<crate::adapter::AdapterId>,
+    /// Fine-tuning adapters to generate with (empty = base model).
+    pub adapters: crate::adapter::AdapterMix,
 }
 
 // `SampleParams` is re-exported from `llm_kernel` above.
@@ -408,9 +416,9 @@ pub struct BatchInput {
     /// Token history per sequence, filled only for rows whose repetition
     /// penalty is active (empty otherwise).
     pub penalty_tokens: Vec<Vec<TokenId>>,
-    /// Per-sequence fine-tuning adapter (`None` = base model), aligned with
-    /// `seq_ids`. Empty = no adapters in this batch.
-    pub adapters: Vec<Option<crate::adapter::AdapterId>>,
+    /// Per-sequence fine-tuning adapters, aligned with `seq_ids`. Empty = no
+    /// adapters in this batch.
+    pub adapters: Vec<crate::adapter::AdapterMix>,
 }
 
 impl BatchInput {
@@ -446,5 +454,8 @@ impl BatchInput {
 pub struct BatchOutput {
     pub seq_ids: Vec<SeqId>,
     pub next_tokens: Vec<TokenId>,     // one per sequence
-    pub logits: Option<Vec<Vec<f32>>>, // only populated if caller needs raw logits
+    /// Raw logits of the rows the caller asked for (the others are empty). A
+    /// row without a single number is always here: its `next_tokens` entry
+    /// means nothing, and sampling it reports the error.
+    pub logits: Option<Vec<Vec<f32>>>,
 }

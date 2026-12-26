@@ -35,6 +35,12 @@ pub trait LlmBackend: Send + Sync {
         None
     }
 
+    /// Why this backend can never answer again (e.g. a rank of its group is
+    /// gone); `None` while it can.
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
     /// Clean up any resources associated with the sequence (not its KV
     /// blocks: those are released by [`Self::release_blocks`]).
     fn clear_sequence(&self, _seq_id: SeqId) {}
@@ -70,6 +76,14 @@ pub trait LlmBackend: Send + Sync {
     /// under `id`; sequences select it through `BatchInput::adapters`.
     fn load_adapter(&self, id: crate::adapter::AdapterId, path: &std::path::Path) -> Result<()> {
         let _ = (id, path);
+        Err(anyhow::anyhow!("backend {} does not support fine-tuning adapters", self.name()))
+    }
+
+    /// Whether a sequence can generate with `mix`: every adapter is loaded.
+    fn check_adapters(&self, mix: &crate::adapter::AdapterMix) -> Result<()> {
+        if mix.is_empty() {
+            return Ok(());
+        }
         Err(anyhow::anyhow!("backend {} does not support fine-tuning adapters", self.name()))
     }
 
@@ -185,6 +199,7 @@ impl DummyBackend {
                 arch: "llama".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                bos_token_str: None,
                 add_bos_token: false,
                 bos_token_id: None,
             }

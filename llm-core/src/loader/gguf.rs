@@ -3,6 +3,9 @@ use std::fs::File;
 use std::path::Path;
 use std::collections::HashMap;
 use anyhow::{Result, anyhow, bail, Context};
+use candle_core::quantized::GgmlDType;
+
+use super::gguf_blocks::{BlockFormat, Formats};
 use crate::types::WeightDtype;
 
 #[derive(Debug, Clone)]
@@ -424,6 +427,7 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
 pub fn read_content<R: std::io::Read + std::io::Seek>(
     r: &mut R,
 ) -> candle_core::Result<candle_core::quantized::gguf_file::Content> {
+    check_alignment(r)?;
     let mut c = candle_core::quantized::gguf_file::Content::read(r)?;
     if c.tensor_infos.values().all(|t| t.shape.rank() == 4) {
         for t in c.tensor_infos.values_mut() {
@@ -431,6 +435,148 @@ pub fn read_content<R: std::io::Read + std::io::Seek>(
         }
     }
     Ok(c)
+}
+
+/// The header at the start of `file`, and which tensors are stored in a format
+/// candle has no type for. Those are listed with the type they are kept in.
+pub fn read_header(file: &[u8]) -> Result<(candle_core::quantized::gguf_file::Content, Formats)> {
+    let mut formats = Formats::new();
+    let mut r = std::io::Cursor::new(file);
+    // A header that cannot be followed is left for candle to report.
+    let types = stored_types(&mut r).unwrap_or_default();
+    let end = r.position() as usize;
+    let mut patches = Vec::new();
+    for t in types {
+        if let Some(f) = BlockFormat::of(t.id) {
+            let kept = match f.kept_as(t.cols) {
+                GgmlDType::F16 => 1u32,
+                GgmlDType::Q8_0 => 8,
+                GgmlDType::Q5K => 13,
+                GgmlDType::Q6K => 14,
+                other => bail!("{}: no type number for {other:?}", t.name),
+            };
+            patches.push((t.at, kept));
+            formats.insert(t.name, f);
+        } else if !matches!(t.id, 0..=3 | 6..=15 | 30) {
+            bail!("{} is stored as GGUF type {}, which cannot be read", t.name, t.id);
+        }
+    }
+    if patches.is_empty() {
+        return Ok((read_content(&mut std::io::Cursor::new(file))?, formats));
+    }
+    let mut header = file[..end].to_vec();
+    for (at, kept) in patches {
+        header[at..at + 4].copy_from_slice(&kept.to_le_bytes());
+    }
+    Ok((read_content(&mut std::io::Cursor::new(header))?, formats))
+}
+
+struct StoredType {
+    name: String,
+    /// ggml's number of the type, and where in the file it is.
+    id: u32,
+    at: usize,
+    /// Values in a row.
+    cols: usize,
+}
+
+fn stored_types(r: &mut std::io::Cursor<&[u8]>) -> std::io::Result<Vec<StoredType>> {
+    skip(r, 8)?;
+    let tensors = int(r, 8)?.min(MAX_REASONABLE_COUNT);
+    r.set_position(0);
+    if !walk_metadata(r, |_, _| {})? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for _ in 0..tensors {
+        let len = int(r, 8)?;
+        let mut name = vec![0; len.min(1 << 16) as usize];
+        std::io::Read::read_exact(r, &mut name)?;
+        let dims = (0..int(r, 4)?.min(8)).map(|_| int(r, 8)).collect::<std::io::Result<Vec<_>>>()?;
+        let at = r.position() as usize;
+        let id = int(r, 4)? as u32;
+        skip(r, 8)?;
+        out.push(StoredType { name: String::from_utf8_lossy(&name).into_owned(), id, at, cols: dims.first().copied().unwrap_or(1) as usize });
+    }
+    Ok(out)
+}
+
+/// Fails on a `general.alignment` candle would divide by zero with, or place
+/// the tensors out of the file. A header that cannot be followed is left for
+/// candle to report.
+fn check_alignment<R: std::io::Read + std::io::Seek>(r: &mut R) -> candle_core::Result<()> {
+    let start = r.stream_position()?;
+    let mut declared = None;
+    let _ = walk_metadata(r, |key, value| {
+        if key == b"general.alignment" {
+            declared = Some(value);
+        }
+    });
+    r.seek(std::io::SeekFrom::Start(start))?;
+    match declared {
+        Some(a) if !a.is_power_of_two() || a > 1 << 20 => {
+            candle_core::bail!("GGUF general.alignment is {a}: corrupt file (it is a power of two)")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn int<R: std::io::Read>(r: &mut R, bytes: usize) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b[..bytes])?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn skip<R: std::io::Seek>(r: &mut R, bytes: u64) -> std::io::Result<()> {
+    let bytes = i64::try_from(bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
+    r.seek(std::io::SeekFrom::Current(bytes)).map(|_| ())
+}
+
+/// Goes over the metadata, from the file's first byte to the first tensor's
+/// description, and gives every whole number to `number`. `false`: it holds
+/// something unknown and the walk ended there.
+fn walk_metadata<R: std::io::Read + std::io::Seek>(r: &mut R, mut number: impl FnMut(&[u8], u64)) -> std::io::Result<bool> {
+    // Bytes of a value of fixed size.
+    let size = |kind: u32| match kind {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    };
+    skip(r, 16)?; // magic, version, tensor count
+    for _ in 0..int(r, 8)?.min(MAX_REASONABLE_COUNT) {
+        let len = int(r, 8)? as usize;
+        if len > 1 << 16 {
+            return Ok(false);
+        }
+        let mut key = vec![0; len];
+        r.read_exact(&mut key)?;
+        let kind = int(r, 4)? as u32;
+        match (size(kind), kind) {
+            (Some(n), 0..=5 | 10 | 11) => number(&key, int(r, n)?),
+            (Some(n), _) => skip(r, n as u64)?,
+            (None, GGUF_VALUE_TYPE_STRING) => {
+                let len = int(r, 8)?;
+                skip(r, len)?;
+            }
+            (None, GGUF_VALUE_TYPE_ARRAY) => {
+                let (item, len) = (int(r, 4)? as u32, int(r, 8)?);
+                match size(item) {
+                    Some(n) => skip(r, len.saturating_mul(n as u64))?,
+                    None if item == GGUF_VALUE_TYPE_STRING => {
+                        for _ in 0..len {
+                            let len = int(r, 8)?;
+                            skip(r, len)?;
+                        }
+                    }
+                    None => return Ok(false),
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// `dims` (outermost first) without its leading 1s, keeping at least one.
@@ -442,7 +588,7 @@ fn unpadded(dims: &[usize]) -> Vec<usize> {
 #[cfg(test)]
 mod content_tests {
     use super::*;
-    use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+    use candle_core::quantized::{gguf_file, QTensor};
     use candle_core::{DType, Device, Tensor};
 
     fn shapes(tensors: &[(&str, &[usize])]) -> Result<HashMap<String, Vec<usize>>> {
@@ -455,6 +601,20 @@ mod content_tests {
         gguf_file::write(&mut f, &[], &refs)?;
         f.set_position(0);
         Ok(read_content(&mut f)?.tensor_infos.into_iter().map(|(n, t)| (n, t.shape.dims().to_vec())).collect())
+    }
+
+    #[test]
+    fn a_bad_alignment_is_an_error() -> Result<()> {
+        let t = QTensor::quantize(&Tensor::zeros(8, DType::F32, &Device::Cpu)?, GgmlDType::F32)?;
+        for (align, ok) in [(0, false), (24, false), (32, true), (u32::MAX, false)] {
+            let mut f = std::io::Cursor::new(Vec::new());
+            let (words, align) = (gguf_file::Value::Array(vec![gguf_file::Value::String("a".into()); 3]), gguf_file::Value::U32(align));
+            let meta = [("general.name", &gguf_file::Value::String("x".into())), ("tokens", &words), ("general.alignment", &align)];
+            gguf_file::write(&mut f, &meta, &[("t", &t)])?;
+            f.set_position(0);
+            assert_eq!(read_content(&mut f).is_ok(), ok, "{align:?}");
+        }
+        Ok(())
     }
 
     #[test]

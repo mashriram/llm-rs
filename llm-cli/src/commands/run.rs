@@ -5,7 +5,7 @@ use llm_core::types::{InferRequest, SampleParams};
 use clap::Args;
 use llm_cli::{
     AUDIO_MARKER, ChatMessage, IMAGE_MARKER, consume_generation, expand_media_placeholders, load_candle_backend, log_compiled_backend_support,
-    maybe_prepend_bos, print_gen_stats, render_prompt, resolve_eos_token_ids,
+    encode_prompt, print_gen_stats, render_prompt, resolve_eos_token_ids,
     resolve_tokenizer_path,
 };
 
@@ -23,7 +23,7 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub prompt: Option<String>,
 
-    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    /// A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it.
     #[arg(long = "tokenizer", alias = "tokenizer-path")]
     pub tokenizer_path: Option<String>,
 
@@ -59,6 +59,11 @@ pub struct RunArgs {
     #[arg(long = "audio", value_name = "FILE")]
     pub audio: Vec<std::path::PathBuf>,
 
+    /// Fine-tuning adapter to use, by name (see `llm list`) or path, with a
+    /// weight if it is not 1: `--adapter legal=0.7 --adapter french=0.3`.
+    #[arg(long = "adapter", value_name = "ADAPTER[=WEIGHT]")]
+    pub adapters: Vec<String>,
+
     /// Maximum number of tokens to generate.
     #[arg(short = 'n', long, default_value_t = 128)]
     pub max_new_tokens: usize,
@@ -78,7 +83,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     };
     if !tokenizer_path.exists() {
         anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer explicitly with a valid path",
+            "no tokenizer at {}",
             tokenizer_path.display()
         );
     }
@@ -91,7 +96,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     println!("Loading tokenizer from {}...", tokenizer_path.display());
     let tokenizer = Arc::new(
         llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", tokenizer_path.display(), e))?,
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {:#}", tokenizer_path.display(), e))?,
     );
 
     println!("Loading model from {}...", args.model_path);
@@ -115,14 +120,13 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
     let engine = Arc::new(ServingEngine::new(backend, 1024));
-    let mut rx = engine.subscribe();
+    let adapters = llm_cli::models::load_adapters(&engine, &args.adapters).await?;
 
     let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);
     let content = markers(IMAGE_MARKER, media.images.len()) + &markers(AUDIO_MARKER, media.audio.len()) + &user_prompt;
-    let prompt = render_prompt(&[ChatMessage { role: "user".to_string(), content }], &meta);
+    let prompt = render_prompt(&[ChatMessage { role: "user".to_string(), content }], &meta)?;
     let prompt = expand_media_placeholders(&prompt, &tokenizer, &media_tokens)?;
-    let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
-    maybe_prepend_bos(&mut prompt_tokens, &meta);
+    let prompt_tokens = encode_prompt(&prompt, &tokenizer, &meta)?;
     llm_core::media::check_placeholders(&prompt_tokens, &media_tokens)?;
     let prompt_len = prompt_tokens.len();
     println!("Prompt ({} tokens): \"{}\"", prompt_len, user_prompt);
@@ -141,21 +145,17 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
             ignore_eos: false,
         },
         media,
-        adapter: None,
+        adapters,
     };
 
     println!("Sending inference request...");
-    engine.add_request(req)?;
+    let mut rx = engine.add_request_stream(req)?;
 
     print!("Assistant: ");
     use std::io::Write;
     std::io::stdout().flush()?;
-    let result = consume_generation(&mut rx, 1, &tokenizer, &eos_token_ids, args.max_new_tokens, |token_id, text| {
-        if text.is_empty() {
-            print!("[ID:{}]", token_id);
-        } else {
-            print!("{}", text);
-        }
+    let result = consume_generation(&mut rx, &tokenizer, &eos_token_ids, args.max_new_tokens, |_, text| {
+        print!("{text}");
         let _ = std::io::stdout().flush();
     }).await;
     println!("\nGenerated token IDs: {:?}", result.tokens);
@@ -163,5 +163,5 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     print_gen_stats(prompt_len, &result);
 
-    Ok(())
+    result.error.map_or(Ok(()), |e| Err(anyhow::anyhow!("generation failed: {e}")))
 }

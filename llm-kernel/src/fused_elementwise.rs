@@ -23,6 +23,14 @@ pub enum GateAct {
     GeluQuick,
 }
 
+/// Body of a CUDA function storing float `x` as BF16, rounded to nearest even.
+/// NaN is kept apart: CUDA's own is `0x7FFFFFFF`, which rounding would carry
+/// into the sign bit and store as -0.0, so a broken step would look sound.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) const BF16_STORE: &str = "unsigned int u = __float_as_uint(x); \
+    if (x != x) return (unsigned short)((u >> 16) | 0x40u); \
+    u += 0x7FFFu + ((u >> 16) & 1u); return (unsigned short)(u >> 16);";
+
 /// Bodies converting between a stored F16 `x` and float, for CUDA sources.
 #[cfg(feature = "cuda")]
 pub(crate) const F16_LOAD: &str =
@@ -115,7 +123,7 @@ fn cuda_source(dt: DType) -> String {
         DType::BF16 => (
             "unsigned short",
             "return __uint_as_float(((unsigned int)(x)) << 16);",
-            "unsigned int u = __float_as_uint(x); u += 0x7FFFu + ((u >> 16) & 1u); return (unsigned short)(u >> 16);",
+            BF16_STORE,
         ),
         DType::F16 => ("unsigned short", F16_LOAD, F16_STORE),
         _ => ("float", "return x;", "return x;"),
@@ -466,6 +474,25 @@ mod tests {
             let es = (s.to_device(&Device::Cpu)? - &sum_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
             let eo = (o.to_device(&Device::Cpu)? - &out_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert!(es < 1e-5 && eo < 1e-4, "{dev:?} sum err {es} norm err {eo}");
+        }
+        Ok(())
+    }
+
+    /// A NaN stays one in every stored dtype, and in its own row.
+    #[test]
+    fn nan_survives_the_store() -> Result<()> {
+        let mut data = vec![0.5f32; 2 * 256];
+        data[256..].fill(f32::NAN);
+        for dev in devices() {
+            for dt in [DType::F32, DType::BF16] {
+                let x = Tensor::from_slice(&data, (2, 256), &dev)?.to_dtype(dt)?;
+                let (sum, norm) = add_rms_norm(&x, &x, &Tensor::ones(256, dt, &dev)?, 1e-6)?;
+                for (what, t) in [("sum", sum), ("norm", norm), ("gate", gated_act(&x, &x, GateAct::Silu)?)] {
+                    let v = t.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+                    assert!(v[0].iter().all(|f| f.is_finite()), "{dev:?} {dt:?} {what}: {:?}", &v[0][..4]);
+                    assert!(v[1].iter().all(|f| f.is_nan()), "{dev:?} {dt:?} {what}: {:?}", &v[1][..4]);
+                }
+            }
         }
         Ok(())
     }

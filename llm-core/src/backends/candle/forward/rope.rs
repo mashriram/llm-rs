@@ -77,6 +77,10 @@ impl CandleBackend {
                     }
                 }
 
+                let (cos, sin) = match self.rope_amplitude(&key) {
+                    Some(a) => ((cos * a)?, (sin * a)?),
+                    None => (cos, sin),
+                };
                 let (q_out_4d, k_out_4d) = crate::backends::attention::apply_rope_with_cos_sin_mode(&q_4d, &k_4d, &cos, &sin, *rope_theta, self.use_neox_rope)?;
                 let q_out = q_out_4d.reshape((b_sz, seq_len, layer_n_heads * layer_head_dim))?;
                 let k_out = k_out_4d.reshape((b_sz, seq_len, layer_n_kv_heads * layer_k_head_dim))?;
@@ -111,6 +115,10 @@ impl CandleBackend {
                     }
                 };
 
+                let (cos, sin) = match self.rope_amplitude(&key) {
+                    Some(a) => ((cos * a)?, (sin * a)?),
+                    None => (cos, sin),
+                };
                 let q_out_4d = crate::backends::attention::apply_rope_q_with_cos_sin_mode(&q_4d, &cos, &sin, *rope_theta, self.use_neox_rope)?;
                 let q_out = q_out_4d.reshape((b_sz, seq_len, layer_n_heads * layer_head_dim))?;
                 ctx.insert(output_q.clone(), q_out);

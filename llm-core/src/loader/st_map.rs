@@ -42,7 +42,10 @@ impl SafetensorsMap {
                 if keep(&name) {
                     let data = view.data();
                     let start = data.as_ptr() as usize - mmap.as_ptr() as usize;
-                    entries.insert(name, Entry { file: i, start, len: data.len(), shape: view.shape().to_vec(), dtype: view.dtype() });
+                    let e = Entry { file: i, start, len: data.len(), shape: view.shape().to_vec(), dtype: view.dtype() };
+                    if let Some(old) = entries.insert(name.clone(), e) {
+                        bail!("tensor {name} is in both {} and {}", paths[old.file].display(), path.display());
+                    }
                 }
             }
             files.push((path.clone(), mmap));
@@ -83,9 +86,9 @@ impl SafetensorsMap {
         }
     }
 
-    /// The tensor on the host in the type it is stored in, with two
-    /// exceptions: FP8 becomes F32, and I32 (packed codes) the same bits as
-    /// U32.
+    /// The tensor on the host in the type it is stored in, with
+    /// exceptions: FP8 becomes F32, I8 becomes I64, and I32 (packed codes) the
+    /// same bits as U32.
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
         self.get(name)?.ok_or_else(|| anyhow!("the checkpoint has no tensor {name}"))
     }
@@ -93,6 +96,12 @@ impl SafetensorsMap {
     fn bytes(&self, name: &str, e: &Entry) -> Result<&[u8]> {
         let (path, mmap) = &self.files[e.file];
         mmap.get(e.start..e.start + e.len).ok_or_else(|| anyhow!("{}: {name} lies outside the file", path.display()))
+    }
+
+    /// `(shape, bytes)` as stored.
+    pub fn raw(&self, name: &str) -> Option<(&[usize], &[u8])> {
+        let e = self.entries.get(name)?;
+        Some((&e.shape, self.bytes(name, e).ok()?))
     }
 
     /// `(type, shape, bytes)` in the file, or `None` for a tensor that is
@@ -139,6 +148,10 @@ impl SafetensorsMap {
             Dtype::F8_E4M3 => {
                 let table = fp8_e4m3_values();
                 let v: Vec<f32> = data.iter().map(|&b| table[b as usize]).collect();
+                return Ok(Some(Tensor::from_vec(v, &e.shape[..], &Device::Cpu)?));
+            }
+            Dtype::I8 => {
+                let v: Vec<i64> = data.iter().map(|&b| i64::from(b as i8)).collect();
                 return Ok(Some(Tensor::from_vec(v, &e.shape[..], &Device::Cpu)?));
             }
             Dtype::BOOL | Dtype::U8 => DType::U8,

@@ -213,14 +213,18 @@ impl SsmStatePool {
         if new_cap <= old_cap {
             return Ok(());
         }
-        for (pool, pad_len, d_conv) in self.conv_pools.values_mut() {
-            let new_pool = Tensor::zeros((new_cap, *pad_len * *d_conv), self_dtype, pool.device())?;
+        // Every larger pool exists before the first is swapped in: running out
+        // of memory half way must not leave pools of two sizes behind.
+        let enlarge = |pool: &Tensor| -> Result<Tensor> {
+            let new_pool = Tensor::zeros((new_cap, pool.dim(1)?), self_dtype, pool.device())?;
             new_pool.slice_set(pool, 0, 0)?;
-            self.retired.push(std::mem::replace(pool, new_pool));
-        }
-        for (pool, h, p, n) in self.rec_pools.values_mut() {
-            let new_pool = Tensor::zeros((new_cap, *h * *p * *n), self_dtype, pool.device())?;
-            new_pool.slice_set(pool, 0, 0)?;
+            Ok(new_pool)
+        };
+        let conv = self.conv_pools.values().map(|(pool, ..)| enlarge(pool)).collect::<Result<Vec<_>>>()?;
+        let rec = self.rec_pools.values().map(|(pool, ..)| enlarge(pool)).collect::<Result<Vec<_>>>()?;
+        // `values` and `values_mut` visit an unchanged map in the same order.
+        let pools = self.conv_pools.values_mut().map(|(pool, ..)| pool).chain(self.rec_pools.values_mut().map(|(pool, ..)| pool));
+        for (pool, new_pool) in pools.zip(conv.into_iter().chain(rec)) {
             self.retired.push(std::mem::replace(pool, new_pool));
         }
         for s in (old_cap..new_cap).rev() {
@@ -289,6 +293,22 @@ mod growth_tests {
         let uniq: std::collections::HashSet<u32> = slots.iter().copied().collect();
         assert_eq!(uniq.len(), 65);
         assert!(!uniq.contains(&0), "scratch slot 0 never assigned");
+        Ok(())
+    }
+
+    /// A pool that cannot grow leaves every pool, and the capacity, as before.
+    #[test]
+    fn failed_growth_changes_nothing() -> Result<()> {
+        let mut pool = SsmStatePool::new();
+        let dev = Device::Cpu;
+        pool.get_or_init_conv_pool(0, 3, 4, &dev)?;
+        let (cap, gen, free) = (pool.capacity, pool.pool_gen, pool.free_slots.len());
+        // Rank 1: enlarging it fails, after the convolution pool's turn.
+        pool.rec_pools.insert(0, (Tensor::zeros(cap, DType::F32, &dev)?, 1, 1, 1));
+        assert!(pool.grow().is_err());
+        assert_eq!(pool.conv_pools[&0].0.dim(0)?, cap);
+        assert_eq!((pool.capacity, pool.pool_gen, pool.free_slots.len()), (cap, gen, free));
+        assert!(pool.take_retired().is_empty());
         Ok(())
     }
 }

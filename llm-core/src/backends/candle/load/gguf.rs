@@ -3,7 +3,31 @@
 
 use super::super::*;
 use super::{placement, LoadedTensors};
+use crate::model::arch::Window;
 use crate::loader::gguf_map::{map_parallel, GgufMap, HostTable};
+
+/// Fails on metadata that changes the math in a way the native graph does not
+/// follow.
+fn refuse_unknown_math(m: &crate::types::GgufMeta) -> Result<()> {
+    // 1: softmax.
+    if let Some(f) = meta_u32_arch(m, "expert_gating_func").filter(|&f| f > 1) {
+        bail!("expert_gating_func {f} (experts are not picked by softmax) is not implemented");
+    }
+    if let Some(s) = meta_f32_arch(m, "expert_weights_scale").filter(|&s| s != 0.0 && s != 1.0) {
+        bail!("expert_weights_scale {s} (scaled expert weights) is not implemented");
+    }
+    if let Some(c) = meta_f32_arch(m, "attention.clamp_kqv").filter(|&c| c > 0.0) {
+        bail!("attention.clamp_kqv {c} (clamped queries, keys and values) is not implemented");
+    }
+    for (key, runs) in [("use_parallel_residual", false), ("attention.causal", true)] {
+        if let Some(candle_core::quantized::gguf_file::Value::Bool(b)) = find_meta_key(m, key).and_then(|k| m.get(&k)) {
+            if *b != runs {
+                bail!("{key} = {b} is not implemented");
+            }
+        }
+    }
+    Ok(())
+}
 
 impl CandleBackend {
     /// Model metadata and tensors from the GGUF file at `path`.
@@ -77,6 +101,10 @@ impl CandleBackend {
                     ),
                 };
 
+                let arch_info = Arch::of_gguf(arch)?;
+                self.arch = Some(arch_info);
+                refuse_unknown_math(&model.metadata)?;
+
                 let vocab_size = match model.metadata.get("tokenizer.ggml.tokens") {
                     Some(candle_core::quantized::gguf_file::Value::Array(arr)) => arr.len(),
                     _ => bail!(
@@ -86,11 +114,15 @@ impl CandleBackend {
                     ),
                 };
 
-                let n_layers = meta_u32_agnostic(&model.metadata, "block_count")
+                let n_layers = meta_u32_arch(&model.metadata, "block_count")
                     .ok_or_else(|| anyhow!("Missing block_count in GGUF metadata"))? as usize;
 
-                let hidden_dim = meta_u32_agnostic(&model.metadata, "embedding_length")
+                let hidden_dim = meta_u32_arch(&model.metadata, "embedding_length")
                     .ok_or_else(|| anyhow!("Missing embedding_length in GGUF metadata"))? as usize;
+
+                if n_layers > crate::model::config::MAX_LAYERS || hidden_dim == 0 {
+                    bail!("GGUF file declares {n_layers} layers of width {hidden_dim}: corrupt file");
+                }
 
                 let first_nonzero_u32_array = |suffix: &str| -> Option<u32> {
                     let key = find_meta_key(&model.metadata, suffix)?;
@@ -108,21 +140,25 @@ impl CandleBackend {
                     }
                 };
 
-                let intermediate_dim = meta_u32_agnostic(&model.metadata, "feed_forward_length")
-                    .or_else(|| first_nonzero_u32_array("feed_forward_length"))
+                let intermediate_dim = first_nonzero_u32_array("feed_forward_length")
+                    .or_else(|| meta_u32_arch(&model.metadata, "feed_forward_length"))
                     .ok_or_else(|| anyhow!("Missing feed_forward_length in GGUF metadata"))? as usize;
 
-                let n_heads = meta_u32_agnostic(&model.metadata, "attention.head_count")
+                let n_heads = meta_u32_arch(&model.metadata, "attention.head_count")
                     .ok_or_else(|| anyhow!("Missing head_count in GGUF metadata"))? as usize;
 
-                let n_kv_heads = meta_u32_agnostic(&model.metadata, "attention.head_count_kv")
-                    .or_else(|| first_nonzero_u32_array("attention.head_count_kv"))
+                let n_kv_heads = first_nonzero_u32_array("attention.head_count_kv")
+                    .or_else(|| meta_u32_arch(&model.metadata, "attention.head_count_kv"))
                     .unwrap_or(n_heads as u32) as usize;
 
-                let max_seq_len = meta_u32_agnostic(&model.metadata, "context_length")
+                if n_heads == 0 || n_kv_heads == 0 {
+                    bail!("GGUF file declares {n_heads} attention heads and {n_kv_heads} KV heads: corrupt file");
+                }
+
+                let max_seq_len = meta_u32_arch(&model.metadata, "context_length")
                     .unwrap_or(4096) as usize;
 
-                let rope_theta = meta_f32_agnostic(&model.metadata, "rope.freq_base")
+                let rope_theta = meta_f32_arch(&model.metadata, "rope.freq_base")
                     .unwrap_or(10000.0);
 
                 let head_dim = if let Some(info) = model.tensor_infos.get("blk.0.attn_q.weight") {
@@ -130,11 +166,12 @@ impl CandleBackend {
                 } else if let Some(info) = model.tensor_infos.get("blk.0.attn_q") {
                     info.shape.dims()[0] / n_heads
                 } else {
-                    meta_u32_agnostic(&model.metadata, "attention.key_length")
+                    meta_u32_arch(&model.metadata, "attention.key_length")
                         .unwrap_or((hidden_dim / n_heads) as u32) as usize
                 };
 
-                let rms_norm_eps = meta_f32_agnostic(&model.metadata, "attention.layer_norm_rms_epsilon")
+                let rms_norm_eps = meta_f32_arch(&model.metadata, "attention.layer_norm_rms_epsilon")
+                    .or_else(|| meta_f32_arch(&model.metadata, "attention.layer_norm_epsilon"))
                     .unwrap_or(1e-6);
 
                 // Do not silently assume Llama's EOS id (2) when metadata lacks an
@@ -145,11 +182,13 @@ impl CandleBackend {
                 // missing silently missed a real stop condition whenever both
                 // exist (the same class of bug `eos_token_ids` was introduced to
                 // fix for the HF/safetensors path - this closes it for GGUF too).
-                let mut eos_token_ids: Vec<u32> = meta_u32(&model.metadata, "tokenizer.ggml.eos_token_id")
-                    .into_iter().collect();
+                let mut eos_token_ids: Vec<u32> = ["eos", "eot", "eom"]
+                    .iter()
+                    .filter_map(|t| meta_u32(&model.metadata, &format!("tokenizer.ggml.{t}_token_id")))
+                    .collect();
                 eos_token_ids.extend(find_eos_in_gguf_tokens(
                     &model.metadata,
-                    &["<end_of_turn>", "<turn|>", "<|im_end|>", "<|endoftext|>", "</s>"],
+                    crate::types::END_TOKENS,
                 ));
                 // Order-preserving dedup (NOT sort+dedup): `eos_token_id()`'s
                 // single-value getter takes `.first()`, which must stay the real
@@ -169,6 +208,22 @@ impl CandleBackend {
                 self.eos_token_ids = eos_token_ids;
 
                 tracing::info!("Loading {} GGUF tensors as QTensor", model.tensor_infos.len());
+
+                // Phi-3 files store the two input projections of a gated MLP
+                // as one tensor under the name of the second.
+                let map_gguf_name = |name: &str| -> String {
+                    if let Some(layer) = name.strip_suffix("ffn_up.weight") {
+                        let rows = model.tensor_infos.get(name).and_then(|i| i.shape.dims().first().copied());
+                        if rows == Some(2 * intermediate_dim) && !model.tensor_infos.contains_key(&format!("{layer}ffn_gate.weight")) {
+                            return map_gguf_name(&format!("{layer}ffn_gate_up.weight"));
+                        }
+                    }
+                    map_gguf_name(name)
+                };
+                // Before gigabytes are read for nothing.
+                let names: Vec<String> = model.tensor_infos.keys().map(|n| map_gguf_name(n)).collect();
+                let complete = |shared_kv_layers| -> Result<()> { scan_tensors(&names)?.check_layers(n_layers, shared_kv_layers) };
+                complete(meta_u32_arch(&model.metadata, "attention.shared_kv_layers").map(|v| v as usize))?;
 
                 // Single source of truth for Gemma-family detection, shared with model/config.rs
                 // (see `is_gemma_arch`'s doc comment). GGUF only exposes a single
@@ -254,7 +309,16 @@ impl CandleBackend {
                             });
                         }
                     }
-                    let plan = placement::plan(candidates, self.gpu_cache_budget);
+                    let tables: Vec<(String, u64)> =
+                        candidates.iter().filter(|c| c.rank == placement::Rank::Lookup).map(|c| (c.name.clone(), c.bytes)).collect();
+                    let mut plan = placement::plan(candidates, self.gpu_cache_budget);
+                    // Lookup tables are read in place from the file: they take
+                    // no memory of the host's and cost no speed.
+                    for (name, bytes) in tables {
+                        if !plan.on_device.contains(&name) && HostTable::new(&map, &name)?.is_some() {
+                            plan.host_bytes -= bytes.min(plan.host_bytes);
+                        }
+                    }
                     let (used, host_bytes, host_experts) =
                         (plan.device_bytes, plan.host_bytes, plan.host_count[placement::Rank::Experts as usize]);
                     on_device = plan.on_device;
@@ -398,46 +462,31 @@ impl CandleBackend {
                     _ => None,
                 };
 
-                let shared_kv_layers = meta_u32_agnostic(&model.metadata, "attention.shared_kv_layers")
+                let shared_kv_layers = meta_u32_arch(&model.metadata, "attention.shared_kv_layers")
                     .map(|v| v as usize);
 
-                let sliding_window_pattern = match find_meta_key(&model.metadata, "attention.sliding_window_pattern") {
-                    Some(key) => match model.metadata.get(&key) {
-                        Some(candle_core::quantized::gguf_file::Value::Array(arr)) => {
-                            Some(arr.iter().map(|v| match v {
-                                candle_core::quantized::gguf_file::Value::Bool(b) => *b,
-                                _ => false,
-                            }).collect::<Vec<bool>>())
-                        }
-                        _ => None,
-                    },
-                    None => None,
+                let sliding_window = meta_u32_arch(&model.metadata, "attention.sliding_window")
+                    .map(|v| v as usize)
+                    .filter(|&w| w > 0);
+                let declared = find_meta_key(&model.metadata, "attention.sliding_window_pattern").and_then(|k| model.metadata.get(&k));
+                let sliding_window_pattern = match (sliding_window, declared) {
+                    (None, _) => None,
+                    (_, Some(candle_core::quantized::gguf_file::Value::Array(arr))) => Some(
+                        arr.iter().map(|v| matches!(v, candle_core::quantized::gguf_file::Value::Bool(true))).collect::<Vec<bool>>(),
+                    ),
+                    (_, None) if arch_info.hf_window == Window::AllLayers => Some(vec![true; n_layers]),
+                    // A number n: all but every n-th layer.
+                    (_, declared) => arch_info.sliding_layers(declared.and_then(|v| v.to_u32().ok()).map(|n| n as usize), n_layers),
                 };
 
-                let sliding_window = meta_u32_agnostic(&model.metadata, "attention.sliding_window")
+                let key_length = meta_u32_arch(&model.metadata, "attention.key_length")
                     .map(|v| v as usize);
 
-                let key_length = meta_u32_agnostic(&model.metadata, "attention.key_length")
+                let key_length_swa = meta_u32_arch(&model.metadata, "attention.key_length_swa")
                     .map(|v| v as usize);
-
-                let key_length_swa = meta_u32_agnostic(&model.metadata, "attention.key_length_swa")
+                self.rope_dim = meta_u32_arch(&model.metadata, "rope.dimension_count")
                     .map(|v| v as usize);
-                self.rope_dim = meta_u32_agnostic(&model.metadata, "rope.dimension_count")
-                    .map(|v| v as usize);
-                // llama.cpp GGUF convention: only Llama/Mistral/Granite/DeepSeek2 permute
-                // Q/K weights to interleaved (NORM) RoPE; Gemma, Qwen2/3, Phi, StarCoder2,
-                // StableLM, OLMo2, GPT-NeoX, Falcon, Command-R, Nemotron keep half-split
-                // (NEOX) RoPE in GGUF.
-                self.use_neox_rope = matches!(
-                    arch,
-                    "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma4n"
-                    | "qwen2" | "qwen2moe" | "qwen2vl" | "qwen3" | "qwen3moe" | "qwen35"
-                    | "qwen35moe" | "qwen3vl" | "qwen3vlmoe"
-                    | "phi" | "phi2" | "phi3" | "phi4"
-                    | "olmo" | "olmo2" | "olmo3" | "olmoe"
-                    | "starcoder2" | "stablelm" | "gptneox" | "falcon"
-                    | "command-r" | "nemotron" | "nemotron_h"
-                );
+                self.use_neox_rope = arch_info.gguf_rope != RopeOrder::Interleaved;
 
                 // Row/column rotary axes for image tokens. How the axes share the
                 // frequencies is a property of the family, not in the file.
@@ -450,12 +499,13 @@ impl CandleBackend {
                         interleaved: matches!(arch, "qwen3vl" | "qwen3vlmoe" | "qwen35" | "qwen35moe"),
                     });
 
-                let rope_theta_swa = meta_f32_agnostic(&model.metadata, "rope.freq_base_swa");
+                let rope_theta_swa = meta_f32_arch(&model.metadata, "rope.freq_base_swa").or(arch_info.sliding_theta);
 
-                let final_logit_softcapping = meta_f32_agnostic(&model.metadata, "final_logit_softcapping");
+                let final_logit_softcapping = meta_f32_arch(&model.metadata, "final_logit_softcapping");
 
-                let ple_dim = meta_u32_agnostic(&model.metadata, "embedding_length_per_layer_input")
-                    .map(|v| v as usize);
+                let ple_dim = meta_u32_arch(&model.metadata, "embedding_length_per_layer_input")
+                    .map(|v| v as usize)
+                    .or((arch == "gemma4").then_some(0));
 
                 // Detect activation function from GGUF metadata first, then fall back to arch heuristic.
                 // GGUF key: "<arch>.feed_forward_type" (e.g. "llama.feed_forward_type" = "SiLU")
@@ -466,25 +516,27 @@ impl CandleBackend {
                     Some(s) if s.contains("relu2") || s.contains("relu_sq") => HiddenAct::ReLU2,
                     Some(s) if s.contains("gelu") => HiddenAct::GeLU,
                     Some(s) if s.contains("silu") || s.contains("swiglu") => HiddenAct::SiLU,
-                    _ => if arch == "nemotron_h" { HiddenAct::ReLU2 } else if is_gemma { HiddenAct::GeLU } else { HiddenAct::SiLU },
+                    _ => arch_info.act,
                 };
 
-                let embed_scale = meta_f32_agnostic(&model.metadata, "embedding_scale")
+                let embed_scale = meta_f32_arch(&model.metadata, "embedding_scale")
                     .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
                     .or_else(|| if is_gemma { Some((hidden_dim as f32).sqrt()) } else { None });
-                let residual_scale = meta_f32_agnostic(&model.metadata, "residual_scale")
+                let residual_scale = meta_f32_arch(&model.metadata, "residual_scale")
                     .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6);
-                let attention_scale = meta_f32_agnostic(&model.metadata, "attention.scale")
-                    .filter(|&v| v > 0.0);
+                let attention_scale = meta_f32_arch(&model.metadata, "attention.scale").filter(|&v| v > 0.0).or_else(|| {
+                    (arch_info.hidden_scaled_layers == Some(n_layers)).then(|| (n_heads as f32 / hidden_dim as f32).sqrt())
+                });
                 // GGUF `{arch}.logit_scale` is a divisor (`logits = logits / logit_scale`, e.g. Granite 8.0).
-                let logit_scale = meta_f32_agnostic(&model.metadata, "logit_scale")
+                let logit_scale = meta_f32_arch(&model.metadata, "logit_scale")
                     .filter(|&v| v > 0.0 && (v - 1.0).abs() > 1e-6)
                     .map(|v| 1.0 / v);
-                let num_experts_per_tok = meta_u32_agnostic(&model.metadata, "expert_used_count")
+                let num_experts_per_tok = meta_u32_arch(&model.metadata, "expert_used_count")
                     .map(|v| v as usize);
                 // Qwen1.5-MoE / Qwen2-MoE GGUF uses raw softmax top-k weights (unnormalized)
                 // alongside its sigmoid-gated shared expert; Mixtral/others renormalize top-k.
-                let norm_topk_prob = arch != "qwen2moe";
+                let norm_topk_prob = !matches!(arch, "qwen2moe" | "olmoe");
+                self.attn_softcap = meta_f32_arch(&model.metadata, "attn_logit_softcapping").filter(|&c| c > 0.0);
 
                 // Model-agnostic chat template - loaded directly from GGUF metadata,
                 // falling back to sibling HF sidecar files (`tokenizer_config.json`,
@@ -522,29 +574,42 @@ impl CandleBackend {
                 // `tokenizer.ggml.bos_token_id=2`) - this reads that real
                 // declaration directly instead of hardcoding the specific value
                 // it happens to resolve to for this one architecture family.
-                let add_bos_token = matches!(
-                    model.metadata.get("tokenizer.ggml.add_bos_token"),
-                    Some(candle_core::quantized::gguf_file::Value::Bool(true))
-                );
+                let text = |key: &str| match model.metadata.get(key) {
+                    Some(candle_core::quantized::gguf_file::Value::String(s)) => s.as_str(),
+                    _ => "",
+                };
+                let add_bos_token = match model.metadata.get("tokenizer.ggml.add_bos_token") {
+                    Some(candle_core::quantized::gguf_file::Value::Bool(b)) => *b,
+                    // Writers leave the flag out where llama.cpp's default for
+                    // the tokenizer is right.
+                    _ => {
+                        matches!(text("tokenizer.ggml.model"), "llama" | "bert")
+                            || matches!(
+                                text("tokenizer.ggml.pre"),
+                                "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2"
+                                    | "jina-v5-nano" | "tekken" | "chameleon"
+                            )
+                    }
+                };
                 let bos_token_id = meta_u32(&model.metadata, "tokenizer.ggml.bos_token_id");
 
-                // EOS token string for chat formatting (e.g. "<|im_end|>" or "<end_of_turn>")
-                let eos_token_str = if is_gemma {
-                    Some("<end_of_turn>".to_string())
-                } else {
-                    // Try to infer from chat_template
-                    chat_template.as_deref().and_then(|t| {
-                        if t.contains("<|im_end|>") {
-                            Some("<|im_end|>".to_string())
-                        } else if t.contains("</s>") {
-                            Some("</s>".to_string())
-                        } else {
-                            None
-                        }
-                    })
+                let token_text = |id: Option<u32>| match model.metadata.get("tokenizer.ggml.tokens")? {
+                    candle_core::quantized::gguf_file::Value::Array(all) => all.get(id? as usize)?.to_string().ok().cloned(),
+                    _ => None,
                 };
+                let bos_token_str = token_text(bos_token_id);
+                let eos_token_str = token_text(meta_u32(&model.metadata, "tokenizer.ggml.eos_token_id"));
 
-                ModelMeta {
+                let factors = |long: bool| -> Result<Option<Vec<f32>>> {
+                    let name = if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" };
+                    if !model.tensor_infos.contains_key(name) {
+                        return Ok(None);
+                    }
+                    Ok(Some(map.tensor(name, &Device::Cpu)?.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1()?))
+                };
+                let full = RopeScaling::from_gguf(&model.metadata, max_seq_len, factors)?;
+                let sliding = if arch_info.sliding_unscaled { None } else { full.clone() };
+                let mut meta = ModelMeta {
                     vocab_size,
                     hidden_dim,
                     n_layers,
@@ -558,7 +623,7 @@ impl CandleBackend {
                     rms_norm_eps,
                     tie_word_embeddings,
                     hidden_act,
-                    no_rope_layers: vec![false; n_layers],
+                    no_rope_layers: arch_info.no_rope_layers(arch_info.gguf_rope, sliding_window_pattern.as_deref(), n_layers),
                     has_vision_encoder,
                     vision_hidden_dim,
                     vision_patch_size,
@@ -595,9 +660,12 @@ impl CandleBackend {
                     arch: arch.to_string(),
                     chat_template,
                     eos_token_str,
+                    bos_token_str,
                     add_bos_token,
                     bos_token_id,
-                }
+                };
+                self.set_rope_scaling(&mut meta, full.as_ref(), sliding.as_ref())?;
+                meta
         };
         Ok(meta)
     }

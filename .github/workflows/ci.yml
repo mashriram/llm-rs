@@ -5,6 +5,9 @@ on:
     branches: ["master", "v2026.7.19"]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -13,9 +16,9 @@ jobs:
     name: Workspace Tests (CPU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run workspace tests
         run: cargo test --workspace --exclude llm-py -j 2
       - name: Check Vulkan feature build
@@ -32,9 +35,9 @@ jobs:
     name: Workspace Tests (Linux ARM64 / NEON)
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Core, kernel and scheduler tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -j 2
 
@@ -43,9 +46,9 @@ jobs:
     # `macos-14` is no longer an accepted label; jobs using it never start.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check Metal build
         run: cargo check -p llm-core -p llm-cli --features metal -j 2
       - name: Core, kernel and scheduler tests
@@ -57,11 +60,11 @@ jobs:
     name: Workspace Tests (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Core, kernel, scheduler and CLI tests
-        run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -p llm-cli -j 4
+        run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -p llm-cli -j 4 --no-fail-fast
 
   build-cuda:
     name: CUDA Build
@@ -82,14 +85,14 @@ jobs:
           mkdir -p /opt/flash-attn
           dnf install -y -q git gcc-toolset-12-gcc-c++ cmake make pkgconf-pkg-config
           echo /opt/rh/gcc-toolset-12/root/usr/bin >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
       # The attention kernels take most of an hour to compile and change only
       # with their crate, so both workflows share the result.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: kernels
         with:
           path: /opt/flash-attn
@@ -105,7 +108,7 @@ jobs:
         id: made
         if: steps.kernels.outputs.cache-hit != 'true'
         run: if [ -s /opt/flash-attn/libflashattention.a ]; then echo "some=true" >> "$GITHUB_OUTPUT"; fi
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: steps.made.outputs.some == 'true'
         with:
           path: /opt/flash-attn

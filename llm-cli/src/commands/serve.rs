@@ -19,7 +19,7 @@ pub struct ServeArgs {
     #[arg(value_name = "MODEL")]
     pub model_path: String,
 
-    /// Interface address to bind to.
+    /// Address or host name of the interface to listen on.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 
@@ -27,7 +27,7 @@ pub struct ServeArgs {
     #[arg(short, long, default_value_t = 8080)]
     pub port: u16,
 
-    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    /// A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it.
     #[arg(long = "tokenizer", alias = "tokenizer-path")]
     pub tokenizer_path: Option<String>,
 
@@ -61,10 +61,15 @@ pub struct ServeArgs {
     #[arg(long = "mmproj", alias = "mmproj-path")]
     pub mmproj_path: Option<String>,
 
-    /// API key required on /v1/*, /metrics and the dashboard (also reads LLM_API_KEY env var).
-    /// A browser asks for it as a password.
+    /// API key required on /v1/*, /metrics and the dashboard. A browser asks for
+    /// it as a password. Better set as LLM_API_KEY: other users of this computer
+    /// can see a program's arguments.
     #[arg(long)]
     pub api_key: Option<String>,
+
+    /// Requests that may wait for their turn; more get 429 Too Many Requests.
+    #[arg(long, default_value_t = llm_scheduler::engine::DEFAULT_MAX_WAITING)]
+    pub max_waiting: usize,
 
     /// Per-request generation timeout in seconds (default: 300).
     #[arg(long, default_value_t = 300)]
@@ -80,8 +85,11 @@ pub struct ServeArgs {
 
     /// Comma-separated `host:port` ring addresses for all `tp_size` ranks
     /// (required when `--tp-size > 1`, e.g. `127.0.0.1:29500,127.0.0.1:29501`).
+    /// Give every rank the same model and options. Between machines, set the
+    /// same secret LLM_TP_KEY on each and use a network you trust: the traffic
+    /// is not encrypted.
     #[arg(long, value_delimiter = ',')]
-    pub tp_peers: Vec<SocketAddr>,
+    pub tp_peers: Vec<String>,
 
     /// Explicit CUDA GPU ordinal to bind this rank to (defaults to `--tp-rank`).
     #[arg(long)]
@@ -92,6 +100,11 @@ pub struct ServeArgs {
     /// `"model": "NAME"`.
     #[arg(long = "lora", value_name = "NAME=PATH")]
     pub lora: Vec<String>,
+
+    /// Blend of `--lora` adapters with their weights, chosen like an adapter:
+    /// `--blend legal-fr=legal:0.7,french:0.3`. Repeatable.
+    #[arg(long = "blend", value_name = "NAME=ADAPTER:WEIGHT,...")]
+    pub blend: Vec<String>,
 
     /// Directory clients may load adapters from at run time through
     /// `POST /v1/load_lora_adapter` (disabled when unset).
@@ -108,13 +121,38 @@ pub struct ServeArgs {
     pub cpu: bool,
 }
 
+/// `NAME=ADAPTER:WEIGHT,...`
+fn parse_blend(spec: &str) -> anyhow::Result<(String, Vec<(String, f32)>)> {
+    let part = |p: &str| p.split_once(':').and_then(|(name, w)| Some((name.trim().to_string(), w.trim().parse().ok()?)));
+    spec.split_once('=')
+        .and_then(|(name, parts)| Some((name.to_string(), parts.split(',').map(part).collect::<Option<Vec<_>>>()?)))
+        .ok_or_else(|| anyhow::anyhow!("--blend expects NAME=ADAPTER:WEIGHT,ADAPTER:WEIGHT, got {spec:?}"))
+}
+
+/// Looks up `host` and `port`; an IPv4 address goes first, so that every rank
+/// picks the same one for a name that has both kinds.
+async fn address(host: &str, port: Option<u16>) -> anyhow::Result<SocketAddr> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let found: Result<Vec<_>, _> = match port {
+        Some(p) => tokio::net::lookup_host((bare, p)).await.map(Iterator::collect),
+        None => tokio::net::lookup_host(host).await.map(Iterator::collect),
+    };
+    let found: Vec<SocketAddr> = found.map_err(|e| anyhow::anyhow!("{host:?} is not an address: {e}"))?;
+    found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| anyhow::anyhow!("{host:?} has no address"))
+}
+
 pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
+    // Taken out first, so that the log does not show it.
+    let given_key = args.api_key.take();
+    if given_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+        anyhow::bail!("--api-key is empty; leave it out to serve without a key");
+    }
+    // Or a killed page would leave the model in memory, seen by nobody.
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     info!("Starting llm serve with args: {:?}", args);
     log_compiled_backend_support();
 
-    let api_key = args
-        .api_key
-        .clone()
+    let api_key = given_key
         .or_else(|| std::env::var("LLM_API_KEY").ok().filter(|s| !s.is_empty()));
     if api_key.is_some() {
         info!(
@@ -151,12 +189,19 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         );
     }
 
+    // Before the model loads, which can take minutes.
+    let addr = address(&args.host, Some(args.port)).await?;
+    let mut peers = Vec::with_capacity(args.tp_peers.len());
+    for p in &args.tp_peers {
+        peers.push(address(p, None).await?);
+    }
+
     let gpu_id = args.gpu_id.unwrap_or(args.tp_rank);
     let tp_cfg = TensorParallelConfig::new(
         args.tp_size,
         args.tp_rank,
         gpu_id,
-        args.tp_peers.clone(),
+        peers,
     )?;
     let (tp_group, control) = if tp_cfg.is_distributed() {
         info!(
@@ -164,9 +209,13 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.device_id, tp_cfg.peers
         );
         let (rank, peers) = (tp_cfg.tp_rank, tp_cfg.peers.clone());
-        let (g, c) = tokio::task::spawn_blocking(move || TcpGroup::connect(rank, &peers)).await??;
+        let key = std::env::var("LLM_TP_KEY").unwrap_or_default();
+        if key.is_empty() && peers.iter().any(|p| !p.ip().is_loopback()) {
+            tracing::warn!("LLM_TP_KEY is not set: anyone who reaches the --tp-peers ports while the ranks start can join them");
+        }
+        let (g, c) = tokio::task::spawn_blocking(move || TcpGroup::connect(rank, &peers, &key)).await??;
         info!("Tensor parallel: all {} ranks connected", tp_cfg.tp_size);
-        (Some(g as Arc<dyn llm_core::tp::Collective>), c)
+        (Some(g), c)
     } else {
         (None, Control::Single)
     };
@@ -180,12 +229,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         };
         if !file.exists() {
             anyhow::bail!(
-                "tokenizer.json not found at {}: pass --tokenizer-path explicitly with a valid path",
+                "no tokenizer at {}",
                 file.display()
             );
         }
         let t = llm_core::tokenizer::LlmTokenizer::from_file(&file)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", file.display(), e))?;
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {:#}", file.display(), e))?;
         Ok((t, file))
     });
 
@@ -199,22 +248,21 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         args.use_vram_embeddings,
         args.mmproj_path.map(std::path::PathBuf::from),
         gpu_id,
-        tp_group,
+        tp_group.clone().map(|g| g as Arc<dyn llm_core::tp::Collective>),
     );
-    let (backend, meta) = match control {
+    let (backend, meta) = match (control, tp_group) {
         // Worker ranks serve no HTTP: they run rank 0's commands until it exits.
-        Control::Worker(ctl) => {
-            let backend = loaded.map(|(b, _)| b);
-            tokio::task::spawn_blocking(move || run_worker(backend, ctl)).await??;
+        (Control::Worker(ctl), Some(group)) => {
+            tokio::task::spawn_blocking(move || run_worker(loaded, group, ctl)).await??;
             info!("Tensor parallel: rank 0 shut the group down");
             return Ok(());
         }
-        Control::Leader(workers) => {
+        (Control::Leader(workers), Some(group)) => {
             let (b, m) = loaded?;
-            let leader = tokio::task::spawn_blocking(move || TpLeader::new(b, workers)).await??;
-            (Box::new(leader) as Box<dyn llm_core::backend::LlmBackend>, m)
+            let leader = tokio::task::spawn_blocking(move || TpLeader::new(b, &m, group, workers).map(|l| (l, m))).await??;
+            (Box::new(leader.0) as Box<dyn llm_core::backend::LlmBackend>, leader.1)
         }
-        Control::Single => loaded?,
+        _ => loaded?,
     };
     info!(
         "Weights loaded successfully. arch: {} | hidden: {} | layers: {}",
@@ -227,6 +275,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         None => args.block_pool_size,
     };
     let engine = Arc::new(ServingEngine::new(backend, blocks));
+    engine.set_max_waiting(args.max_waiting);
+    let model_name = path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("llama-model")
+        .to_string();
+    engine.reserve_name(&model_name)?;
     if !args.lora_dir.is_empty() {
         engine.enable_adapter_serving();
     }
@@ -242,10 +296,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("--lora {name}={shown}: {e:#}"))?;
         info!("Adapter {name} loaded from {shown}");
     }
-    let model_name = path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("llama-model")
-        .to_string();
+    for spec in &args.blend {
+        let (name, parts) = parse_blend(spec)?;
+        let eng = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || eng.define_blend(&name, &parts)).await?.map_err(|e| anyhow::anyhow!("--blend {spec}: {e:#}"))?;
+        info!("Blend {spec} is ready");
+    }
 
     let (tokenizer, tokenizer_path) = tokenizer
         .join()
@@ -273,9 +329,6 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         },
     );
 
-    let addr = format!("{}:{}", args.host, args.port).parse::<SocketAddr>().map_err(|e| {
-        anyhow::anyhow!("invalid --host/--port combination ({}:{}): {}", args.host, args.port, e)
-    })?;
     info!("Server listening on http://{} (endpoints: /health, /ready, /metrics, /v1/models, /v1/chat/completions)", addr);
     info!("Dashboard: http://{}/dashboard", addr);
 
@@ -283,14 +336,32 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         anyhow::anyhow!("failed to bind {}: {} (is the port already in use?)", addr, e)
     })?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let asked_to_stop = Arc::new(tokio::sync::Notify::new());
+    let asked = Arc::clone(&asked_to_stop);
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        info!("shutting down: running requests get {} s to finish", DRAIN.as_secs());
+        asked.notify_one();
+    });
+    tokio::select! {
+        ended = server => ended?,
+        // A client that stopped reading must not keep the process alive.
+        () = async {
+            asked_to_stop.notified().await;
+            tokio::select! {
+                () = tokio::time::sleep(DRAIN) => {}
+                () = shutdown_signal() => {}
+            }
+        } => tracing::warn!("stopped with requests still running"),
+    }
 
     engine_for_shutdown.shutdown();
     info!("Server and engine thread shut down cleanly.");
     Ok(())
 }
+
+/// How long running requests may take after the signal to stop.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Resolves once Ctrl-C (or, on Unix, SIGTERM) is received, letting
 /// `axum::serve`'s graceful shutdown drain in-flight requests instead of
@@ -319,5 +390,18 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    tracing::info!("shutdown signal received, draining in-flight requests...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_blend;
+
+    #[test]
+    fn blends_are_written_as_name_and_weights() {
+        let want = ("mix".to_string(), vec![("a.b".to_string(), 0.7), ("c".to_string(), -0.3)]);
+        assert_eq!(parse_blend("mix=a.b:0.7, c:-0.3").ok(), Some(want));
+        for bad in ["mix", "mix=", "mix=a", "mix=a:x", "mix=a:1,"] {
+            assert!(parse_blend(bad).is_err(), "{bad}");
+        }
+    }
 }

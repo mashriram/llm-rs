@@ -3,153 +3,191 @@
 //! selected them.
 
 use super::*;
-use crate::adapter::{Adapter, AdapterId};
+use crate::adapter::{Adapter, AdapterId, AdapterMix, RowOrder};
+use candle_core::D;
 use std::sync::Arc;
+
+/// Which rows of an activation an adapter changes, and how strongly.
+pub(super) struct Rows {
+    index: Tensor,
+    /// Every row, so nothing has to be selected.
+    all: bool,
+    /// `[rows, 1]`; `None` = 1 everywhere.
+    weights: Option<Tensor>,
+    /// No row of this step has a second adapter or a weight other than 1.
+    plain: bool,
+}
+
+impl Rows {
+    fn new(rows: Vec<(u32, f32)>, total: usize, plain: bool, dev: &Device) -> Result<Self> {
+        let n = rows.len();
+        let (index, weights): (Vec<u32>, Vec<f32>) = rows.into_iter().unzip();
+        let weights = if weights.iter().all(|&w| w == 1.0) { None } else { Some(Tensor::from_vec(weights, (n, 1), dev)?) };
+        Ok(Self { index: Tensor::from_vec(index, n, dev)?, all: n == total, weights, plain })
+    }
+
+    /// This adapter's rows of `t`, as F32.
+    fn of(&self, t: &Tensor) -> Result<Tensor> {
+        let t = if self.all { t.clone() } else { t.index_select(&self.index, 0)? };
+        Ok(t.to_dtype(DType::F32)?)
+    }
+
+    /// Adds the weighted change from `before` to `after` (this adapter's rows,
+    /// F32) to `out`, which may already hold the changes of other adapters.
+    fn add_change(&self, out: Tensor, before: &Tensor, after: Tensor) -> Result<Tensor> {
+        let dt = out.dtype();
+        if self.all && self.plain {
+            return Ok(after.to_dtype(dt)?);
+        }
+        let mut change = (after - before)?;
+        if let Some(w) = &self.weights {
+            change = change.broadcast_mul(w)?;
+        }
+        let change = change.to_dtype(dt)?;
+        Ok(if self.all { (out + change)? } else { out.index_add(&self.index, &change, 0)? })
+    }
+}
 
 /// The rows of one forward step that use one adapter.
 pub(super) struct StepAdapter {
     pub adapter: Arc<Adapter>,
     /// Token rows (prefill + decode), on the step device.
-    pub token_rows: Tensor,
+    pub tokens: Rows,
     /// Sequence rows (outputs reduced to one row per sequence: lm_head).
-    pub seq_rows: Tensor,
-    pub all_tokens: bool,
-    pub all_seqs: bool,
+    pub seqs: Rows,
 }
 
 impl CandleBackend {
     /// Groups the batch's sequences by adapter.
     pub(super) fn step_adapters(&self, batch: &BatchInput, dev: &Device) -> Result<Vec<StepAdapter>> {
-        if batch.adapters.iter().all(Option::is_none) {
+        if batch.adapters.iter().all(AdapterMix::is_empty) {
             return Ok(Vec::new());
         }
-        let loaded = self.adapters.read();
-        let mut groups: Vec<(AdapterId, Vec<u32>, Vec<u32>)> = Vec::new();
-        for (i, a) in batch.adapters.iter().enumerate() {
-            let Some(id) = a else { continue };
-            let gi = match groups.iter().position(|g| g.0 == *id) {
-                Some(g) => g,
-                None => {
-                    groups.push((*id, Vec::new(), Vec::new()));
-                    groups.len() - 1
-                }
-            };
-            let (s, e) = (batch.cu_seqlens[i], batch.cu_seqlens[i + 1]);
-            groups[gi].1.extend(s..e);
-            groups[gi].2.push(i as u32);
+        type Weighted = Vec<(u32, f32)>;
+        let mut groups: std::collections::BTreeMap<AdapterId, (Weighted, Weighted)> = Default::default();
+        for (i, mix) in batch.adapters.iter().enumerate() {
+            for &(id, w) in mix.parts() {
+                let (tokens, seqs) = groups.entry(id).or_default();
+                tokens.extend((batch.cu_seqlens[i]..batch.cu_seqlens[i + 1]).map(|t| (t, w)));
+                seqs.push((i as u32, w));
+            }
         }
-        let total = batch.token_ids.len();
-        let n = batch.seq_ids.len();
+        let plain = batch.adapters.iter().all(AdapterMix::is_plain);
+        let loaded = self.adapters.read();
         groups
             .into_iter()
-            .map(|(id, tok, seq)| {
-                let adapter = loaded.get(&id).cloned().ok_or_else(|| anyhow!("adapter {id} is not loaded"))?;
+            .map(|(id, (tokens, seqs))| {
                 Ok(StepAdapter {
-                    adapter,
-                    all_tokens: tok.len() == total,
-                    all_seqs: seq.len() == n,
-                    token_rows: Tensor::from_vec(tok.clone(), tok.len(), dev)?,
-                    seq_rows: Tensor::from_vec(seq.clone(), seq.len(), dev)?,
+                    adapter: loaded.get(&id).cloned().ok_or_else(|| anyhow!("adapter {id} is not loaded"))?,
+                    tokens: Rows::new(tokens, batch.token_ids.len(), plain, dev)?,
+                    seqs: Rows::new(seqs, batch.seq_ids.len(), plain, dev)?,
                 })
             })
             .collect()
     }
 
     /// Rows of a `[.., rows, features]` activation that belong to `sa`.
-    fn rows_for<'a>(sa: &'a StepAdapter, rows: usize, total: usize, n_seqs: usize) -> Result<(&'a Tensor, bool)> {
+    fn rows_for(sa: &StepAdapter, rows: usize, total: usize, n_seqs: usize) -> Result<&Rows> {
         if rows == total {
-            Ok((&sa.token_rows, sa.all_tokens))
+            Ok(&sa.tokens)
         } else if rows == n_seqs {
-            Ok((&sa.seq_rows, sa.all_seqs))
+            Ok(&sa.seqs)
         } else {
             Err(anyhow!("adapter: activation has {rows} rows; batch has {total} tokens / {n_seqs} sequences"))
         }
     }
 
-    /// IA³ feed-forward: scale the input rows of adapted sequences.
-    pub(super) fn adapter_prescale(&self, step: &[StepAdapter], weight: &str, x: Tensor, total: usize, n_seqs: usize) -> Result<Tensor> {
-        let mut x = x;
+    /// IA³ feed-forward: the input the base weight gets for adapted rows. The
+    /// layer is linear, so weighted input changes are weighted output changes.
+    pub(super) fn adapter_prescale(&self, step: &[StepAdapter], weight: &str, x: &Tensor, total: usize, n_seqs: usize) -> Result<Tensor> {
+        let mut out = x.clone();
         for sa in step {
             let Some(s) = sa.adapter.linear.get(weight).and_then(|l| l.in_scale.as_ref()) else { continue };
-            let dims = x.dims().to_vec();
-            let k = *dims.last().ok_or_else(|| anyhow!("adapter: scalar input"))?;
-            let flat = x.reshape(((), k))?;
-            let (rows, all) = Self::rows_for(sa, flat.dim(0)?, total, n_seqs)?;
-            let dt = flat.dtype();
-            let scaled = if all {
-                flat.to_dtype(DType::F32)?.broadcast_mul(s)?.to_dtype(dt)?
-            } else {
-                let sel = flat.index_select(rows, 0)?.to_dtype(DType::F32)?;
-                let upd = (sel.broadcast_mul(s)? - &sel)?.to_dtype(dt)?;
-                flat.index_add(rows, &upd, 0)?
-            };
-            x = scaled.reshape(dims)?;
+            let flat = x.flatten_to(D::Minus2)?;
+            let rows = Self::rows_for(sa, flat.dim(0)?, total, n_seqs)?;
+            let before = rows.of(&flat)?;
+            let after = before.broadcast_mul(s)?;
+            out = rows.add_change(out.reshape(flat.dims())?, &before, after)?.reshape(x.dims())?;
         }
-        Ok(x)
+        Ok(out)
     }
 
-    /// Replaces the adapted rows of a linear layer's output (bias included).
+    /// Whether one sequence may both scale this layer's input and change its
+    /// output.
+    pub(super) fn needs_unscaled(step: &[StepAdapter], weight: &str) -> bool {
+        let any = |scales: bool| step.iter().any(|sa| !sa.tokens.plain && sa.adapter.linear.get(weight).is_some_and(|l| l.in_scale.is_some() == scales));
+        any(true) && any(false)
+    }
+
+    /// Adds every adapter's change to a linear layer's output `out`. `x` is the
+    /// layer's input before [`Self::adapter_prescale`] and `base` the base
+    /// layer's output for it, bias included.
     pub(super) fn adapter_linear(
         &self,
         step: &[StepAdapter],
         weight: &str,
         x: &Tensor,
+        base: &Tensor,
         out: Tensor,
         bias: Option<&Tensor>,
         total: usize,
         n_seqs: usize,
     ) -> Result<Tensor> {
-        let mut out = out;
-        for sa in step {
-            let Some(la) = sa.adapter.linear.get(weight) else { continue };
-            let dims = out.dims().to_vec();
-            let n_out = *dims.last().ok_or_else(|| anyhow!("adapter: scalar output"))?;
-            let k = *x.dims().last().ok_or_else(|| anyhow!("adapter: scalar input"))?;
-            let xf = x.reshape(((), k))?;
-            let of = out.reshape(((), n_out))?;
-            let (rows, all) = Self::rows_for(sa, of.dim(0)?, total, n_seqs)?;
-            let dt = of.dtype();
-            let (x_r, o_r) = if all {
-                (xf.to_dtype(DType::F32)?, of.to_dtype(DType::F32)?)
-            } else {
-                (xf.index_select(rows, 0)?.to_dtype(DType::F32)?, of.index_select(rows, 0)?.to_dtype(DType::F32)?)
-            };
-            let bias32 = bias.map(|b| b.to_dtype(DType::F32)).transpose()?;
-            let base = match &bias32 {
-                Some(b) => o_r.broadcast_sub(b)?,
-                None => o_r.clone(),
-            };
-            let y = la.apply(&x_r, &base, bias32.as_ref())?;
-            let new = if all { y.to_dtype(dt)? } else { of.index_add(rows, &(y - o_r)?.to_dtype(dt)?, 0)? };
-            out = new.reshape(dims)?;
+        let adapted = |sa: &&StepAdapter| sa.adapter.linear.get(weight).is_some_and(|l| l.in_scale.is_none());
+        if !step.iter().any(|sa| adapted(&sa)) {
+            return Ok(out);
         }
-        Ok(out)
+        let dims = out.dims().to_vec();
+        let (xf, base) = (x.flatten_to(D::Minus2)?, base.flatten_to(D::Minus2)?);
+        let bias = bias.map(|b| b.to_dtype(DType::F32)).transpose()?;
+        let mut out = out.flatten_to(D::Minus2)?;
+        for sa in step.iter().filter(adapted) {
+            let Some(la) = sa.adapter.linear.get(weight) else { continue };
+            let rows = Self::rows_for(sa, base.dim(0)?, total, n_seqs)?;
+            let before = rows.of(&base)?;
+            let no_bias = match &bias {
+                Some(b) => before.broadcast_sub(b)?,
+                None => before.clone(),
+            };
+            let after = la.apply(&rows.of(&xf)?, &no_bias, bias.as_ref())?;
+            out = rows.add_change(out, &before, after)?;
+        }
+        Ok(out.reshape(dims)?)
     }
 
     /// Embedding-layer adapters for the token rows of adapted sequences.
     pub(super) fn adapter_embed(&self, step: &[StepAdapter], weight: &str, ids: &Tensor, out: Tensor) -> Result<Tensor> {
-        let mut out = out;
+        if !step.iter().any(|sa| sa.adapter.embed.contains_key(weight)) {
+            return Ok(out);
+        }
+        let dims = out.dims().to_vec();
+        let base = out.flatten_to(D::Minus2)?;
+        let ids = ids.flatten_all()?.to_device(base.device())?;
+        if base.dim(0)? != ids.dim(0)? {
+            return Err(anyhow!("adapter: embedding output rows do not match the token ids"));
+        }
+        let mut out = base.clone();
         for sa in step {
             let Some(ea) = sa.adapter.embed.get(weight) else { continue };
-            let dims = out.dims().to_vec();
-            let h = *dims.last().ok_or_else(|| anyhow!("adapter: scalar embedding"))?;
-            let of = out.reshape(((), h))?;
-            let idf = ids.flatten_all()?.to_device(of.device())?;
-            if of.dim(0)? != idf.dim(0)? {
-                return Err(anyhow!("adapter: embedding output rows do not match the token ids"));
-            }
-            let rows = &sa.token_rows;
-            let dt = of.dtype();
-            let new = if sa.all_tokens {
-                ea.apply(&idf, &of.to_dtype(DType::F32)?)?.to_dtype(dt)?
-            } else {
-                let base = of.index_select(rows, 0)?.to_dtype(DType::F32)?;
-                let y = ea.apply(&idf.index_select(rows, 0)?, &base)?;
-                of.index_add(rows, &(y - base)?.to_dtype(dt)?, 0)?
-            };
-            out = new.reshape(dims)?;
+            let before = sa.tokens.of(&base)?;
+            let ids = if sa.tokens.all { ids.clone() } else { ids.index_select(&sa.tokens.index, 0)? };
+            out = sa.tokens.add_change(out, &before, ea.apply(&ids, &before)?)?;
         }
-        Ok(out)
+        Ok(out.reshape(dims)?)
+    }
+
+    pub(super) fn check_adapters_impl(&self, mix: &AdapterMix) -> Result<()> {
+        let loaded = self.adapters.read();
+        match mix.parts().iter().find(|(id, _)| !loaded.contains_key(id)) {
+            Some((id, _)) => Err(anyhow!("adapter {id} is not loaded")),
+            None => Ok(()),
+        }
+    }
+
+    /// A weight that is not in blocks: from safetensors, or an unquantized one
+    /// of a GGUF file.
+    fn dense_weight(&self, name: &str) -> Option<Tensor> {
+        self.weights.get(name).cloned().or_else(|| self.deq_cache.lock().get(name).cloned())
     }
 
     /// `(out, in)` of a linear layer's weight as loaded on this rank.
@@ -160,7 +198,7 @@ impl CandleBackend {
         if let Some(t) = self.host_tables.get(name) {
             return Ok(t.dims());
         }
-        if let Some(t) = self.weights.get(name) {
+        if let Some(t) = self.dense_weight(name) {
             let (a, b) = t.dims2()?;
             return Ok(if self.pretransposed_matmul_weights.contains(name) { (b, a) } else { (a, b) });
         }
@@ -185,8 +223,8 @@ impl CandleBackend {
             q.dequantize(&Device::Cpu)?
         } else if let Some(t) = self.host_tables.get(name) {
             t.to_qtensor()?.dequantize(&Device::Cpu)?
-        } else if let Some(t) = self.weights.get(name) {
-            if self.pretransposed_matmul_weights.contains(name) { t.t()?.contiguous()? } else { t.clone() }
+        } else if let Some(t) = self.dense_weight(name) {
+            if self.pretransposed_matmul_weights.contains(name) { t.t()?.contiguous()? } else { t }
         } else if let Some(w) = self.group_q4.get(name) {
             w.dequantize()?
         } else if let Some(q) = self.qmatmul_cache.lock().get(name) {
@@ -245,6 +283,16 @@ impl CandleBackend {
             println!("  [adapter] {name}: saved base-layer copy has the model's shape; using the model's own weights");
         }
         let vera = adapter.method == "VERA";
+        // GGUF files of some architectures order the rows of Q and K their own
+        // way, and an adapter has the order of the model it was made for.
+        let gguf_order = |reorders: bool| if reorders { RowOrder::Gguf } else { RowOrder::HuggingFace };
+        let base_order = gguf_order(self.weights_from_gguf && self.arch.is_some_and(Arch::gguf_reorders_qk));
+        let adapter_order = match &adapter.gguf_arch {
+            Some(name) => gguf_order(Arch::of_gguf(name)?.gguf_reorders_qk()),
+            None => RowOrder::HuggingFace,
+        };
+        let meta = self.meta.as_ref().ok_or_else(|| anyhow!("adapter: load the model first"))?;
+        let heads = self.tp_plan.as_ref().map_or((meta.n_heads, meta.n_kv_heads), |p| (p.n_heads, p.n_kv_heads));
         let plan = self.tp_plan.as_ref();
         let mut linear = HashMap::new();
         // Sorted, so tensor-parallel ranks issue their load-time collectives
@@ -258,6 +306,25 @@ impl CandleBackend {
                 .all_reduce_sum(buf)
         };
         for (name, mut la) in layers {
+            // Fused layers have other names in GGUF files.
+            let name = [("self_attn.qkv_proj.", "attn_qkv."), ("mlp.gate_up_proj.", "mlp.up_proj.")]
+                .into_iter()
+                .flat_map(|(a, b)| [(a, b), (b, a)])
+                .map(|(a, b)| name.replace(a, b))
+                .find(|n| !linear_weights.contains(name.as_str()) && linear_weights.contains(n.as_str()))
+                .unwrap_or(name);
+            if adapter_order != base_order {
+                let n = if name.ends_with(".q_proj.weight") {
+                    Some(heads.0)
+                } else if name.ends_with(".k_proj.weight") {
+                    Some(heads.1)
+                } else {
+                    None
+                };
+                if let Some(n) = n {
+                    la.reorder_rows(n, base_order).with_context(|| name.clone())?;
+                }
+            }
             if !linear_weights.contains(name.as_str()) {
                 return Err(anyhow!(
                     "adapter targets {name}, which is not a linear layer of this model (fused or renamed layers \
@@ -396,7 +463,7 @@ impl CandleBackend {
         }
         let n = linear.len() + embed.len();
         let method = adapter.method.clone();
-        let adapter = Adapter { method: adapter.method, linear, embed, base_copies: HashMap::new() };
+        let adapter = Adapter { method: adapter.method, linear, embed, ..Default::default() };
         self.adapters.write().insert(id, Arc::new(adapter));
         println!("  [adapter] {id}: {method} on {n} layer(s) from {}", path.display());
         Ok(())

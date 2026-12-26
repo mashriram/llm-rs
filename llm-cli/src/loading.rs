@@ -98,7 +98,7 @@ pub fn resolve_eos_token_ids(backend: &dyn LlmBackend, tokenizer: &LlmTokenizer)
              --max-new-tokens and known chat-template stop strings only"
         );
     }
-    for tok in &["<|im_end|>", "<end_of_turn>", "<turn|>"] {
+    for tok in llm_core::types::END_TOKENS {
         if let Some(id) = tokenizer.token_to_id(tok) {
             ids.push(id);
         }
@@ -106,33 +106,10 @@ pub fn resolve_eos_token_ids(backend: &dyn LlmBackend, tokenizer: &LlmTokenizer)
     ids
 }
 
-/// Resolve the tokenizer.json path for `model_path`: look for `tokenizer.json`
-/// next to the model file (or inside the model directory). No model-specific
-/// guessing — if it isn't found, return a clear, actionable error telling the
-/// caller to pass `--tokenizer-path` explicitly (audit finding #6: this used
-/// to hardcode fallback guesses for two specific Qwen checkpoints).
+/// The file with the tokenizer of `model_path`: the `tokenizer.json` next to
+/// it, else the GGUF file itself.
 pub fn resolve_tokenizer_path(model_path: &Path) -> anyhow::Result<PathBuf> {
-    let candidate = if model_path.is_file() {
-        let parent = model_path.parent().ok_or_else(|| {
-            anyhow::anyhow!(
-                "model_path {:?} has no parent directory to look for a tokenizer in; pass --tokenizer-path explicitly",
-                model_path
-            )
-        })?;
-        parent.join("tokenizer.json")
-    } else {
-        model_path.join("tokenizer.json")
-    };
-
-    if candidate.exists() {
-        Ok(candidate)
-    } else {
-        anyhow::bail!(
-            "no tokenizer.json found at {} (next to model_path {}); pass --tokenizer-path explicitly with the path to a compatible tokenizer.json",
-            candidate.display(),
-            model_path.display()
-        )
-    }
+    llm_core::tokenizer::tokenizer_file(model_path)
 }
 
 /// Log, once at startup, which accelerator backends this binary was actually
@@ -147,24 +124,23 @@ pub fn log_compiled_backend_support() {
         cuda_compiled, metal_compiled
     );
 
-    let profile = llm_core::profile::HardwareProfile::get();
-    match profile.backend {
-        llm_core::profile::BackendChoice::Cuda if !cuda_compiled => {
-            warn!(
-                "HardwareProfile detected a CUDA-capable GPU, but this binary was compiled WITHOUT \
-                 --features cuda. Only CPU inference is available regardless of detected hardware. \
-                 Rebuild with --features cuda to use the GPU."
-            );
-        }
-        llm_core::profile::BackendChoice::Metal if !metal_compiled => {
-            warn!(
-                "HardwareProfile detected Metal (Apple Silicon), but this binary was compiled WITHOUT \
-                 --features metal. Only CPU inference is available regardless of detected hardware. \
-                 Rebuild with --features metal to use the GPU."
-            );
-        }
-        _ => {
-            info!("Detected hardware backend ({:?}) matches compiled-in support.", profile.backend);
-        }
+    match missing_gpu_support() {
+        Some(text) => warn!("{text}"),
+        None => info!("Detected hardware backend: {:?}", llm_core::profile::HardwareProfile::get().backend),
     }
+}
+
+/// What to tell the user if this machine has a GPU that this build cannot use.
+/// `HardwareProfile` does not say so: it only sees what is compiled in.
+pub fn missing_gpu_support() -> Option<String> {
+    let (gpu, feature) = if llm_core::profile::env_flag("LLM_FORCE_CPU") || cfg!(any(feature = "cuda", feature = "metal", feature = "vulkan")) {
+        return None;
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ("an Apple GPU", "metal")
+    } else if llm_core::profile::query_nvidia_smi().is_some() {
+        ("an NVIDIA GPU", "cuda")
+    } else {
+        return None;
+    };
+    Some(format!("this machine has {gpu}, but llm-rs was built without support for it and runs on the CPU; build it with `--features {feature}`"))
 }

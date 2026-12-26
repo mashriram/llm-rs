@@ -131,6 +131,7 @@ impl DummyBackend {
                 arch: "dummy".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                bos_token_str: None,
                 add_bos_token: false,
                 bos_token_id: None,
             },
@@ -538,6 +539,7 @@ fn test_weight_dtype_q4k_matches_variant() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     };
@@ -593,6 +595,7 @@ fn test_weight_dtype_f16_matches_variant() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     };
@@ -1163,12 +1166,14 @@ async fn test_http_chat_completions_returns_200() {
         temperature: Some(0.5),
         top_p: Some(0.9),
         max_tokens: Some(5),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app
@@ -1217,12 +1222,14 @@ async fn test_http_chat_completions_response_has_choices() {
         temperature: None,
         top_p: None,
         max_tokens: Some(3),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app

@@ -89,6 +89,7 @@ impl LlmBackend for DummyConcurrencyBackend {
             arch: "test".to_string(),
             chat_template: None,
             eos_token_str: None,
+            bos_token_str: None,
             add_bos_token: false,
             bos_token_id: None,
         })
@@ -138,7 +139,7 @@ async fn run_concurrency_test(num_concurrent_users: usize) {
                     ignore_eos: false,
                 },
                 media: Default::default(),
-                adapter: None,
+                adapters: Default::default(),
             };
 
             engine_clone.add_request(req).expect("Failed to add request");

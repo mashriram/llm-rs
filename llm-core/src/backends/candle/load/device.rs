@@ -52,7 +52,7 @@ impl CandleBackend {
         // "no silent fallback to a different backend" rule. Setting
         // LLM_ALLOW_CPU_FALLBACK=1 opts into the old silent-downgrade behavior,
         // loudly logged, for environments that would rather run slow than not run.
-        let allow_cpu_fallback = std::env::var("LLM_ALLOW_CPU_FALLBACK").is_ok();
+        let allow_cpu_fallback = crate::profile::env_flag("LLM_ALLOW_CPU_FALLBACK");
         let dev = match target_backend {
             crate::profile::BackendChoice::Cuda => {
                 match crate::backends::cuda_graph::open_cuda(self.cuda_device_id) {
@@ -113,6 +113,13 @@ impl CandleBackend {
             }
             crate::profile::BackendChoice::Cpu => Device::Cpu,
         };
+        // Every candle GPU starts from the same fixed seed: each server start
+        // would sample the same "random" tokens. (The host draws from a
+        // generator the OS seeds, and greedy decoding draws nothing.) 32 bits:
+        // Metal takes no more.
+        if !dev.is_cpu() {
+            dev.set_seed(u64::from(rand::random::<u32>()))?;
+        }
         self.device = dev.clone();
         // Activation dtype: BF16 wherever the device computes BF16 correctly
         // (F32 exponent range - no F16 overflow - and no per-op casts around
@@ -122,6 +129,9 @@ impl CandleBackend {
             DType::F32
         } else if std::env::var("LLM_ACT_DTYPE").as_deref() == Ok("f16") {
             DType::F16
+        } else if std::env::var("LLM_ACT_DTYPE").as_deref() == Ok("f32") {
+            // To tell rounding from wrong math: slower, and no paged KV.
+            DType::F32
         } else {
             match probe_bf16_matmul(&dev) {
                 DType::BF16 => DType::BF16,
