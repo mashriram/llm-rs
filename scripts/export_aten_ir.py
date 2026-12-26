@@ -54,6 +54,7 @@ def lower_exported_program(
     sym_seq_name: str | None = None,
     attention: dict | None = None,
     positions: dict | None = None,
+    folded: dict | None = None,
 ):
     """Lower a decomposed `torch.export.ExportedProgram` to IR ops.
 
@@ -67,7 +68,7 @@ def lower_exported_program(
     """
     import torch
 
-    attention, positions = attention or {}, positions or {}
+    attention, positions, folded = attention or {}, positions or {}, folded or {}
 
     sig = ep.graph_signature
     state = dict(ep.state_dict)
@@ -184,7 +185,11 @@ def lower_exported_program(
             return {"kind": "Str", "v": a}
         _fail(f"unsupported argument {a!r} ({type(a).__name__})")
 
-    live = _live_nodes(ep.graph, attention, positions)
+    def noop_slice(node):
+        start, end, step = [*node.args[2:], *(None, None, None)][:3]
+        return start in (None, 0) and step in (None, 1) and (end is None or (isinstance(end, int) and end >= 2**62))
+
+    live = _live_nodes(ep.graph, attention, positions, folded)
     outputs = []
     for node in ep.graph.nodes:
         if node.op != "output" and node.name not in live:
@@ -208,6 +213,14 @@ def lower_exported_program(
                 refs[node.name] = ("act", f"{name}.{idx}")
                 continue
             target = str(node.target)
+            if node.name in folded:
+                name = f"{prefix}.folded.{node.name}"
+                weights[name] = folded[node.name].contiguous().clone()
+                refs[node.name] = ("weight", name)
+                continue
+            if target == "aten.slice.Tensor" and noop_slice(node):
+                refs[node.name] = refs[node.args[0].name]
+                continue
             if node.name in positions:
                 shape, offset = positions[node.name]
                 view = {"op": "Aten", "target": "aten.view.default", "kwargs": {}, "outputs": [node.name],
@@ -241,6 +254,19 @@ def lower_exported_program(
                 else:
                     _fail(f"the model computes with {target} (val={val!r}), which a graph for every length cannot hold")
                 continue
+            # Complex numbers are pairs in one more dimension.
+            is_complex = lambda n: isinstance(n, torch.fx.Node) and isinstance(n.meta.get("val"), torch.Tensor) and n.meta["val"].is_complex()
+            if target in ("aten.view_as_complex.default", "aten.view_as_real.default"):
+                refs[node.name] = refs[node.args[0].name]
+                continue
+            if target == "aten.polar.default":
+                target = "llm.polar.default"
+            elif target == "aten.mul.Tensor" and all(is_complex(a) for a in node.args):
+                target = "llm.complex_mul.default"
+            elif is_complex(node) or any(is_complex(a) for a in node.all_input_nodes):
+                by_number = target.startswith("aten.mul.") and isinstance(node.args[1], (int, float))
+                if not by_number and not (target == "aten.unsqueeze.default" and node.args[1] >= 0):
+                    _fail(f"{target} of complex numbers is not supported")
             args = [conv(a, target=target) for a in node.args]
             kwargs = {k: conv(v, target=target) for k, v in node.kwargs.items()}
             multi = isinstance(val, (tuple, list))
@@ -282,9 +308,9 @@ def _linear_in_seq(x, sym_seq_name, what):
     _fail(f"the model uses the size {expr} in {what}, which is not a multiple of the text's length")
 
 
-def _live_nodes(graph, attention, positions) -> set:
-    """Names of the nodes the outputs need, without what `attention` and
-    `positions` stand for."""
+def _live_nodes(graph, attention, positions, folded=()) -> set:
+    """Names of the nodes the outputs need, without what `attention`,
+    `positions` and `folded` stand for."""
     import torch
 
     live = set()
@@ -295,7 +321,7 @@ def _live_nodes(graph, attention, positions) -> set:
         if n.name in live:
             continue
         live.add(n.name)
-        if n.name in positions:
+        if n.name in positions or n.name in folded:
             continue
         if n.name in attention:
             todo += [a for a in n.args[:3] if isinstance(a, torch.fx.Node)]
@@ -344,6 +370,25 @@ class _Evaluate:
                     self.env[n.name] = n.target(*args, **kwargs)
             todo.pop()
         return self.env[node.name]
+
+
+def constant_nodes(ep) -> dict:
+    """Values, by node name, of what depends on neither the text, its length
+    nor a parameter: numbers that the runtime need not compute every time."""
+    import torch
+
+    varying = {*ep.graph_signature.user_inputs, *ep.graph_signature.inputs_to_parameters}
+    evaluate, out = _Evaluate(ep, 4), {}
+    for n in ep.graph.nodes:
+        v = n.meta.get("val")
+        if n.op == "placeholder":
+            continue
+        fixed = isinstance(v, torch.Tensor) and all(isinstance(d, int) for d in v.shape)
+        if n.op != "call_function" or not fixed or any(i.name in varying for i in n.all_input_nodes):
+            varying.add(n.name)
+        elif v.numel() <= 1 << 16 and (v.is_floating_point() or v.dtype in (torch.int32, torch.int64)):
+            out[n.name] = evaluate(n)
+    return out
 
 
 def _ancestors(node, stop=lambda n: False):
@@ -1186,6 +1231,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         sym_seq_name=sym_seq_name,
         attention=attention,
         positions=positions,
+        folded=constant_nodes(ep),
     )
     if len(outputs) != 1:
         _fail(f"expected 1 logits output, got {outputs}")

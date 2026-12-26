@@ -496,6 +496,21 @@ where
         tensors.insert(out.clone(), y);
         return Ok(());
     }
+    // Complex numbers are pairs in the last dimension.
+    if target == "llm.polar.default" || target == "llm.complex_mul.default" {
+        let (a, b) = (c.t(0, "self")?, c.t(1, "other")?);
+        let (re, im) = if target == "llm.polar.default" {
+            (a.broadcast_mul(&b.cos()?)?, a.broadcast_mul(&b.sin()?)?)
+        } else {
+            let dt = promote(a.dtype(), b.dtype());
+            let part = |t: &Tensor, i: usize| t.narrow(D::Minus1, i, 1)?.squeeze(D::Minus1)?.to_dtype(dt);
+            let ((ar, ai), (br, bi)) = ((part(&a, 0)?, part(&a, 1)?), (part(&b, 0)?, part(&b, 1)?));
+            ((ar.broadcast_mul(&br)? - ai.broadcast_mul(&bi)?)?, (ar.broadcast_mul(&bi)? + ai.broadcast_mul(&br)?)?)
+        };
+        let out = outputs.first().ok_or_else(|| anyhow!("{target}: no output"))?;
+        tensors.insert(out.clone(), Tensor::stack(&[re, im], D::Minus1)?);
+        return Ok(());
+    }
     let op = target.strip_prefix("aten.").unwrap_or(target);
     let (name, overload) = op.split_once('.').unwrap_or((op, "default"));
 
@@ -1425,6 +1440,20 @@ mod tests {
         assert_eq!(o[0].to_vec2::<f32>()?, [[3., 1., 8.], [7., 6., 5.]]);
         let far = Tensor::new(&[1i64, 2], &Device::Cpu)?;
         assert!(one("aten.index_put.default", args, &[("r", far), ("c", c), ("v", v)], 1).is_err());
+        Ok(())
+    }
+
+    /// `2 e^(iπ/2) * (3 + 4i) = -8 + 6i`
+    #[test]
+    fn complex_numbers_are_pairs() -> Result<()> {
+        let act = |n: &str| AtenArg::Act(n.into());
+        let (r, angle) = (Tensor::new(&[2f32], &Device::Cpu)?, Tensor::new(&[std::f32::consts::FRAC_PI_2], &Device::Cpu)?);
+        let z = run("llm.polar.default", vec![act("r"), act("a")], &[("r", r), ("a", angle)], 1)?.remove(0);
+        let w = Tensor::new(&[[[3f32, 4.]], [[0., 0.]]], &Device::Cpu)?;
+        let y = run("llm.complex_mul.default", vec![act("w"), act("z")], &[("w", w), ("z", z)], 1)?.remove(0);
+        assert_eq!(y.dims(), [2, 1, 2]);
+        let y = y.flatten_all()?.to_vec1::<f32>()?;
+        assert!((y[0] + 8.0).abs() < 1e-5 && (y[1] - 6.0).abs() < 1e-5, "{y:?}");
         Ok(())
     }
 
