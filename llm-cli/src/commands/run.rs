@@ -96,7 +96,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     println!("Loading tokenizer from {}...", tokenizer_path.display());
     let tokenizer = Arc::new(
         llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", tokenizer_path.display(), e))?,
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {:#}", tokenizer_path.display(), e))?,
     );
 
     println!("Loading model from {}...", args.model_path);

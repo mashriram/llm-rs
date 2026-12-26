@@ -2,6 +2,8 @@ pub mod awq;
 pub mod bnb;
 pub mod compressed_tensors;
 pub mod gguf;
+pub mod gguf_blocks;
+mod gguf_grids;
 pub mod gguf_map;
 pub mod gguf_tokenizer;
 pub mod gptq;

@@ -1,5 +1,29 @@
 # Progress
 
+## v2026.12.26: the full audit's fixes, 2026-12-26
+
+Four audits (sampling and scheduling, page and tools, tensor parallelism and
+bindings, kernels) and one of model loading. What users notice is in
+`packaging/RELEASE_NOTES.md`.
+
+- Models: a table of families (`llm-core/src/model/arch.rs`) says how each one
+  computes; anything else is traced from its Hugging Face code or refused by
+  name. 19 of 126 tiny families used to load and compute something else; none
+  that loads now does. Traced graphs are compared with the model's own logits.
+- `llm-core/tests/reference_tests.rs` compares logits with transformers and
+  llama.cpp: 1e-4 on the CPU and on a GPU in F32 (measured: 2e-6), 4e-2 in the
+  GPU's BF16, where transformers itself is as far from its F32 logits.
+- GGUF: split files, the tokenizer inside the file, and 17 block formats candle
+  has no type for, decoded bit for bit like ggml (`loader/gguf_blocks.rs`).
+- Adapters could not be loaded on an unquantized GGUF model on the GPU; fixed.
+
+Known limits: Metal, tensor parallelism on several GPUs, and RTX 50 cards were not
+tested. GGUF files hold no description of the math, so an unknown family runs only
+from its Hugging Face files.
+
+Next: branch `aten-coverage` (more families through tracing), then traces
+shipped with the program so that GGUF files of those families run too.
+
 ## v2026.12.25 is published, 2026-12-26
 
 https://github.com/mashriram/llm-rs/releases/tag/v2026.12.25 and

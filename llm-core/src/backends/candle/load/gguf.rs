@@ -309,7 +309,16 @@ impl CandleBackend {
                             });
                         }
                     }
-                    let plan = placement::plan(candidates, self.gpu_cache_budget);
+                    let tables: Vec<(String, u64)> =
+                        candidates.iter().filter(|c| c.rank == placement::Rank::Lookup).map(|c| (c.name.clone(), c.bytes)).collect();
+                    let mut plan = placement::plan(candidates, self.gpu_cache_budget);
+                    // Lookup tables are read in place from the file: they take
+                    // no memory of the host's and cost no speed.
+                    for (name, bytes) in tables {
+                        if !plan.on_device.contains(&name) && HostTable::new(&map, &name)?.is_some() {
+                            plan.host_bytes -= bytes.min(plan.host_bytes);
+                        }
+                    }
                     let (used, host_bytes, host_experts) =
                         (plan.device_bytes, plan.host_bytes, plan.host_count[placement::Rank::Experts as usize]);
                     on_device = plan.on_device;

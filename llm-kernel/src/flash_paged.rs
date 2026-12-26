@@ -90,7 +90,8 @@ pub fn try_run(
     device: &Device,
     args: &FlashPagedArgs,
 ) -> Result<Option<Tensor>> {
-    if !is_eligible(kv_dtype, device, args.head_dim) {
+    let half = matches!(args.q.dtype(), candle_core::DType::F16 | candle_core::DType::BF16);
+    if !half || !is_eligible(kv_dtype, device, args.head_dim) {
         return Ok(None);
     }
 

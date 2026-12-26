@@ -234,7 +234,7 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             );
         }
         let t = llm_core::tokenizer::LlmTokenizer::from_file(&file)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", file.display(), e))?;
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {:#}", file.display(), e))?;
         Ok((t, file))
     });
 

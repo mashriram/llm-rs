@@ -36,7 +36,7 @@ fn logits_match_the_reference_models() -> Result<()> {
     for dir in &models {
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match reference::worst_difference(dir) {
-            Ok(d) if d <= reference::TOLERANCE => println!("ok   {name}: {d:.2e}"),
+            Ok(d) if d <= reference::tolerance() => println!("ok   {name}: {d:.2e}"),
             Ok(d) => {
                 println!("DIFF {name}: {d:.2e}");
                 failed.push(name);
@@ -71,10 +71,29 @@ fn adapters_fit_both_row_orders() -> Result<()> {
             let want = serde_json::from_str(&std::fs::read_to_string(root.join(format!("{kind}.json")))?)?;
             let d = reference::difference(&b, &want, &AdapterMix::one(id))?;
             println!("{adapter} on {base}: {d:.2e}");
-            if d > reference::TOLERANCE {
+            if d > reference::tolerance() {
                 wrong.push(format!("{adapter} on {base}: {d:.2e}"));
             }
         }
     }
     if wrong.is_empty() { Ok(()) } else { Err(anyhow!("{wrong:?}")) }
+}
+
+/// Rounding in BF16 could hide a small mistake: the same checks with every
+/// number in F32, in a process of its own because the choice is made by
+/// environment variables.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+#[test]
+fn an_accelerator_in_full_precision_matches_as_closely_as_the_cpu() -> Result<()> {
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args(["--nocapture", "--test-threads=1", "logits_match_the_reference_models", "adapters_fit_both_row_orders"])
+        .envs([("LLM_ACT_DTYPE", "f32"), ("LLM_MATMUL_DTYPE", "f32")])
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    println!("{text}");
+    if out.status.success() && text.contains("2 passed") {
+        Ok(())
+    } else {
+        Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr)))
+    }
 }

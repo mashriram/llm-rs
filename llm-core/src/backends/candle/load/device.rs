@@ -129,6 +129,9 @@ impl CandleBackend {
             DType::F32
         } else if std::env::var("LLM_ACT_DTYPE").as_deref() == Ok("f16") {
             DType::F16
+        } else if std::env::var("LLM_ACT_DTYPE").as_deref() == Ok("f32") {
+            // To tell rounding from wrong math: slower, and no paged KV.
+            DType::F32
         } else {
             match probe_bf16_matmul(&dev) {
                 DType::BF16 => DType::BF16,

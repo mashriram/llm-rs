@@ -16,6 +16,7 @@ use llm_kernel::weight_view::{self, Bytes};
 use memmap2::Mmap;
 use parking_lot::{Condvar, Mutex};
 
+use super::gguf_blocks::{BlockFormat, Formats};
 use super::st_map::SafetensorsMap;
 
 /// Blocks hold 16- and 32-bit fields; 8 covers every format.
@@ -34,6 +35,19 @@ pub struct GgufMap {
     /// The first file's metadata and the tensors of all. Tensor offsets count
     /// from the beginning of the first file, over all of them.
     pub content: gguf_file::Content,
+    /// Tensors stored in a format that is decoded when they are read. `content`
+    /// has the type they are kept in.
+    formats: Formats,
+}
+
+/// A tensor as the file has it.
+struct Stored<'a> {
+    /// The type it is kept in, and the one of `bytes` if that is another.
+    dt: GgmlDType,
+    format: Option<BlockFormat>,
+    dims: &'a [usize],
+    part: &'a Arc<Part>,
+    bytes: &'a [u8],
 }
 
 /// `name` taken apart if it is `FRONT-00002-of-00005.gguf`, one file of a
@@ -68,7 +82,7 @@ fn number(content: &gguf_file::Content, key: &str) -> Option<usize> {
     })
 }
 
-fn open_part(path: &Path, start: u64) -> Result<(Part, gguf_file::Content)> {
+fn open_part(path: &Path, start: u64) -> Result<(Part, gguf_file::Content, Formats)> {
     let file = File::open(path).with_context(|| format!("Failed to open GGUF file: {path:?}"))?;
     // SAFETY: a mapping turns invalid if the file is truncated while it is
     // in use. Model files are not rewritten while an engine serves them;
@@ -76,24 +90,24 @@ fn open_part(path: &Path, start: u64) -> Result<(Part, gguf_file::Content)> {
     let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("Failed to map GGUF file: {path:?}"))?;
     // The parser reads length-prefixed strings one by one: from memory
     // that costs nothing, from a file it is two system calls each.
-    let mut content = super::gguf::read_content(&mut std::io::Cursor::new(&mmap[..])).with_context(|| format!("{}", path.display()))?;
+    let (mut content, formats) = super::gguf::read_header(&mmap).with_context(|| format!("{}", path.display()))?;
     for (name, info) in &mut content.tensor_infos {
         // Checked here, so that no tensor reaches into the next file.
         let at = content.tensor_data_offset.checked_add(info.offset).filter(|&at| at <= mmap.len() as u64);
         info.offset = at.ok_or_else(|| anyhow!("{name} begins after the end of {}: the file is cut off or damaged", path.display()))? + start;
     }
     content.tensor_data_offset = 0;
-    Ok((Part { mmap, path: path.to_path_buf(), start }, content))
+    Ok((Part { mmap, path: path.to_path_buf(), start }, content, formats))
 }
 
 impl GgufMap {
     /// The model at `path`. Of a split model, `path` can be any of its files;
     /// all must be next to it.
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let (part, content) = open_part(path, 0)?;
+        let (part, content, formats) = open_part(path, 0)?;
         let count = number(&content, "split.count").unwrap_or(1);
         if count <= 1 {
-            return Ok(Arc::new(Self { parts: vec![Arc::new(part)], content }));
+            return Ok(Arc::new(Self { parts: vec![Arc::new(part)], content, formats }));
         }
         let paths = split_paths(path).filter(|p| p.len() == count).ok_or_else(|| {
             anyhow!("{} is one of the {count} files of a split model, so its name must end in -00001-of-{count:05}.gguf or the like", path.display())
@@ -102,13 +116,15 @@ impl GgufMap {
         if !missing.is_empty() {
             bail!("the model is split into {count} files and {} of them are missing: {}", missing.len(), missing.join(", "));
         }
-        drop((part, content));
+        drop((part, content, formats));
 
         let mut parts: Vec<Arc<Part>> = Vec::with_capacity(count);
         let mut whole: Option<gguf_file::Content> = None;
+        let mut formats = Formats::new();
         for (i, path) in paths.iter().enumerate() {
             let start = parts.last().map_or(0, |p| p.start + p.mmap.len() as u64);
-            let (part, content) = open_part(path, start)?;
+            let (part, content, coded) = open_part(path, start)?;
+            formats.extend(coded);
             let is = (number(&content, "split.no"), number(&content, "split.count"));
             if is != (Some(i), Some(count)) {
                 bail!("{} is not file {} of {count} of this model, going by what it says inside", path.display(), i + 1);
@@ -130,17 +146,19 @@ impl GgufMap {
             bail!("the split model should have {want} tensors but its files hold {}", content.tensor_infos.len());
         }
         tracing::info!("{} tensors in {count} files", content.tensor_infos.len());
-        Ok(Arc::new(Self { parts, content }))
+        Ok(Arc::new(Self { parts, content, formats }))
     }
 
-    /// `(dtype, shape, file, bytes)` of a tensor, checked against the file's size.
-    fn find(&self, name: &str) -> Result<(GgmlDType, &[usize], &Arc<Part>, &[u8])> {
+    /// A tensor, checked against the file's size.
+    fn find(&self, name: &str) -> Result<Stored<'_>> {
         let info = self.content.tensor_infos.get(name).ok_or_else(|| anyhow!("cannot find tensor info for {name}"))?;
-        let (elems, block) = (info.shape.elem_count(), info.ggml_dtype.block_size());
+        let format = self.formats.get(name).copied();
+        let elems = info.shape.elem_count();
+        let (block, size) = format.map_or((info.ggml_dtype.block_size(), info.ggml_dtype.type_size()), BlockFormat::block);
         if elems % block != 0 {
             bail!("{name}: {elems} elements are not whole blocks of {block}");
         }
-        let len = elems / block * info.ggml_dtype.type_size();
+        let len = elems / block * size;
         let at = self.parts.partition_point(|p| p.start <= info.offset).saturating_sub(1);
         let part = self.parts.get(at).ok_or_else(|| anyhow!("{name}: no file"))?;
         let start = (info.offset - part.start) as usize;
@@ -148,17 +166,16 @@ impl GgufMap {
             .checked_add(len)
             .and_then(|end| part.mmap.get(start..end))
             .ok_or_else(|| anyhow!("{name}: needs {len} bytes at offset {start}, {} has {}", part.path.display(), part.mmap.len()))?;
-        Ok((info.ggml_dtype, info.shape.dims(), part, bytes))
-    }
-
-    fn raw(&self, name: &str) -> Result<(GgmlDType, &[usize], &[u8])> {
-        self.find(name).map(|(dt, dims, _, bytes)| (dt, dims, bytes))
+        Ok(Stored { dt: info.ggml_dtype, format, dims: info.shape.dims(), part, bytes })
     }
 
     /// A tensor on `dev`: copied to an accelerator, on the host a view of the
     /// file.
     pub fn tensor(self: &Arc<Self>, name: &str, dev: &Device) -> Result<QTensor> {
-        let (dt, dims, part, bytes) = self.find(name)?;
+        let Stored { dt, format, dims, part, bytes } = self.find(name)?;
+        if let Some(f) = format {
+            return f.convert(dims, bytes, dev).with_context(|| format!("Failed to load tensor {name}"));
+        }
         if dev.is_cpu() {
             let start = bytes.as_ptr() as usize - part.mmap.as_ptr() as usize;
             let owner: Arc<dyn Bytes> = part.clone();
@@ -182,7 +199,7 @@ impl GgufMap {
     /// them, on as many threads as there are workers.
     pub fn read_ahead(&self, names: &[String]) {
         const CHUNK: usize = 8 << 20;
-        let chunks: Vec<&[u8]> = names.iter().filter_map(|n| self.raw(n).ok()).flat_map(|r| r.2.chunks(CHUNK)).collect();
+        let chunks: Vec<&[u8]> = names.iter().filter_map(|n| self.find(n).ok()).flat_map(|t| t.bytes.chunks(CHUNK)).collect();
         for_each_parallel(chunks.len(), |i| {
             let sum = chunks[i].iter().step_by(4096).fold(0u8, |a, &b| a ^ b);
             std::hint::black_box(sum);
@@ -329,12 +346,37 @@ enum Source {
     Safetensors(Arc<SafetensorsMap>),
 }
 
+/// How a table's rows are stored.
+#[derive(Clone, Copy)]
+enum Rows {
+    Plain(GgmlDType),
+    Coded(BlockFormat),
+}
+
+impl Rows {
+    fn row_bytes(self, cols: usize) -> Result<usize> {
+        match self {
+            Rows::Plain(dt) => Ok(cols / dt.block_size() * dt.type_size()),
+            Rows::Coded(f) => f.row_bytes(cols),
+        }
+    }
+
+    /// `n` rows as `[n, cols]` F32 on the host.
+    fn decode(self, bytes: &[u8], n: usize, cols: usize) -> Result<Tensor> {
+        match self {
+            Rows::Plain(dt) => Ok(qtensor(dt, &[n, cols], bytes, &Device::Cpu)?.dequantize(&Device::Cpu)?),
+            Rows::Coded(f) => f.rows(bytes, n, cols),
+        }
+    }
+}
+
 impl HostTable {
     /// `None` when the tensor is not a table whose rows are whole blocks.
     pub fn new(map: &Arc<GgufMap>, name: &str) -> Result<Option<Self>> {
-        let (dt, dims, _) = map.raw(name)?;
-        let &[rows, cols] = dims else { return Ok(None) };
-        Ok((cols % dt.block_size() == 0).then(|| Self { map: Source::Gguf(map.clone()), name: name.to_string(), rows, cols }))
+        let t = map.find(name)?;
+        let &[rows, cols] = t.dims else { return Ok(None) };
+        let block = t.format.map_or(t.dt.block_size(), |f| f.block().0);
+        Ok((cols % block == 0).then(|| Self { map: Source::Gguf(map.clone()), name: name.to_string(), rows, cols }))
     }
 
     /// `None` when the tensor is not a table of floating-point rows.
@@ -343,11 +385,18 @@ impl HostTable {
         Ok(Some(Self { map: Source::Safetensors(map.clone()), name: name.to_string(), rows, cols }))
     }
 
-    fn raw(&self) -> Result<(GgmlDType, &[usize], &[u8])> {
-        match &self.map {
-            Source::Gguf(m) => m.raw(&self.name),
-            Source::Safetensors(m) => m.raw_float(&self.name)?.ok_or_else(|| anyhow!("{} is not a floating-point tensor", self.name)),
-        }
+    /// The stored bytes and what they are.
+    fn raw(&self) -> Result<(Rows, &[u8])> {
+        Ok(match &self.map {
+            Source::Gguf(m) => {
+                let t = m.find(&self.name)?;
+                (t.format.map_or(Rows::Plain(t.dt), Rows::Coded), t.bytes)
+            }
+            Source::Safetensors(m) => {
+                let (dt, _, bytes) = m.raw_float(&self.name)?.ok_or_else(|| anyhow!("{} is not a floating-point tensor", self.name))?;
+                (Rows::Plain(dt), bytes)
+            }
+        })
     }
 
     pub fn dims(&self) -> (usize, usize) {
@@ -356,23 +405,23 @@ impl HostTable {
 
     /// Rows `ids` as `[ids.len(), cols]` F32 on the host.
     pub fn rows(&self, ids: &[u32]) -> Result<Tensor> {
-        let (dt, _, bytes) = self.raw()?;
-        let len = self.cols / dt.block_size() * dt.type_size();
+        let (kind, bytes) = self.raw()?;
+        let len = kind.row_bytes(self.cols)?;
         let mut picked = Vec::with_capacity(ids.len() * len);
         for &id in ids {
             let at = id as usize * len;
             let row = bytes.get(at..at + len).ok_or_else(|| anyhow!("{}: row {id} of {}", self.name, self.rows))?;
             picked.extend_from_slice(row);
         }
-        Ok(qtensor(dt, &[ids.len(), self.cols], &picked, &Device::Cpu)?.dequantize(&Device::Cpu)?)
+        kind.decode(&picked, ids.len(), self.cols)
     }
 
     /// The whole table, for users other than a lookup.
     pub fn to_qtensor(&self) -> Result<QTensor> {
         match &self.map {
             Source::Gguf(m) => m.tensor(&self.name, &Device::Cpu),
-            Source::Safetensors(_) => {
-                let (dt, dims, bytes) = self.raw()?;
+            Source::Safetensors(m) => {
+                let (dt, dims, bytes) = m.raw_float(&self.name)?.ok_or_else(|| anyhow!("{} is not a floating-point tensor", self.name))?;
                 qtensor(dt, dims, bytes, &Device::Cpu)
             }
         }
@@ -384,11 +433,11 @@ impl HostTable {
         if self.cols == 0 || self.cols % dt.block_size() != 0 {
             return Ok(None);
         }
-        let (stored, _, bytes) = self.raw()?;
-        let len = self.cols / stored.block_size() * stored.type_size();
+        let (kind, bytes) = self.raw()?;
+        let len = kind.row_bytes(self.cols)?;
         llm_kernel::linear::quantize_rows(self.rows, self.cols, dt, |start, n| {
             let part = bytes.get(start * len..(start + n) * len).ok_or_else(|| anyhow!("{}: rows {start}+{n} of {}", self.name, self.rows))?;
-            Ok(qtensor(stored, &[n, self.cols], part, &Device::Cpu)?.dequantize(&Device::Cpu)?)
+            kind.decode(part, n, self.cols)
         })
         .map(Some)
     }
@@ -420,6 +469,42 @@ mod tests {
             assert!(t.rows(&[50]).is_err());
             assert!(HostTable::new(&map, "odd")?.is_none());
         }
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// `IQ4_NL` blocks are as long as `Q4_0` ones: the file is made with those
+    /// and then says otherwise.
+    #[test]
+    fn a_format_candle_does_not_know_is_decoded() -> Result<()> {
+        let dev = Device::Cpu;
+        let path = std::env::temp_dir().join(format!("llm_gguf_iq_{}.gguf", std::process::id()));
+        let (w, f) = (Tensor::randn(0f32, 1.0, (6, 512), &dev)?, BlockFormat::Iq4Nl);
+        let (q, plain) = (QTensor::quantize(&w, GgmlDType::Q4_0)?, QTensor::quantize(&w, GgmlDType::F32)?);
+        let words = gguf_file::Value::Array(vec![gguf_file::Value::String("w".into()); 3]);
+        gguf_file::write(&mut File::create(&path)?, &[("words", &words)], &[("plain", &plain), ("w", &q)])?;
+        let mut file = std::fs::read(&path)?;
+        let entry = [&1u64.to_le_bytes()[..], b"w", &2u32.to_le_bytes(), &512u64.to_le_bytes(), &6u64.to_le_bytes(), &2u32.to_le_bytes()].concat();
+        let end = file.windows(entry.len()).position(|b| b == entry).ok_or_else(|| anyhow!("no entry"))? + entry.len();
+        let mut stored = |id: u32| {
+            file[end - 4..end].copy_from_slice(&id.to_le_bytes());
+            std::fs::write(&path, &file)
+        };
+        stored(20)?;
+        let map = GgufMap::open(&path)?;
+        let want = f.rows(&q.data()?, 6, 512)?.to_vec2::<f32>()?;
+        assert_eq!(map.tensor("plain", &dev)?.dequantize(&dev)?.to_vec2::<f32>()?, w.to_vec2::<f32>()?);
+        let got = map.tensor("w", &dev)?;
+        assert_eq!((got.dtype(), got.shape().dims()), (f.kept_as(512), &[6, 512][..]));
+        let most = want.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.03 * most);
+        assert!(got.dequantize(&dev)?.to_vec2::<f32>()?.iter().zip(&want).all(|(a, b)| near(a, b)));
+        let table = HostTable::new(&map, "w")?.ok_or_else(|| anyhow!("not a table"))?;
+        assert_eq!(table.rows(&[5, 0])?.to_vec2::<f32>()?, [want[5].clone(), want[0].clone()]);
+        assert!(table.quantize(GgmlDType::Q8_0)?.is_some());
+        stored(77)?;
+        let e = GgufMap::open(&path).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("w is stored as GGUF type 77"), "{e}");
         std::fs::remove_file(&path)?;
         Ok(())
     }
