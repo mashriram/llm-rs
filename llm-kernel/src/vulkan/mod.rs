@@ -20,7 +20,6 @@ pub struct VulkanDeviceInfo {
 mod imp {
     use super::*;
     use anyhow::anyhow;
-    use wgpu::util::DeviceExt;
 
     const MATMUL_WGSL: &str = r#"
 struct Dims { m: u32, n: u32, k: u32, _pad: u32 }
@@ -211,6 +210,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pub info: VulkanDeviceInfo,
         device: wgpu::Device,
         queue: wgpu::Queue,
+        /// Held while an error scope is open, see [`scoped`].
+        error_scopes: parking_lot::Mutex<()>,
         matmul_pipeline: wgpu::ComputePipeline,
         rmsnorm_pipeline: wgpu::ComputePipeline,
         silu_pipeline: wgpu::ComputePipeline,
@@ -246,7 +247,55 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    /// Runs `f` and returns the first error the device reports meanwhile (out
+    /// of memory, invalid use). wgpu hands an error outside a scope to its
+    /// default handler, which panics, and that would end the engine thread.
+    /// Scopes nest per device, not per thread: callers hold a lock.
+    fn scoped<T>(device: &wgpu::Device, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        use wgpu::ErrorFilter as F;
+        for filter in [F::Internal, F::Validation, F::OutOfMemory] {
+            device.push_error_scope(filter);
+        }
+        let out = f();
+        let mut found = None;
+        for _ in 0..3 {
+            // Ready at once on native backends.
+            let mut scope = std::pin::pin!(device.pop_error_scope());
+            let polled = std::future::Future::poll(scope.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop()));
+            if let std::task::Poll::Ready(Some(e)) = polled {
+                found = found.or(Some(e));
+            }
+        }
+        match found {
+            Some(e) => Err(anyhow!("Vulkan device error: {e}")),
+            None => out,
+        }
+    }
+
     impl VulkanContext {
+        /// [`scoped`] on this context's device. Not to be nested.
+        pub(crate) fn checked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+            let _one = self.error_scopes.lock();
+            scoped(&self.device, f)
+        }
+
+        /// A device buffer, or why the device cannot provide it.
+        pub(crate) fn new_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> Result<wgpu::Buffer> {
+            // Checked before anyone maps it: mapping a buffer that was never
+            // allocated is a fatal error in wgpu.
+            self.checked(|| Ok(self.device.create_buffer(desc)))
+                .map_err(|e| e.context(format!("allocating {} bytes for {}", desc.size, desc.label.unwrap_or("a buffer"))))
+        }
+
+        /// A buffer holding `contents`.
+        pub(crate) fn buffer_of(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer> {
+            let size = (contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).max(wgpu::COPY_BUFFER_ALIGNMENT);
+            let buf = self.new_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true })?;
+            buf.slice(..).get_mapped_range_mut()[..contents.len()].copy_from_slice(contents);
+            buf.unmap();
+            Ok(buf)
+        }
+
         /// Probe whether a real Vulkan GPU adapter is available on this machine.
         pub fn detect_adapter() -> Option<VulkanDeviceInfo> {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -327,10 +376,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 })
             };
 
-            let matmul_pipeline = make_pipeline("matmul", MATMUL_WGSL);
-            let rmsnorm_pipeline = make_pipeline("rmsnorm", RMSNORM_WGSL);
-            let silu_pipeline = make_pipeline("silu", SILU_WGSL);
-            let softmax_pipeline = make_pipeline("softmax", SOFTMAX_WGSL);
+            let [matmul_pipeline, rmsnorm_pipeline, silu_pipeline, softmax_pipeline] = scoped(&device, || {
+                Ok([("matmul", MATMUL_WGSL), ("rmsnorm", RMSNORM_WGSL), ("silu", SILU_WGSL), ("softmax", SOFTMAX_WGSL)]
+                    .map(|(label, src)| make_pipeline(label, src)))
+            })?;
 
             Ok(Self {
                 info: VulkanDeviceInfo {
@@ -340,6 +389,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 },
                 device,
                 queue,
+                error_scopes: parking_lot::Mutex::new(()),
                 matmul_pipeline,
                 rmsnorm_pipeline,
                 silu_pipeline,
@@ -381,12 +431,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     self.max_binding
                 ));
             }
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let buf = self.new_buffer(&wgpu::BufferDescriptor {
                 label: Some(name),
                 size: padded,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: true,
-            });
+            })?;
             {
                 let mut view = buf.slice(..).get_mapped_range_mut();
                 fmt.to_device_layout(&bytes[..need], &mut view[..dev_need]);
@@ -535,70 +585,72 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let x_cap = x_bytes.max(old_x).next_power_of_two().min(self.max_buffer);
                 let y_cap = y_total.max(old_y).next_power_of_two().min(self.max_buffer);
                 let mk = |label, size, usage| {
-                    self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+                    self.new_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
                 };
                 use wgpu::BufferUsages as U;
                 *sguard = Some(Scratch {
-                    uni: mk("qparams", ALIGN * MAX_BATCH as u64, U::UNIFORM | U::COPY_DST),
-                    x: mk("qx", x_cap, U::STORAGE | U::COPY_DST),
-                    y: mk("qy", y_cap, U::STORAGE | U::COPY_SRC),
-                    staging: mk("qstaging", y_cap, U::MAP_READ | U::COPY_DST),
+                    uni: mk("qparams", ALIGN * MAX_BATCH as u64, U::UNIFORM | U::COPY_DST)?,
+                    x: mk("qx", x_cap, U::STORAGE | U::COPY_DST)?,
+                    y: mk("qy", y_cap, U::STORAGE | U::COPY_SRC)?,
+                    staging: mk("qstaging", y_cap, U::MAP_READ | U::COPY_DST)?,
                     x_cap,
                     y_cap,
                 });
             }
             let s = sguard.as_ref().ok_or_else(|| anyhow!("vulkan scratch missing"))?;
-            let mut uni = vec![0u8; ALIGN as usize * plan.len()];
-            for (i, (w, _, _)) in plan.iter().enumerate() {
-                let params = QParams { n: w.n as u32, k: w.k as u32, m: m as u32, row_bytes: w.fmt.device_row_bytes(w.k) as u32 };
-                let o = i * ALIGN as usize;
-                uni[o..o + 16].copy_from_slice(bytemuck::bytes_of(&params));
-            }
-            self.queue.write_buffer(&s.uni, 0, &uni);
-            self.queue.write_buffer(&s.x, 0, bytemuck::cast_slice(x));
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                for (i, (w, y_off, y_bytes)) in plan.iter().enumerate() {
-                    let pipe = self.qpipeline(w.fmt, kernel, w.k);
-                    fn bind(buf: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset, size: std::num::NonZeroU64::new(size) })
-                    }
-                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("qmatmul_bg"),
-                        layout: &pipe.get_bind_group_layout(0),
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: bind(&s.uni, i as u64 * ALIGN, 16) },
-                            wgpu::BindGroupEntry { binding: 1, resource: w.buf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: bind(&s.x, 0, x_bytes) },
-                            wgpu::BindGroupEntry { binding: 3, resource: bind(&s.y, *y_off, *y_bytes) },
-                        ],
-                    });
-                    pass.set_pipeline(&pipe);
-                    pass.set_bind_group(0, &bg, &[]);
-                    let (gx, gy, gz) = qdispatch(kernel, w.fmt, w.n, m, w.k);
-                    pass.dispatch_workgroups(gx, gy, gz);
+            self.checked(|| {
+                let mut uni = vec![0u8; ALIGN as usize * plan.len()];
+                for (i, (w, _, _)) in plan.iter().enumerate() {
+                    let params = QParams { n: w.n as u32, k: w.k as u32, m: m as u32, row_bytes: w.fmt.device_row_bytes(w.k) as u32 };
+                    let o = i * ALIGN as usize;
+                    uni[o..o + 16].copy_from_slice(bytemuck::bytes_of(&params));
                 }
-            }
-            enc.copy_buffer_to_buffer(&s.y, 0, &s.staging, 0, y_total);
-            self.queue.submit(Some(enc.finish()));
-            let slice = s.staging.slice(..y_total);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            let _ = self.device.poll(wgpu::PollType::Wait);
-            rx.recv()
-                .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
-                .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
-            let out = {
-                let view = slice.get_mapped_range();
-                plan.iter()
-                    .map(|(_, o, b)| bytemuck::cast_slice::<u8, f32>(&view[*o as usize..(*o + *b) as usize]).to_vec())
-                    .collect()
-            };
-            s.staging.unmap();
-            Ok(out)
+                self.queue.write_buffer(&s.uni, 0, &uni);
+                self.queue.write_buffer(&s.x, 0, bytemuck::cast_slice(x));
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    for (i, (w, y_off, y_bytes)) in plan.iter().enumerate() {
+                        let pipe = self.qpipeline(w.fmt, kernel, w.k);
+                        fn bind(buf: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset, size: std::num::NonZeroU64::new(size) })
+                        }
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("qmatmul_bg"),
+                            layout: &pipe.get_bind_group_layout(0),
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: bind(&s.uni, i as u64 * ALIGN, 16) },
+                                wgpu::BindGroupEntry { binding: 1, resource: w.buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: bind(&s.x, 0, x_bytes) },
+                                wgpu::BindGroupEntry { binding: 3, resource: bind(&s.y, *y_off, *y_bytes) },
+                            ],
+                        });
+                        pass.set_pipeline(&pipe);
+                        pass.set_bind_group(0, &bg, &[]);
+                        let (gx, gy, gz) = qdispatch(kernel, w.fmt, w.n, m, w.k);
+                        pass.dispatch_workgroups(gx, gy, gz);
+                    }
+                }
+                enc.copy_buffer_to_buffer(&s.y, 0, &s.staging, 0, y_total);
+                self.queue.submit(Some(enc.finish()));
+                let slice = s.staging.slice(..y_total);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                let _ = self.device.poll(wgpu::PollType::Wait);
+                rx.recv()
+                    .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
+                    .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
+                let out = {
+                    let view = slice.get_mapped_range();
+                    plan.iter()
+                        .map(|(_, o, b)| bytemuck::cast_slice::<u8, f32>(&view[*o as usize..(*o + *b) as usize]).to_vec())
+                        .collect()
+                };
+                s.staging.unmap();
+                Ok(out)
+            })
         }
 
         #[cfg(test)]
@@ -617,214 +669,191 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         /// Compiles both GEMM tiles and every GEMV specialisation for `fmt`
         /// up front, so first-token latency doesn't include shader builds.
-        pub fn warm_pipelines(&self, fmt: VkWeightFormat) {
+        pub fn warm_pipelines(&self, fmt: VkWeightFormat) -> Result<()> {
             // GEMV pipelines depend on k (launch shape): one per distinct k
             // among this format's resident weights.
             let mut ks: Vec<usize> = self.weights.read().values().filter(|w| w.fmt == fmt).map(|w| w.k).collect();
             ks.sort_unstable();
             ks.dedup();
-            for &k in &ks {
-                for m in 1..=GEMV_MAX_M as u32 {
-                    let _ = self.qpipeline(fmt, QKernel::Gemv(m), k);
+            self.checked(|| {
+                for &k in &ks {
+                    for m in 1..=GEMV_MAX_M as u32 {
+                        let _ = self.qpipeline(fmt, QKernel::Gemv(m), k);
+                    }
                 }
-            }
-            let _ = self.qpipeline(fmt, QKernel::Gemm64, 0);
-            let _ = self.qpipeline(fmt, QKernel::Gemm128, 0);
+                let _ = self.qpipeline(fmt, QKernel::Gemm64, 0);
+                let _ = self.qpipeline(fmt, QKernel::Gemm128, 0);
+                Ok(())
+            })
         }
 
         fn readback_f32(&self, out_buf: &wgpu::Buffer, count: usize) -> Result<Vec<f32>> {
             let byte_len = (count * std::mem::size_of::<f32>()) as u64;
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let staging = self.new_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
                 size: byte_len,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(out_buf, 0, &staging, 0, byte_len);
-            self.queue.submit(Some(enc.finish()));
+            })?;
+            self.checked(|| {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(out_buf, 0, &staging, 0, byte_len);
+                self.queue.submit(Some(enc.finish()));
 
-            let slice = staging.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            let _ = self.device.poll(wgpu::PollType::Wait);
-            rx.recv()
-                .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
-                .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
-            let data = slice.get_mapped_range();
-            let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-            drop(data);
-            staging.unmap();
-            Ok(out)
+                let slice = staging.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                let _ = self.device.poll(wgpu::PollType::Wait);
+                rx.recv()
+                    .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
+                    .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
+                let data = slice.get_mapped_range();
+                let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+                drop(data);
+                staging.unmap();
+                Ok(out)
+            })
         }
 
         /// Execute `C = A @ B` (`[m, k] @ [k, n] -> [m, n]`) on the Vulkan GPU.
         pub fn matmul(&self, a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
             let dims = MatmulDims { m: m as u32, n: n as u32, k: k as u32, _pad: 0 };
-            let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dims"),
-                contents: bytemuck::bytes_of(&dims),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let a_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("a"),
-                contents: bytemuck::cast_slice(a),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let b_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("b"),
-                contents: bytemuck::cast_slice(b),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let u_buf = self.buffer_of("dims", bytemuck::bytes_of(&dims), wgpu::BufferUsages::UNIFORM)?;
+            let a_buf = self.buffer_of("a", bytemuck::cast_slice(a), wgpu::BufferUsages::STORAGE)?;
+            let b_buf = self.buffer_of("b", bytemuck::cast_slice(b), wgpu::BufferUsages::STORAGE)?;
+            let c_buf = self.new_buffer(&wgpu::BufferDescriptor {
                 label: Some("c"),
                 size: (m * n * std::mem::size_of::<f32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
-            });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("matmul_bg"),
-                layout: &self.matmul_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: a_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: b_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: c_buf.as_entire_binding() },
-                ],
-            });
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.matmul_pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((n as u32).div_ceil(16), (m as u32).div_ceil(16), 1);
-            }
-            self.queue.submit(Some(enc.finish()));
+            })?;
+            self.checked(|| {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("matmul_bg"),
+                    layout: &self.matmul_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: a_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: b_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: c_buf.as_entire_binding() },
+                    ],
+                });
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.matmul_pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups((n as u32).div_ceil(16), (m as u32).div_ceil(16), 1);
+                }
+                self.queue.submit(Some(enc.finish()));
+                Ok(())
+            })?;
             self.readback_f32(&c_buf, m * n)
         }
 
         /// Execute row-wise RMSNorm on `[rows, cols]` on the Vulkan GPU.
         pub fn rmsnorm(&self, x: &[f32], w: &[f32], rows: usize, cols: usize, eps: f32) -> Result<Vec<f32>> {
             let params = RmsParams { rows: rows as u32, cols: cols as u32, eps, _pad: 0 };
-            let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let x_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("x"),
-                contents: bytemuck::cast_slice(x),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let w_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("w"),
-                contents: bytemuck::cast_slice(w),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let y_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let u_buf = self.buffer_of("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM)?;
+            let x_buf = self.buffer_of("x", bytemuck::cast_slice(x), wgpu::BufferUsages::STORAGE)?;
+            let w_buf = self.buffer_of("w", bytemuck::cast_slice(w), wgpu::BufferUsages::STORAGE)?;
+            let y_buf = self.new_buffer(&wgpu::BufferDescriptor {
                 label: Some("y"),
                 size: (rows * cols * std::mem::size_of::<f32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
-            });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rmsnorm_bg"),
-                layout: &self.rmsnorm_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: y_buf.as_entire_binding() },
-                ],
-            });
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.rmsnorm_pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((rows as u32).div_ceil(64), 1, 1);
-            }
-            self.queue.submit(Some(enc.finish()));
+            })?;
+            self.checked(|| {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rmsnorm_bg"),
+                    layout: &self.rmsnorm_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: w_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: y_buf.as_entire_binding() },
+                    ],
+                });
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.rmsnorm_pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups((rows as u32).div_ceil(64), 1, 1);
+                }
+                self.queue.submit(Some(enc.finish()));
+                Ok(())
+            })?;
             self.readback_f32(&y_buf, rows * cols)
         }
 
         /// Execute elementwise SiLU (`x * sigmoid(x)`) on the Vulkan GPU.
         pub fn silu(&self, x: &[f32]) -> Result<Vec<f32>> {
             let params = UnaryParams { a: x.len() as u32, b: 0, c: 0, d: 0 };
-            let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let x_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("x"),
-                contents: bytemuck::cast_slice(x),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let y_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let u_buf = self.buffer_of("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM)?;
+            let x_buf = self.buffer_of("x", bytemuck::cast_slice(x), wgpu::BufferUsages::STORAGE)?;
+            let y_buf = self.new_buffer(&wgpu::BufferDescriptor {
                 label: Some("y"),
                 size: (x.len() * std::mem::size_of::<f32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
-            });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("silu_bg"),
-                layout: &self.silu_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: y_buf.as_entire_binding() },
-                ],
-            });
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.silu_pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((x.len() as u32).div_ceil(256), 1, 1);
-            }
-            self.queue.submit(Some(enc.finish()));
+            })?;
+            self.checked(|| {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("silu_bg"),
+                    layout: &self.silu_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: y_buf.as_entire_binding() },
+                    ],
+                });
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.silu_pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups((x.len() as u32).div_ceil(256), 1, 1);
+                }
+                self.queue.submit(Some(enc.finish()));
+                Ok(())
+            })?;
             self.readback_f32(&y_buf, x.len())
         }
 
         /// Execute numerically-stable row softmax on `[rows, cols]` on the Vulkan GPU.
         pub fn softmax(&self, x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
             let params = UnaryParams { a: rows as u32, b: cols as u32, c: 0, d: 0 };
-            let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let x_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("x"),
-                contents: bytemuck::cast_slice(x),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let y_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            let u_buf = self.buffer_of("params", bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM)?;
+            let x_buf = self.buffer_of("x", bytemuck::cast_slice(x), wgpu::BufferUsages::STORAGE)?;
+            let y_buf = self.new_buffer(&wgpu::BufferDescriptor {
                 label: Some("y"),
                 size: (rows * cols * std::mem::size_of::<f32>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
-            });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("softmax_bg"),
-                layout: &self.softmax_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: y_buf.as_entire_binding() },
-                ],
-            });
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.softmax_pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((rows as u32).div_ceil(64), 1, 1);
-            }
-            self.queue.submit(Some(enc.finish()));
+            })?;
+            self.checked(|| {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("softmax_bg"),
+                    layout: &self.softmax_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: x_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: y_buf.as_entire_binding() },
+                    ],
+                });
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.softmax_pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups((rows as u32).div_ceil(64), 1, 1);
+                }
+                self.queue.submit(Some(enc.finish()));
+                Ok(())
+            })?;
             self.readback_f32(&y_buf, rows * cols)
         }
     }
@@ -895,7 +924,9 @@ mod imp {
             Err(anyhow::anyhow!("Vulkan backend was not compiled in; rebuild with `--features vulkan`"))
         }
 
-        pub fn warm_pipelines(&self, _fmt: crate::vulkan_quant::VkWeightFormat) {}
+        pub fn warm_pipelines(&self, _fmt: crate::vulkan_quant::VkWeightFormat) -> Result<()> {
+            Ok(())
+        }
 
         pub fn resident_formats(&self) -> Vec<crate::vulkan_quant::VkWeightFormat> {
             Vec::new()
@@ -1010,6 +1041,25 @@ mod tests {
                 eprintln!("[{dt:?} {n}x{k}] m={m} {:?}: {ms:.3} ms/call  {:.0} GFLOP/s  {gbs:.0} GB/s", vk.kernel_for(m), 2.0 * (n * k * m) as f64 / 1e6 / ms);
             }
         }
+    }
+
+    /// A buffer the device cannot provide is an error, not a panic in wgpu's
+    /// default handler, and the context works on. An exbibyte is refused at
+    /// once, so the test takes no memory.
+    #[test]
+    fn a_refused_buffer_is_an_error() {
+        let Ok(vk) = VulkanContext::try_new() else { return };
+        eprintln!("adapter: {} (buffers up to {} bytes)", vk.info.name, vk.device().limits().max_buffer_size);
+        use wgpu::BufferUsages as U;
+        for (label, size, usage) in [("exbibyte", 1 << 60, U::STORAGE), ("misused", 16, U::MAP_READ | U::STORAGE)] {
+            for mapped_at_creation in [false, true] {
+                let desc = wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation };
+                let e = vk.new_buffer(&desc).expect_err("the device cannot provide this buffer");
+                assert!(format!("{e:#}").contains(label), "{e:#}");
+                eprintln!("{e:#}");
+            }
+        }
+        assert_eq!(vk.matmul(&[2.0], &[3.0], 1, 1, 1).expect("still usable"), [6.0]);
     }
 
     /// Kernel-only timing (run with --ignored --nocapture): 200 dispatches
