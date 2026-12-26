@@ -11,7 +11,7 @@ pub(super) fn profile_operator_category(op: &Operator) -> &'static str {
         Operator::MatMul { .. } | Operator::Conv2d { .. } | Operator::Conv1d { .. } => "matmul",
         Operator::MoE { .. } => "moe",
         Operator::PagedAttention { .. } | Operator::GatedDeltaNet { .. }
-        | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. }
+        | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::LinearRecurrence { .. }
         | Operator::Mamba2 { .. } | Operator::ScaledDotProductAttention { .. } => "attention",
         Operator::RMSNorm { .. } | Operator::LayerNorm { .. } | Operator::GroupNorm { .. } | Operator::AddRmsNorm { .. } => "norm",
         Operator::GatedActivation { .. } => "elementwise",

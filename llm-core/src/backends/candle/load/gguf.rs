@@ -663,6 +663,7 @@ impl CandleBackend {
                     bos_token_str,
                     add_bos_token,
                     bos_token_id,
+                    traced_attention: Vec::new(),
                 };
                 self.set_rope_scaling(&mut meta, full.as_ref(), sliding.as_ref())?;
                 meta

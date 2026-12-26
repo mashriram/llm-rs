@@ -46,7 +46,9 @@ impl CandleBackend {
         }
         self.inv_freq_cache.lock().clear();
         // Hardware-aware dense matmul dtype (see `matmul_dtype`).
-        self.matmul_dtype = if self.device.is_cpu() || std::env::var("LLM_MATMUL_DTYPE").as_deref() == Ok("f32") {
+        // All numbers in F32, for comparisons.
+        let full = std::env::var("LLM_MATMUL_DTYPE").as_deref() == Ok("f32");
+        self.matmul_dtype = if self.device.is_cpu() || full {
             DType::F32
         } else {
             probe_bf16_matmul(&self.device)
@@ -104,7 +106,7 @@ impl CandleBackend {
                         // Native F16/BF16 stay as-is (converting F16 -> BF16 drops 3
                         // mantissa bits and measurably changes outputs); only F32
                         // checkpoints are narrowed, to the device's matmul dtype.
-                        let prepared = if !self.device.is_cpu() && prepared.dtype() == DType::F32 {
+                        let prepared = if !self.device.is_cpu() && (full || prepared.dtype() == DType::F32) {
                             prepared.to_dtype(self.matmul_dtype)?
                         } else {
                             prepared
@@ -149,8 +151,8 @@ impl CandleBackend {
             // Tied embedding tables double as dense matmul weights: store them
             // once in the matmul dtype (same size for F16 <-> BF16) so neither
             // the lookup nor the LM head converts them per step.
-            if !self.device.is_cpu() {
-                let mm_dt = self.matmul_dtype;
+            let mm_dt = self.matmul_dtype;
+            if !self.device.is_cpu() && !full {
                 for name in matmul_weight_names.intersection(&embed_weight_names) {
                     if let Some(w) = weights.get(name) {
                         if w.dtype() == DType::F32 {

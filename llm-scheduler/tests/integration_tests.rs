@@ -65,6 +65,7 @@ impl LlmBackend for MockBackend {
             bos_token_str: None,
             add_bos_token: false,
             bos_token_id: None,
+            traced_attention: Vec::new(),
         })
     }
 

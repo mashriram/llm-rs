@@ -301,13 +301,13 @@ where
 #[allow(clippy::too_many_arguments)]
 fn cpu_step(pool: &Tensor, seqs: crate::ssm_conv::Seqs<'_>, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, decay: &Tensor, skip: &Tensor) -> Result<Tensor> {
     let a = x.broadcast_mul(&dt.unsqueeze(2)?)?;
-    let y = cpu_recurrence::recurrence(pool, seqs, &Recurrence { a: &a, b, decay, correct: None, read: Read::Cols(c) })?;
+    let y = cpu_recurrence::recurrence(pool, seqs, &Recurrence { a: &a, b, decay, decay_by_row: false, correct: None, read: Read::Cols(c) })?;
     Ok((y + x.broadcast_mul(&skip.reshape((1, skip.elem_count(), 1))?)?)?)
 }
 
 /// Fused kernels apply on CUDA when NVRTC works and d_state fits registers;
 /// `LLM_FUSED_SSM=0` selects the tensor formulation (reference).
-fn fused_ok(dev: &candle_core::Device, d_state: usize) -> bool {
+pub(crate) fn fused_ok(dev: &candle_core::Device, d_state: usize) -> bool {
     d_state <= crate::fused_mamba2::MAX_D_STATE
         && std::env::var("LLM_FUSED_SSM").as_deref() != Ok("0")
         && match dev {
@@ -323,7 +323,7 @@ fn fused_ok(dev: &candle_core::Device, d_state: usize) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
-fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
+pub(crate) fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
     match pool.device() {
         #[cfg(feature = "cuda")]
         candle_core::Device::Cuda(_) => crate::fused_mamba2::decode(pool, slots, x, b, c, dt, da, d),
@@ -335,7 +335,7 @@ fn fused_decode(pool: &Tensor, slots: &Tensor, x: &Tensor, b: &Tensor, c: &Tenso
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(unused_variables))]
-fn fused_prefill(pool: &Tensor, slot: u32, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
+pub(crate) fn fused_prefill(pool: &Tensor, slot: u32, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, da: &Tensor, d: &Tensor) -> Result<Tensor> {
     match pool.device() {
         #[cfg(feature = "cuda")]
         candle_core::Device::Cuda(_) => crate::fused_mamba2::prefill(pool, slot, x, b, c, dt, da, d),

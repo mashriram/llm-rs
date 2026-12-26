@@ -9,12 +9,13 @@
 
 mod kv_store;
 mod reference;
+mod token_mask;
 
 use super::super::*;
 use super::step::{RangeState, Step};
 
 /// Per-layer attention parameters, identical for every sequence in a step.
-pub(super) struct LayerAttn {
+pub(super) struct LayerAttn<'a> {
     pub layer_idx: usize,
     /// Layer whose KV this layer reads (itself unless KV-shared).
     pub src_layer: usize,
@@ -27,6 +28,13 @@ pub(super) struct LayerAttn {
     pub head_dim: usize,
     pub window_len: Option<usize>,
     pub softmax_scale: f32,
+    pub softcap: Option<f32>,
+    /// A score per head beside those of the tokens; its value is zero.
+    pub sinks: &'a [f32],
+    /// Per head, what a score gains per token of distance (ALiBi).
+    pub slopes: &'a [f32],
+    /// Tokens see only those since the last multiple of it.
+    pub chunk: Option<usize>,
 }
 
 impl CandleBackend {
@@ -40,8 +48,8 @@ impl CandleBackend {
     ) -> Result<()> {
         let Step { meta, .. } = *st;
         match op {
-            Operator::PagedAttention { q, k, v, output, layer_idx, n_heads: _, n_kv_heads: _, head_dim: _ } => {
-                let att_out = self.paged_attention(st, ctx, q, k, v, *layer_idx)?;
+            Operator::PagedAttention { q, k, v, output, layer_idx, n_heads: _, n_kv_heads: _, head_dim: _, mask_inputs } => {
+                let att_out = self.paged_attention(st, ctx, [q, k, v], *layer_idx, mask_inputs)?;
                 ctx.insert(output.clone(), att_out);
             }
             Operator::ExtractQGate { input, output_q, output_gate, layer_idx } => {
@@ -71,10 +79,9 @@ impl CandleBackend {
         &self,
         st: &Step<'_>,
         ctx: &ExecContext,
-        q: &str,
-        k: &str,
-        v: &str,
+        [q, k, v]: [&str; 3],
         layer_idx: usize,
+        mask_inputs: &[String],
     ) -> Result<Tensor> {
         let Step { batch, meta, paged_step, kv_cache, .. } = *st;
         let q_t = ctx.get(q)?;
@@ -113,6 +120,11 @@ impl CandleBackend {
             (Some((rotate(k_4d)?, v_4d)), n_kv_heads)
         };
 
+        let traced = meta.traced_attention.get(layer_idx);
+        // The KV pools were sized by it. (A tensor-parallel rank has a share of the heads.)
+        if let Some(t) = traced.filter(|t| self.tp_plan.is_none() && t.n_kv_heads != n_kv_heads) {
+            return Err(anyhow!("layer {layer_idx} has {n_kv_heads} key heads, its traced graph says {}", t.n_kv_heads));
+        }
         let la = LayerAttn {
             layer_idx,
             src_layer: if is_shared { meta.get_kv_source_layer(layer_idx) } else { layer_idx },
@@ -122,11 +134,15 @@ impl CandleBackend {
             n_kv_heads,
             head_dim,
             window_len: meta.get_sliding_window_len(layer_idx),
-            softmax_scale: match meta.attention_scale {
+            softmax_scale: match meta.get_attention_scale(layer_idx) {
                 Some(s) => s,
                 None if meta.ple_dim.is_some() => 1.0,
                 None => (1.0 / (head_dim as f64).sqrt()) as f32,
             },
+            softcap: traced.map_or(self.attn_softcap, |a| a.softcap),
+            sinks: traced.map_or(&[], |a| &a.sinks),
+            slopes: traced.map_or(&[], |a| &a.slopes),
+            chunk: traced.and_then(|a| a.chunk),
         };
         let new_kv = new_kv.as_ref().map(|(k, v)| (k, v));
 
@@ -152,6 +168,10 @@ impl CandleBackend {
                 self.write_kv_blocks(&mut gpu_cache, &la, batch, kv_cache, k4, v4, &dev)?;
             }
             let per_seq_hist = self.fetch_histories(&gpu_cache, &la, batch, kv_cache, new_kv)?;
+            let token_masks = match self.token_masks.get(&layer_idx) {
+                Some(mask) => Some(self.token_masks_of_step(st, ctx, &mut gpu_cache, &la, mask, mask_inputs, &dev)?),
+                None => None,
+            };
             drop(gpu_cache);
 
             // Fused, batched attention over the cached histories (see
@@ -166,8 +186,8 @@ impl CandleBackend {
                 softmax_scale: la.softmax_scale,
                 window_len: la.window_len,
             };
-            if self.attn_softcap.is_some() {
-                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
+            if token_masks.is_some() || la.softcap.is_some() || !la.sinks.is_empty() || !la.slopes.is_empty() || la.chunk.is_some() {
+                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, token_masks.as_deref(), &dev)?
             } else if let Some(flash_out) = flash_paged::try_run(self.kv_config.dtype, &dev, &flash_args)? {
                 flash_out.reshape((seq_len, n_heads * head_dim))?
             } else if dev.is_cpu() {
@@ -175,7 +195,7 @@ impl CandleBackend {
                     &q_4d, &batch.cu_seqlens, &per_seq_hist, la.softmax_scale, la.window_len,
                 )?
             } else {
-                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
+                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, token_masks.as_deref(), &dev)?
             }
         };
 

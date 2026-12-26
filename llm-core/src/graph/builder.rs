@@ -401,6 +401,7 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                 n_heads: meta.n_heads,
                 n_kv_heads: meta.n_kv_heads,
                 head_dim: meta.head_dim,
+                mask_inputs: Vec::new(),
             });
 
             // Attention Output projection
@@ -853,6 +854,7 @@ mod tests {
             bos_token_str: None,
             add_bos_token: false,
             bos_token_id: None,
+            traced_attention: Vec::new(),
             image_sizing: None,
             audio_token_count: None,
             audio_tokens_follow_length: false,

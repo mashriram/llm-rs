@@ -20,10 +20,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use anyhow::{anyhow, bail, Result};
+
 use crate::backends::aten::SYM_SEQ_LEN;
 use crate::graph::ir::GraphIr;
 use crate::graph::ops::{AtenArg, Operator};
-use crate::types::{HiddenAct, ModelMeta};
+use crate::types::{HiddenAct, ModelMeta, TracedAttention};
 
 /// Summary of rewrites performed by `fuse_causal_lm`, including observability
 /// over any remaining unfused `Operator::Aten` targets.
@@ -45,12 +47,18 @@ pub struct FuseStats {
     /// Permute round-trips (and permute-wrapped RoPE) removed.
     pub permutes_folded: usize,
     pub aliases_folded: usize,
+    /// Ops removed because their value exists already ([`super::aten_simplify`]).
+    pub simplified: usize,
     /// Stateful SSM primitives (`llm::causal_conv1d`, `llm::gated_delta_rule`)
     /// mapped to state-pool-backed operators.
     pub ssm_primitives_fused: usize,
+    /// What each `PagedAttention` has to compute, in the order of `layer_idx`.
+    pub attention: Vec<TracedAttention>,
+    /// By layer, the masks that are computed from the tokens.
+    pub token_masks: HashMap<usize, crate::graph::TokenMask>,
 }
 
-fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
+pub(super) fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
     Operator::Aten {
         target: target.to_string(),
         args,
@@ -440,25 +448,76 @@ fn unwrap_2d_flatten(
 
 /// Fuse an ATen-based `causal_lm` `GraphIr` into `PagedAttention`, `MatMul`, `Embed`,
 /// `RMSNorm`, `Activation(SiLU)`, and run dead-code elimination.
-pub fn fuse_causal_lm(ir: &mut GraphIr, meta: &ModelMeta) -> FuseStats {
+///
+/// Fails for an attention that `PagedAttention` does not compute exactly.
+pub fn fuse_causal_lm(ir: &mut GraphIr, meta: &ModelMeta) -> Result<FuseStats> {
     fuse_causal_lm_with_head_dim(ir, |layer_idx| meta.get_head_dim(layer_idx))
+}
+
+/// What the exporter found about the attention `target(args, kwargs)`. `mask`
+/// is its fourth argument, which only files of older exporters have.
+fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_dim: usize) -> Result<TracedAttention> {
+    let given = |a: Option<&AtenArg>| a.is_some_and(|a| *a != AtenArg::None);
+    if given(args.get(3)) || given(kwargs.get("attn_mask")) {
+        bail!(
+            "the traced graph has an attention mask that this version cannot tell the meaning of; \
+             delete graph.ir.json and graph.ir.constants.safetensors to have the model traced again"
+        );
+    }
+    if !matches!(kwargs.get("is_causal").or(args.get(5)), Some(AtenArg::Bool(true))) {
+        bail!("the traced model's tokens attend to later ones: only causal decoders are supported");
+    }
+    let size = |name: &str| match kwargs.get(name) {
+        None => Ok(None),
+        Some(AtenArg::Int(n)) if *n > 0 => Ok(Some(*n as usize)),
+        Some(other) => Err(anyhow!("traced attention: {name} = {other:?}")),
+    };
+    let per_head = |name: &str| match kwargs.get(name) {
+        None => Ok(Vec::new()),
+        Some(AtenArg::Floats(s)) => Ok(s.iter().map(|&x| x as f32).collect()),
+        Some(other) => Err(anyhow!("traced attention: {name} = {other:?}")),
+    };
+    const KNOWN: [&str; 15] =
+        ["is_causal", "head_dim", "kv_heads", "window", "scale", "softcap", "sinks", "slopes", "chunk", "attn_mask", "dropout_p", "enable_gqa", "token_mask", "mask_queries", "mask_keys"];
+    if let Some(name) = kwargs.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        bail!("traced attention: this version does not know its option {name}");
+    }
+    Ok(TracedAttention {
+        head_dim: size("head_dim")?.unwrap_or(head_dim),
+        n_kv_heads: size("kv_heads")?.unwrap_or(0),
+        window: size("window")?,
+        chunk: size("chunk")?,
+        scale: match kwargs.get("scale") {
+            None | Some(AtenArg::None) => None,
+            Some(AtenArg::Float(s)) => Some(*s as f32),
+            Some(other) => bail!("traced attention: scale = {other:?}"),
+        },
+        softcap: match kwargs.get("softcap") {
+            None => None,
+            Some(AtenArg::Float(c)) if *c > 0.0 => Some(*c as f32),
+            Some(other) => bail!("traced attention: softcap = {other:?}"),
+        },
+        sinks: per_head("sinks")?,
+        slopes: per_head("slopes")?,
+        token_mask: kwargs.contains_key("token_mask"),
+    })
 }
 
 fn fuse_causal_lm_with_head_dim(
     ir: &mut GraphIr,
     get_head_dim: impl Fn(usize) -> usize,
-) -> FuseStats {
+) -> Result<FuseStats> {
     let has_aten = ir
         .graph
         .ops
         .iter()
         .any(|o| matches!(o, Operator::Aten { .. }));
     if !has_aten || ir.task != "causal_lm" {
-        return FuseStats {
+        return Ok(FuseStats {
             ops_before: ir.graph.ops.len(),
             ops_after: ir.graph.ops.len(),
             ..Default::default()
-        };
+        });
     }
 
     let orig_ops = std::mem::take(&mut ir.graph.ops);
@@ -470,6 +529,24 @@ fn fuse_causal_lm_with_head_dim(
             producer.insert(out, i);
         }
     }
+
+    // Values that are read once, as `[1, SEQ, N]`: what computes one from the
+    // flattened `[1, SEQ, K]` can take and give the three dimensions itself.
+    let mut readers: HashMap<String, usize> = HashMap::new();
+    orig_ops.iter().flat_map(|op| op.input_names()).for_each(|n| *readers.entry(n).or_insert(0) += 1);
+    let to_3d: HashSet<String> = orig_ops
+        .iter()
+        .filter_map(|op| match op {
+            Operator::Aten { target, args, .. } if matches!(target.as_str(), "aten.view.default" | "aten._unsafe_view.default" | "aten.reshape.default") => {
+                match args.as_slice() {
+                    [AtenArg::Act(x), AtenArg::Ints(d)] if d.len() == 3 && d[..2] == [1, SYM_SEQ_LEN] => Some(x.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .filter(|x| readers.get(x) == Some(&1))
+        .collect();
 
     let mut fused_ops: Vec<Operator> = Vec::with_capacity(orig_ops.len());
     let mut unwrapped_3d_matmuls: HashSet<String> = HashSet::new();
@@ -530,7 +607,7 @@ fn fuse_causal_lm_with_head_dim(
             }
 
             // 1b. Fuse `aten.linear.default(Act(x), Weight(w), [Weight(b)])` -> `Operator::MatMul`
-            if target == "aten.linear.default" && outputs.len() == 1 {
+            if target == "aten.linear.default" && outputs.len() == 1 && matches!(args.get(2), None | Some(AtenArg::None | AtenArg::Weight(_))) {
                 if let (Some(AtenArg::Act(x)), Some(AtenArg::Weight(w))) =
                     (args.first(), args.get(1))
                 {
@@ -551,7 +628,11 @@ fn fuse_causal_lm_with_head_dim(
 
             // 1c. Fuse `aten.native_layer_norm.default(Act(x), _shape, Weight(w), [Weight(b)], Float(eps))`
             //     -> `Operator::LayerNorm` (GPT-2, GPT-NeoX, Falcon, Phi-2, OPT, Bloom, etc.)
-            if target == "aten.native_layer_norm.default" && !outputs.is_empty() {
+            if target == "aten.native_layer_norm.default"
+                && !outputs.is_empty()
+                && matches!(args.get(1), Some(AtenArg::Ints(shape)) if shape.len() == 1)
+                && args.iter().skip(2).take(2).all(|a| matches!(a, AtenArg::Weight(_) | AtenArg::None))
+            {
                 if let (Some(AtenArg::Act(x)), Some(AtenArg::Float(eps))) =
                     (args.first(), args.get(4))
                 {
@@ -583,7 +664,8 @@ fn fuse_causal_lm_with_head_dim(
                 {
                     let eps = match args.get(3) {
                         Some(AtenArg::Float(e)) => *e as f32,
-                        _ => 1e-6,
+                        // torch's default: the type's epsilon.
+                        _ => f32::EPSILON,
                     };
                     fused_ops.push(Operator::RMSNorm {
                         input: x.clone(),
@@ -631,7 +713,7 @@ fn fuse_causal_lm_with_head_dim(
                     (args.first(), args.get(1))
                 {
                     if let Some(w) = match_transposed_weight(wt, &orig_ops, &producer) {
-                        let mat_in = if let Some(x3d) = unwrap_2d_flatten(x, &orig_ops, &producer) {
+                        let mat_in = if let Some(x3d) = unwrap_2d_flatten(x, &orig_ops, &producer).filter(|_| to_3d.contains(&outputs[0])) {
                             unwrapped_3d_matmuls.insert(outputs[0].clone());
                             x3d
                         } else {
@@ -650,12 +732,12 @@ fn fuse_causal_lm_with_head_dim(
             }
 
             // 3. Fuse `aten.addmm.default(Weight(bias), Act(x), Act(wt))` -> `Operator::MatMul`
-            if target == "aten.addmm.default" && outputs.len() == 1 {
+            if target == "aten.addmm.default" && outputs.len() == 1 && kwargs.is_empty() {
                 if let (Some(AtenArg::Weight(b)), Some(AtenArg::Act(x)), Some(AtenArg::Act(wt))) =
                     (args.first(), args.get(1), args.get(2))
                 {
                     if let Some(w) = match_transposed_weight(wt, &orig_ops, &producer) {
-                        let mat_in = if let Some(x3d) = unwrap_2d_flatten(x, &orig_ops, &producer) {
+                        let mat_in = if let Some(x3d) = unwrap_2d_flatten(x, &orig_ops, &producer).filter(|_| to_3d.contains(&outputs[0])) {
                             unwrapped_3d_matmuls.insert(outputs[0].clone());
                             x3d
                         } else {
@@ -711,7 +793,7 @@ fn fuse_causal_lm_with_head_dim(
             // 3e. Fuse HF NeoX `rotate_half` RoPE (`add(mul(x, cos), mul(rotate_half(x), sin))`)
             //     -> single `aten._fused_rope_neox.default(x, cos, sin)` kernel, otherwise lower
             //     pure tensor-tensor `aten.add.Tensor(Act(a), Act(b))` -> `Operator::Add`.
-            if target == "aten.add.Tensor" && outputs.len() == 1 {
+            if target == "aten.add.Tensor" && outputs.len() == 1 && kwargs.is_empty() {
                 if let Some((x, cos, sin)) = match_neox_rope(args, &orig_ops, &producer) {
                     fused_ops.push(aten_op(
                         "aten._fused_rope_neox.default",
@@ -806,6 +888,21 @@ fn fuse_causal_lm_with_head_dim(
                 }
             }
 
+            if target == "llm.linear_recurrence.default" && outputs.len() == 1 {
+                if let [AtenArg::Act(a), AtenArg::Act(b), AtenArg::Act(decay), AtenArg::Act(c)] = args.as_slice() {
+                    fused_ops.push(Operator::LinearRecurrence {
+                        a: a.clone(),
+                        b: b.clone(),
+                        decay: decay.clone(),
+                        c: c.clone(),
+                        state_id: stats.ssm_primitives_fused,
+                        output: outputs[0].clone(),
+                    });
+                    stats.ssm_primitives_fused += 1;
+                    continue;
+                }
+            }
+
             // 4. Fuse `aten.scaled_dot_product_attention.default(q, k, v, ...)` -> `Operator::PagedAttention`
             if (target.starts_with("aten.scaled_dot_product_attention")
                 || target.starts_with("aten._scaled_dot_product_"))
@@ -815,9 +912,33 @@ fn fuse_causal_lm_with_head_dim(
                     (args.first(), args.get(1), args.get(2))
                 {
                     let layer_idx = stats.sdpa_fused;
-                    let head_dim = get_head_dim(layer_idx) as i64;
+                    let traced = traced_attention(args, kwargs, get_head_dim(layer_idx))?;
+                    let head_dim = traced.head_dim as i64;
                     let k_raw = unwrap_repeat_kv(k, &orig_ops, &producer);
                     let v_raw = unwrap_repeat_kv(v, &orig_ops, &producer);
+                    // Only one of them repeated: keep both as they arrive, with
+                    // the head count after the repeat, as the exporter counts.
+                    let (k_raw, v_raw) = if (k_raw == *k) != (v_raw == *v) {
+                        (k.clone(), v.clone())
+                    } else {
+                        (k_raw, v_raw)
+                    };
+                    stats.attention.push(traced);
+                    let mut mask_inputs = Vec::new();
+                    if let Some(AtenArg::Str(name)) = kwargs.get("token_mask") {
+                        let mask = ir.token_mask(name)?;
+                        for (side, axes) in [("mask_queries", &mask.query_axes), ("mask_keys", &mask.key_axes)] {
+                            let given = match kwargs.get(side) {
+                                Some(AtenArg::Acts(v)) => v.iter().filter_map(|a| if let AtenArg::Act(n) = a { Some(n.clone()) } else { None }).collect(),
+                                _ => Vec::new(),
+                            };
+                            if given.len() != axes.len() {
+                                bail!("traced attention {layer_idx}: {} values for {} {side}", given.len(), axes.len());
+                            }
+                            mask_inputs.extend(given);
+                        }
+                        stats.token_masks.insert(layer_idx, mask);
+                    }
 
                     let pfx = format!("__fused_pa_l{layer_idx}_{idx}");
                     let q_bsd = format!("{pfx}_q_bsd");
@@ -872,6 +993,7 @@ fn fuse_causal_lm_with_head_dim(
                         n_heads: 0,
                         n_kv_heads: 0,
                         head_dim: 0,
+                        mask_inputs,
                     });
 
                     // [1, S, H*D] -> [1, S, H, D] -> [1, H, S, D]
@@ -921,13 +1043,14 @@ fn fuse_causal_lm_with_head_dim(
         .collect();
     stats.permutes_folded = fold_permutes(ir);
     stats.aliases_folded = fold_aliases(ir);
+    stats.simplified = super::aten_simplify::simplify(ir);
     stats.ops_after = ir.graph.ops.len();
     for op in &ir.graph.ops {
         if let Operator::Aten { target, .. } = op {
             *stats.unfused_aten_counts.entry(target.clone()).or_insert(0) += 1;
         }
     }
-    stats
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -956,6 +1079,67 @@ mod tests {
     use crate::graph::ir::GRAPH_IR_VERSION;
     use crate::graph::ops::ComputeGraph;
 
+    fn sdpa(args: Vec<AtenArg>, kwargs: &[(&str, AtenArg)]) -> Operator {
+        Operator::Aten {
+            target: "aten.scaled_dot_product_attention.default".into(),
+            args,
+            kwargs: kwargs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            outputs: vec!["attn".into()],
+        }
+    }
+
+    fn graph_of(ops: Vec<Operator>, output: &str) -> GraphIr {
+        let mut graph = ComputeGraph::new();
+        ops.into_iter().for_each(|op| graph.add_op(op));
+        GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "test_arch".into(),
+            task: "causal_lm".into(),
+            inputs: vec!["q".into(), "k".into(), "v".into()],
+            outputs: vec![output.into()],
+            meta: Default::default(),
+            graph,
+        }
+    }
+
+    /// The paged attention has its own mask: any other must not be dropped.
+    #[test]
+    fn refuses_attention_it_cannot_describe() {
+        let qkv = || ["q", "k", "v"].map(|n| AtenArg::Act(n.into())).to_vec();
+        let causal = ("is_causal", AtenArg::Bool(true));
+        let mut masked = qkv();
+        masked.push(AtenArg::Act("mask".into()));
+        for (op, why) in [
+            (sdpa(masked, &[causal.clone()]), "mask"),
+            (sdpa(qkv(), &[("attn_mask", AtenArg::Act("mask".into())), causal.clone()]), "mask"),
+            (sdpa(qkv(), &[]), "attend to later ones"),
+            (sdpa(qkv(), &[causal.clone(), ("window", AtenArg::Int(0))]), "window"),
+            (sdpa(qkv(), &[causal.clone(), ("twist", AtenArg::Int(1))]), "twist"),
+            (sdpa(qkv(), &[causal.clone(), ("scale", AtenArg::Act("s".into()))]), "scale"),
+        ] {
+            let e = fuse_causal_lm_with_head_dim(&mut graph_of(vec![op], "attn"), |_| 64).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        assert!(fuse_causal_lm_with_head_dim(&mut graph_of(vec![sdpa(qkv(), &[causal])], "attn"), |_| 64).is_ok());
+    }
+
+    /// `LayerNorm(x, weight + 1)`: the fused op could only name a stored weight.
+    #[test]
+    fn layer_norm_with_a_computed_weight_stays() {
+        let norm = |weight: AtenArg| {
+            let args = vec![AtenArg::Act("q".into()), AtenArg::Ints(vec![64]), weight, AtenArg::None, AtenArg::Float(1e-5)];
+            vec![
+                aten_op("aten.add.Tensor", vec![AtenArg::Weight("w".into()), AtenArg::Int(1)], "w1".into()),
+                aten_op("aten.native_layer_norm.default", args, "y".into()),
+            ]
+        };
+        let mut computed = graph_of(norm(AtenArg::Act("w1".into())), "y");
+        assert_eq!(fuse_causal_lm_with_head_dim(&mut computed, |_| 64).expect("fuse").layernorm_fused, 0);
+        assert_eq!(computed.graph.ops.len(), 2);
+        let mut stored = graph_of(norm(AtenArg::Weight("w".into())), "y");
+        assert_eq!(fuse_causal_lm_with_head_dim(&mut stored, |_| 64).expect("fuse").layernorm_fused, 1);
+    }
+
     #[test]
     fn fuses_sdpa_matmul_embed_and_eliminates_causal_mask() {
         let mut g = ComputeGraph::new();
@@ -975,16 +1159,20 @@ mod tests {
         g.add_op(aten_op("aten.unsqueeze.default", vec![AtenArg::Act("k_raw".into()), AtenArg::Int(2)], "k_u".into()));
         g.add_op(aten_op("aten.expand.default", vec![AtenArg::Act("k_u".into()), AtenArg::Ints(vec![1, 2, 7, SYM_SEQ_LEN, 64])], "k_e".into()));
         g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("k_e".into()), AtenArg::Ints(vec![1, 14, SYM_SEQ_LEN, 64])], "k_rep".into()));
-        // SDPA consuming emb/k_rep/v_raw + mask_arange
-        g.add_op(aten_op(
-            "aten.scaled_dot_product_attention.default",
-            vec![
-                AtenArg::Act("emb".into()),
-                AtenArg::Act("k_rep".into()),
-                AtenArg::Act("emb".into()),
-                AtenArg::Act("mask_arange".into()),
+        g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("k_e".into()), AtenArg::Ints(vec![1, 14, SYM_SEQ_LEN, 64])], "v_rep".into()));
+        g.add_op(sdpa(
+            vec![AtenArg::Act("emb".into()), AtenArg::Act("k_rep".into()), AtenArg::Act("v_rep".into())],
+            &[
+                ("is_causal", AtenArg::Bool(true)),
+                ("head_dim", AtenArg::Int(16)),
+                ("kv_heads", AtenArg::Int(2)),
+                ("window", AtenArg::Int(8)),
+                ("scale", AtenArg::Float(0.5)),
+                ("softcap", AtenArg::Float(30.0)),
+                ("sinks", AtenArg::Floats(vec![0.25; 4])),
+                ("slopes", AtenArg::Floats(vec![0.5; 4])),
+                ("chunk", AtenArg::Int(6)),
             ],
-            "attn".into(),
         ));
         // Linear lm_head via permute + mm
         g.add_op(aten_op(
@@ -1007,9 +1195,11 @@ mod tests {
             meta: Default::default(),
             graph: g,
         };
-        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 64);
+        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 64).expect("fuse");
         assert_eq!(stats.embed_fused, 1);
         assert_eq!(stats.sdpa_fused, 1);
+        // What the exporter says wins over the config's head size.
+        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4], slopes: vec![0.5; 4], chunk: Some(6), token_mask: false }]);
         assert_eq!(stats.matmul_fused, 1);
         // Causal mask op and repeat_kv ops and permute(lm_head) must be eliminated!
         assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.arange.start_step")));
@@ -1082,7 +1272,7 @@ mod tests {
         let ref_out: Vec<f32> = ref_acts.get("logits").unwrap().flatten_all().unwrap().to_vec1().unwrap();
 
         // 2. Fuse and verify every pattern fired
-        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 4);
+        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 4).expect("fuse");
         assert_eq!(stats.rmsnorm_fused, 1);
         assert_eq!(stats.silu_fused, 1);
         assert_eq!(stats.matmul_fused, 1);
@@ -1174,7 +1364,7 @@ mod tests {
         }
         let ref_out: Vec<f32> = ref_acts.get("logits").unwrap().flatten_all().unwrap().to_vec1().unwrap();
 
-        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 4);
+        let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 4).expect("fuse");
         assert_eq!(stats.rope_fused, 1);
         assert_eq!(stats.ops_after, 1, "7-op rotate_half chain should fuse to 1 op");
 
@@ -1198,7 +1388,7 @@ mod tests {
 
 /// Rename activation inputs of `op` per `map`. Returns false (and leaves the
 /// op untouched) for operator kinds this pass does not know how to rewrite.
-fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
+pub(super) fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
     fn r(n: &mut String, map: &HashMap<String, String>) {
         if let Some(t) = map.get(n.as_str()) {
             *n = t.clone();
@@ -1222,10 +1412,11 @@ fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
         | Operator::Activation { input, .. }
         | Operator::LayerNorm { input, .. } => r(input, map),
         Operator::Embed { input_ids, .. } => r(input_ids, map),
-        Operator::PagedAttention { q, k, v, .. } => {
+        Operator::PagedAttention { q, k, v, mask_inputs, .. } => {
             r(q, map);
             r(k, map);
             r(v, map);
+            mask_inputs.iter_mut().for_each(|n| r(n, map));
         }
         Operator::Rope { q, k, .. } | Operator::RopeSkip { q, k, .. } => {
             r(q, map);
@@ -1248,6 +1439,11 @@ fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
                 r(n, map);
             }
         }
+        Operator::LinearRecurrence { a, b, decay, c, .. } => {
+            for n in [a, b, decay, c] {
+                r(n, map);
+            }
+        }
         _ => return false,
     }
     true
@@ -1257,7 +1453,7 @@ fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) -> bool {
 /// `aten.lift_fresh_copy`): consumers read the source directly and the op is
 /// dropped. An alias is kept if any consumer is of a kind `rename_inputs`
 /// cannot rewrite, or if it is a graph output.
-fn fold_aliases(ir: &mut GraphIr) -> usize {
+pub(super) fn fold_aliases(ir: &mut GraphIr) -> usize {
     let is_identity = |t: &str| matches!(t, "aten.alias.default" | "aten.detach.default" | "aten.lift_fresh_copy.default");
     let outputs: std::collections::HashSet<&String> = ir.outputs.iter().collect();
     let mut map: HashMap<String, String> = HashMap::new();
@@ -1329,7 +1525,7 @@ mod alias_tests {
 }
 
 
-fn permute_dims(op: &Operator) -> Option<(String, Vec<i64>, String)> {
+pub(super) fn permute_dims(op: &Operator) -> Option<(String, Vec<i64>, String)> {
     let Operator::Aten { target, args, outputs, .. } = op else { return None };
     if target != "aten.permute.default" || outputs.len() != 1 {
         return None;
@@ -1487,7 +1683,7 @@ mod ssm_primitive_tests {
             meta: Default::default(),
             graph: g,
         };
-        let stats = fuse_causal_lm(&mut ir, &meta());
+        let stats = fuse_causal_lm(&mut ir, &meta()).expect("fuse");
         assert_eq!(stats.ssm_primitives_fused, 2);
         let ops = &ir.graph.ops;
         assert!(!ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target.contains("permute"))), "{ops:?}");

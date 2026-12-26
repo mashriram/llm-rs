@@ -87,6 +87,19 @@ MODELS = {
     "llama_wide": ("llama", WIDE, {}),
     "gemma2_softcap_wide": ("gemma2", dict(WIDE, sliding_window=8, query_pre_attn_scalar=8, attn_logit_softcapping=2.0), dict(layer_types=None)),
 }
+# Families without a native graph: `graph.ir.json` is kept beside them.
+TRACED = {
+    # Sees the 8 tokens its indexer scores highest, of the last ones.
+    "deepseek_v32_traced": ("deepseek_v32", dict(
+        num_attention_heads=2, num_key_value_heads=2, first_k_dense_replace=2, q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4,
+        qk_nope_head_dim=4, v_head_dim=8, index_topk=8, index_head_dim=8, index_n_heads=2), {}),
+    # Layers with states: per key channel, per head in blocks, per channel.
+    "kimi_linear_traced": ("kimi_linear", dict(
+        num_attention_heads=2, num_key_value_heads=2, first_k_dense_replace=2, q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4,
+        qk_nope_head_dim=4, v_head_dim=8, linear_num_heads=2, linear_head_dim=8), {}),
+    "minimax_traced": ("minimax", dict(num_attention_heads=2, num_key_value_heads=1, head_dim=8, block_size=8), {}),
+    "rwkv_traced": ("rwkv", dict(attention_hidden_size=16), {}),
+}
 # Of these a .gguf file too.
 GGUF = ["llama_llama3", "phi3_longrope", "smollm3", "gemma3", "gemma2_softcap", "olmo2", "nemotron", "starcoder2"]
 # Of these only that.
@@ -138,7 +151,9 @@ def build(model_type, seed=0, **given):
 
 
 def expected(model, path):
-    with torch.no_grad():
+    from aten_coverage import first_of_equals
+
+    with torch.no_grad(), first_of_equals():
         logits = model(input_ids=torch.tensor([TOKENS]), use_cache=False).logits[0].float()
     if not torch.isfinite(logits).all():
         raise ValueError("logits are not finite")
@@ -250,12 +265,25 @@ def adapters(convert, llama_cpp, out):
     )
 
 
+def traced(out):
+    from aten_coverage import first_of_equals
+    from export_aten_ir import export_text
+
+    for name, (kind, given, edits) in TRACED.items():
+        save(build(kind, **given), out / name, edits)
+        with first_of_equals():
+            export_text(out / name, out / name)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out", type=Path)
     ap.add_argument("--llama-cpp", type=Path)
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--traced", action="store_true", help="only the models with a traced graph; needs no llama.cpp")
     args = ap.parse_args()
+    if args.traced:
+        return traced(args.out)
     if args.all:
         for kind in CAUSAL:
             try:
@@ -279,6 +307,7 @@ def main():
         if name in ONLY_GGUF:
             shutil.rmtree(d)
     adapters(convert, args.llama_cpp, args.out / "adapters")
+    traced(args.out)
 
 
 if __name__ == "__main__":

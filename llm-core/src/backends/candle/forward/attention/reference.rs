@@ -9,11 +9,12 @@ impl CandleBackend {
     /// Attends each sequence's queries over its history; returns `(tokens, n_heads * d)`.
     pub(super) fn reference_attention(
         &self,
-        la: &LayerAttn,
+        la: &LayerAttn<'_>,
         meta: &ModelMeta,
         batch: &BatchInput,
         q_4d: &Tensor,
         per_seq_hist: &[SeqHistory],
+        token_masks: Option<&[Tensor]>,
         dev: &Device,
     ) -> Result<Tensor> {
         let n_rep = la.n_heads / la.n_kv_heads;
@@ -49,7 +50,7 @@ impl CandleBackend {
 
             let scores = q_i.matmul(&k_hist.transpose(1, 2)?.contiguous()?)?;
             // f64 scale (the f32 `softmax_scale` exists for the flash kernel only).
-            let scores = if let Some(s) = meta.attention_scale {
+            let scores = if let Some(s) = meta.get_attention_scale(la.layer_idx) {
                 (scores * (s as f64))?
             } else if meta.ple_dim.is_some() {
                 scores
@@ -57,9 +58,22 @@ impl CandleBackend {
                 (scores / (la.head_dim as f64).sqrt())?
             };
 
-            let scores = match self.attn_softcap {
+            let scores = match la.softcap {
                 Some(cap) => ((scores / f64::from(cap))?.tanh()? * f64::from(cap))?,
                 None => scores,
+            };
+
+            let scores = match la.slopes {
+                [] => scores,
+                slopes => {
+                    // Places counted from the last token, which is the last query.
+                    let of = |n: usize| (0..n).map(move |i| i as f32 + 1.0 - n as f32).collect::<Vec<_>>();
+                    let keys = Tensor::from_vec(of(total_seq_len), (1, 1, total_seq_len), dev)?;
+                    let queries = Tensor::from_vec(of(this_seq_len), (1, this_seq_len, 1), dev)?;
+                    let slopes = Tensor::new(slopes, dev)?.reshape((la.n_heads, 1, 1))?;
+                    let bias = keys.broadcast_sub(&queries)?.broadcast_mul(&slopes)?;
+                    scores.broadcast_add(&bias.to_dtype(scores.dtype())?)?
+                }
             };
 
             // Never underflows: narrowed branch guards `w >= this_seq_len`;
@@ -72,7 +86,37 @@ impl CandleBackend {
                 scores
             };
 
+            let scores = match token_masks.and_then(|m| m.get(i)) {
+                None => scores,
+                Some(bias) => {
+                    anyhow::ensure!(la.window_len.is_none(), "attention with both a window and a mask computed from the tokens is not supported");
+                    scores.broadcast_add(&bias.to_dtype(scores.dtype())?)?
+                }
+            };
+
+            let scores = match la.chunk {
+                None => scores,
+                Some(c) => {
+                    // A window has cut the history: places are not what they were.
+                    anyhow::ensure!(la.window_len.is_none(), "attention with both a window and chunks is not supported");
+                    let mask: Vec<f32> = (seq_len_before..total_seq_len)
+                        .flat_map(|q| (0..total_seq_len).map(move |k| if k / c == q / c { 0.0 } else { f32::NEG_INFINITY }))
+                        .collect();
+                    let mask = Tensor::from_vec(mask, (1, this_seq_len, total_seq_len), dev)?;
+                    scores.broadcast_add(&mask.to_dtype(scores.dtype())?)?
+                }
+            };
+
+            let scores = match la.sinks {
+                [] => scores,
+                sinks => {
+                    let sinks = Tensor::new(sinks, dev)?.to_dtype(scores.dtype())?.reshape((la.n_heads, 1, 1))?;
+                    Tensor::cat(&[scores, sinks.broadcast_as((la.n_heads, this_seq_len, 1))?.contiguous()?], 2)?
+                }
+            };
+
             let probs = candle_nn::ops::softmax(&scores, candle_core::D::Minus1)?;
+            let probs = probs.narrow(2, 0, total_seq_len)?.contiguous()?;
             // Softmax may upcast (Metal F16 -> F32); align V to it.
             let v_hist = v_hist.to_dtype(probs.dtype())?;
             let out_i = probs.matmul(&v_hist)?.transpose(0, 1)?.contiguous()?;

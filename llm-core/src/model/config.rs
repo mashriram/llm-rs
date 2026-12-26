@@ -15,6 +15,22 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
 
     let val: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|e| anyhow!("Failed to parse config.json: {}", e))?;
+    parse_value(&val, path)
+}
+
+/// The metadata of a model that runs by a traced graph, from the sizes the
+/// exporter wrote into it: `config.json` may name them in its own way. How the
+/// model computes is in the graph, not here. `path` is that `config.json`; the
+/// tokenizer files beside it are read too.
+pub fn parse_traced(sizes: &serde_json::Value, path: &Path) -> Result<ModelMeta> {
+    let mut val = sizes.clone();
+    let fields = val.as_object_mut().ok_or_else(|| anyhow!("the traced graph has no sizes of the model"))?;
+    // The one activation function that the parser insists on; unused.
+    fields.insert("hidden_act".into(), "silu".into());
+    parse_value(&val, path)
+}
+
+fn parse_value(val: &serde_json::Value, path: &Path) -> Result<ModelMeta> {
 
     // Real multimodal HF configs (LLaVA-style, Qwen2-VL, Gemma3/Gemma4, ...)
     // commonly nest the actual text-decoder dimensions under a `text_config`
@@ -36,7 +52,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         val.get(key).filter(set).or_else(|| text_config.and_then(|tc| tc.get(key)).filter(set))
     };
     // `None`: not run by the native graph, whose loader refuses it.
-    let arch = Arch::of_config(&val).ok();
+    let arch = Arch::of_config(val).ok();
 
     let vocab_size = lookup("vocab_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("vocab_size missing from config"))? as usize;
     let hidden_size = lookup("hidden_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("hidden_size missing from config"))? as usize;
@@ -488,6 +504,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         bos_token_str: token_text("bos_token"),
         add_bos_token,
         bos_token_id,
+        traced_attention: Vec::new(),
     })
 }
 
@@ -542,6 +559,19 @@ mod hidden_act_tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(json.as_bytes()).unwrap();
         path
+    }
+
+    /// A traced graph carries the sizes under their usual names, so what the
+    /// config lacks (an activation, here) does not matter.
+    #[test]
+    fn sizes_of_a_traced_graph_are_enough() {
+        let sizes = serde_json::json!({
+            "vocab_size": 320, "hidden_size": 64, "num_hidden_layers": 4, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "intermediate_size": 128, "max_position_embeddings": 77,
+        });
+        let meta = super::parse_traced(&sizes, &std::env::temp_dir().join("no-such-model/config.json")).unwrap();
+        assert_eq!((meta.vocab_size, meta.n_layers, meta.n_heads, meta.n_kv_heads), (320, 4, 4, 2));
+        assert!(super::parse_traced(&serde_json::json!([1]), std::path::Path::new("config.json")).is_err());
     }
 
     /// A missing `hidden_act` must be a clear load-time error, not a silent

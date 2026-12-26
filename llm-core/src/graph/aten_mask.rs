@@ -1,14 +1,11 @@
-//! What a traced attention does besides `softmax(q k) v`: its mask and scale.
+//! The attention masks in graphs of older exporters.
 //!
-//! The fusion pass (`aten_fuse`) replaces `scaled_dot_product_attention` by
-//! `PagedAttention`, which has its own causal mask, window and scale. Here the
-//! traced ones are compared with those first: the mask by running the ops that
-//! make it, the scale by moving any difference into the queries.
+//! `PagedAttention` has its own causal mask and window. What a traced mask
+//! means is found by running the ops that make it. Newer exporters say so.
 
 use super::ops::{AtenArg, Operator};
 use super::GraphIr;
 use crate::backends::aten::execute;
-use crate::types::ModelMeta;
 use anyhow::{anyhow, bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use std::collections::{HashMap, HashSet};
@@ -18,75 +15,50 @@ const LEN: usize = 4;
 /// Stands in for the real window while the mask runs over `LEN` tokens.
 const WINDOW: usize = 2;
 
-/// Fails when the engine's attention would not see the tokens the traced one
-/// does; otherwise makes the scales agree.
-pub fn match_attention(ir: &mut GraphIr, meta: &ModelMeta) -> Result<()> {
-    let ops = std::mem::take(&mut ir.graph.ops);
+/// Gives the attentions of a file by an older exporter the description that
+/// [`super::aten_fuse`] reads: `is_causal`, and the `window` of a sliding mask
+/// in place of the mask. Fails for any other mask.
+pub fn describe_attention(ir: &mut GraphIr) -> Result<()> {
+    let mut ops = std::mem::take(&mut ir.graph.ops);
     let producer: HashMap<String, usize> =
         ops.iter().enumerate().flat_map(|(i, op)| op.output_names().into_iter().map(move |n| (n, i))).collect();
     let mut windows: HashMap<String, Option<usize>> = HashMap::new();
-    let mut layer = 0;
-    let mut out = Vec::with_capacity(ops.len());
-    for op in &ops {
-        let Operator::Aten { target, args, kwargs, outputs } = op else {
-            out.push(op.clone());
-            continue;
-        };
+    let mut found = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let Operator::Aten { target, args, kwargs, .. } = op else { continue };
         let attention = target.starts_with("aten.scaled_dot_product_attention") || target.starts_with("aten._scaled_dot_product_");
-        if !attention || args.len() < 3 {
-            out.push(op.clone());
+        if !attention || kwargs.contains_key("head_dim") {
             continue;
         }
-        let causal = matches!(args.get(5).or_else(|| kwargs.get("is_causal")), Some(AtenArg::Bool(true)));
-        let traced = match args.get(3).or_else(|| kwargs.get("attn_mask")) {
+        let window = match args.get(3).or_else(|| kwargs.get("attn_mask")) {
             Some(AtenArg::Act(mask)) => match windows.get(mask) {
                 Some(w) => *w,
                 None => {
-                    let w = mask_window(mask, &ops, &producer).with_context(|| format!("attention mask of layer {layer}"))?;
+                    let w = mask_window(mask, &ops, &producer).context("the traced graph's attention mask")?;
                     windows.insert(mask.clone(), w);
                     w
                 }
             },
-            None | Some(AtenArg::None) if causal => None,
-            None | Some(AtenArg::None) => bail!("layer {layer} attends to later tokens too: an encoder, which generates no text"),
-            Some(other) => bail!("attention mask of layer {layer} is {other:?}"),
+            // Causal or not is said by its own argument.
+            None | Some(AtenArg::None) => continue,
+            Some(other) => bail!("the traced graph's attention mask is {other:?}"),
         };
-        let ours = meta.get_sliding_window_len(layer);
-        if traced != ours {
-            bail!("layer {layer} attends to {}, config.json says {}", tokens(traced), tokens(ours));
-        }
-
-        let head_scale = (meta.get_head_dim(layer) as f64).powf(-0.5);
-        let traced = match args.get(6).or_else(|| kwargs.get("scale")) {
-            Some(AtenArg::Float(s)) => *s,
-            Some(AtenArg::Int(s)) => *s as f64,
-            _ => head_scale,
-        };
-        let ours = match meta.attention_scale {
-            Some(s) => s.into(),
-            None if meta.ple_dim.is_some() => 1.0,
-            None => head_scale,
-        };
-        layer += 1;
-        let mut args = args.clone();
-        if (traced / ours - 1.0).abs() > 1e-6 {
-            let scaled = format!("{}_scaled_q", outputs.first().map_or("", |o| o.as_str()));
-            let q = std::mem::replace(&mut args[0], AtenArg::Act(scaled.clone()));
-            out.push(Operator::Aten {
-                target: "aten.mul.Tensor".into(),
-                args: vec![q, AtenArg::Float(traced / ours)],
-                kwargs: Default::default(),
-                outputs: vec![scaled],
-            });
-        }
-        out.push(Operator::Aten { target: target.clone(), args, kwargs: kwargs.clone(), outputs: outputs.clone() });
+        found.push((i, window));
     }
-    ir.graph.ops = out;
+    for (i, window) in found {
+        let Operator::Aten { args, kwargs, .. } = &mut ops[i] else { continue };
+        if let Some(scale) = args.get(6).cloned() {
+            kwargs.insert("scale".into(), scale);
+        }
+        args.truncate(3);
+        kwargs.remove("attn_mask");
+        kwargs.insert("is_causal".into(), AtenArg::Bool(true));
+        if let Some(w) = window {
+            kwargs.insert("window".into(), AtenArg::Int(w as i64));
+        }
+    }
+    ir.graph.ops = ops;
     Ok(())
-}
-
-fn tokens(window: Option<usize>) -> String {
-    window.map_or("all earlier tokens".into(), |w| format!("the last {w} tokens"))
 }
 
 /// Runs the ops `mask` is made by. `Ok(None)` is a plain causal mask,
@@ -150,5 +122,63 @@ fn mask_window(mask: &str, ops: &[Operator], producer: &HashMap<String, usize>) 
         _ if fits(LEN) => Ok(None),
         Some(w) if fits(WINDOW) => Ok(Some(w)),
         _ => bail!("it is neither causal nor a sliding window"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::ir::GRAPH_IR_VERSION;
+    use crate::graph::ops::ComputeGraph;
+    use std::collections::BTreeMap;
+
+    fn op(target: &str, args: Vec<AtenArg>, output: &str) -> Operator {
+        Operator::Aten { target: target.into(), args, kwargs: BTreeMap::new(), outputs: vec![output.into()] }
+    }
+
+    /// Attention as older exporters wrote it, with `col compare row - back`
+    /// and `col <= row` as its mask.
+    fn described(compare: &str, back: i64) -> Result<BTreeMap<String, AtenArg>> {
+        let act = |n: &str| AtenArg::Act(n.into());
+        let mut graph = ComputeGraph::new();
+        for o in [
+            op("aten.unsqueeze.default", vec![act("position_ids"), AtenArg::Int(1)], "col"),
+            op("aten.unsqueeze.default", vec![act("position_ids"), AtenArg::Int(2)], "row"),
+            op("aten.le.Tensor", vec![act("col"), act("row")], "causal"),
+            op("aten.sub.Scalar", vec![act("row"), AtenArg::Int(back)], "first"),
+            op(compare, vec![act("col"), act("first")], "recent"),
+            op("aten.bitwise_and.Tensor", vec![act("causal"), act("recent")], "both"),
+            op("aten.unsqueeze.default", vec![act("both"), AtenArg::Int(1)], "mask"),
+            op("aten.scaled_dot_product_attention.default", vec![act("q"), act("k"), act("v"), act("mask")], "y"),
+        ] {
+            graph.add_op(o);
+        }
+        let mut ir = GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "test_arch".into(),
+            task: "causal_lm".into(),
+            inputs: vec!["position_ids".into()],
+            outputs: vec!["y".into()],
+            meta: Default::default(),
+            graph,
+        };
+        describe_attention(&mut ir)?;
+        match ir.graph.ops.pop() {
+            Some(Operator::Aten { args, kwargs, .. }) => {
+                assert_eq!(args.len(), 3, "the mask is gone");
+                Ok(kwargs)
+            }
+            other => bail!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_the_window_of_an_old_mask() -> Result<()> {
+        let sliding = described("aten.gt.Tensor", 4096)?;
+        assert_eq!((sliding.get("is_causal"), sliding.get("window")), (Some(&AtenArg::Bool(true)), Some(&AtenArg::Int(4096))));
+        // Sees all but the latest tokens: nothing the engine has.
+        let e = described("aten.lt.Tensor", 4096).unwrap_err();
+        assert!(format!("{e:#}").contains("neither causal nor a sliding window"), "{e:#}");
+        Ok(())
     }
 }

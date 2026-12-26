@@ -112,6 +112,7 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::GatedDeltaNet { .. }
         | Operator::CausalConv1d { .. }
         | Operator::GatedDeltaRule { .. }
+        | Operator::LinearRecurrence { .. }
         | Operator::Activation { .. }
         | Operator::GatedActivation { .. }
         | Operator::AddRmsNorm { .. }
@@ -124,8 +125,11 @@ pub(crate) fn op_is_capture_safe(op: &Operator, embed_on_gpu: bool, ple_on_gpu: 
         | Operator::Softcap { .. }
         | Operator::Slice { .. }
         | Operator::PleLayer { .. }
-        | Operator::MoE { .. }
-        | Operator::Aten { .. } => true,
+        | Operator::MoE { .. } => true,
+        // These read indices back to the host.
+        Operator::Aten { target, .. } => {
+            !["llm.expert_linear.", "aten.index.", "aten.index_put", "aten.nonzero", "aten._local_scalar_dense", "aten.item"].iter().any(|t| target.starts_with(t))
+        }
         _ => false,
     }
 }
@@ -159,7 +163,7 @@ pub(crate) fn graph_has_ssm_ops(graph: &ComputeGraph) -> bool {
         .any(|op| {
             matches!(
                 op,
-                Operator::Mamba2 { .. } | Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. }
+                Operator::Mamba2 { .. } | Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::LinearRecurrence { .. }
             )
         })
 }

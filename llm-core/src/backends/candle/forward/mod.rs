@@ -280,7 +280,7 @@ impl CandleBackend {
                 Operator::PagedAttention { .. } | Operator::ExtractQGate { .. } => self.exec_attention(&st, &mut rs, ctx, idx, op)?,
                 Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. } | Operator::GatedActivation { .. } | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. } => self.exec_elementwise(&st, &mut rs, ctx, idx, op)?,
                 Operator::PleInput { .. } | Operator::PleLayer { .. } => self.exec_ple(&st, &mut rs, ctx, idx, op)?,
-                Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::Mamba2 { .. } => self.exec_ssm(&st, &mut rs, ctx, idx, op)?,
+                Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::LinearRecurrence { .. } | Operator::Mamba2 { .. } => self.exec_ssm(&st, &mut rs, ctx, idx, op)?,
                 Operator::MoE { .. } => self.exec_moe(&st, &mut rs, ctx, idx, op)?,
                 Operator::AllReduce { input, output } => {
                     let tp = self.tp.as_ref().ok_or_else(|| anyhow!("AllReduce op without a tensor-parallel group"))?;
@@ -405,7 +405,12 @@ impl CandleBackend {
         // Models with media encoders never compile to a device program.
         let logits = if let Some(res) = self.vk_resident.as_ref().filter(|_| !has_adapters) {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
-            self.resident_logits(&mut res.lock(), batch, &before)?
+            let logits = self.resident_logits(&mut res.lock(), batch, &before)?;
+            // The device keeps what lies between.
+            if let Some((_, acts)) = dump_acts.as_mut() {
+                acts.insert("logits".to_string(), logits.contiguous()?);
+            }
+            logits
         } else if is_whole_cuda_graph {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
             let seq_slots = if self.has_ssm_ops {

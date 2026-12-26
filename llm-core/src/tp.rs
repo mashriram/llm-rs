@@ -360,6 +360,7 @@ impl ShardPlan {
                 | Operator::Mamba2 { .. }
                 | Operator::CausalConv1d { .. }
                 | Operator::GatedDeltaRule { .. }
+                | Operator::LinearRecurrence { .. }
                 | Operator::ScaledDotProductAttention { .. } => {
                     bail!("tensor parallel: operator {:?} cannot run on a weight shard", op_name(&op))
                 }

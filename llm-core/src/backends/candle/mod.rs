@@ -12,7 +12,7 @@ use crate::model::arch::{Arch, RopeOrder};
 use crate::model::config::parse_config;
 use crate::model::rope::{RopeScaling, RopeTable};
 use crate::sampler::sample_logits;
-use crate::graph::{ComputeGraph, IrCheck, Operator, scan_tensors, build_graph, map_gguf_name};
+use crate::graph::{ComputeGraph, IrCheck, Precision, Operator, scan_tensors, build_graph, map_gguf_name};
 use crate::backends::vision::VisionEncoder;
 use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_scale};
 use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_arch, meta_f32_arch, find_meta_key};
@@ -126,6 +126,8 @@ pub struct CandleBackend {
     /// op (KV-shared layers resolved to their source). SSM/recurrent layers
     /// have no KV and get no pool.
     kv_layers: Vec<usize>,
+    /// Masks that a traced model computes from its tokens, by layer.
+    token_masks: HashMap<usize, crate::graph::TokenMask>,
     /// Generation counter bumped whenever any paged KV pool is reallocated, so
     /// captured CUDA graphs never reference freed pool addresses.
     paged_kv_pool_gen: std::sync::atomic::AtomicU64,
@@ -254,6 +256,12 @@ impl Drop for CandleBackend {
 }
 
 impl CandleBackend {
+    /// Whether an attention has scores that only the formulation in tensor
+    /// operations computes.
+    fn has_special_scores(&self, meta: &ModelMeta) -> bool {
+        self.attn_softcap.is_some() || meta.has_special_scores()
+    }
+
     pub fn new() -> Self {
         let explicit_dequantize = crate::profile::env_flag("LLM_EXPLICIT_DEQUANTIZE");
         let use_vram_embeddings = crate::profile::env_flag("LLM_USE_VRAM_EMBEDDINGS");
@@ -302,6 +310,7 @@ impl CandleBackend {
             paged_kv_pools: Mutex::new(HashMap::new()),
             key_centers: Mutex::default(),
             kv_layers: Vec::new(),
+            token_masks: HashMap::new(),
             paged_kv_pool_gen: std::sync::atomic::AtomicU64::new(0),
             use_paged_kv: false,
             kv_probe: false,

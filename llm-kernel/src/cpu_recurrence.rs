@@ -90,7 +90,8 @@ fn check(slots: &[u32], cu: &[usize], capacity: usize, n: usize) -> Result<()> {
 /// State-space and linear-attention layers are settings of it: the gated
 /// delta rule corrects and reads rows; Mamba-2 reads columns; gated linear
 /// attention and retention read rows without correcting; Mamba-1 has one
-/// head per channel (`R = 1`) and a decay per column.
+/// head per channel (`R = 1`) and a decay per column; Kimi delta attention is
+/// the gated delta rule with a decay per row.
 pub struct Recurrence<'a> {
     /// `[N, H, R]`
     pub a: &'a Tensor,
@@ -98,6 +99,8 @@ pub struct Recurrence<'a> {
     pub b: &'a Tensor,
     /// `[N, H]`, or `[N, H, C]` for a decay of its own per column.
     pub decay: &'a Tensor,
+    /// `decay` is `[N, H, R]`, one per row, instead.
+    pub decay_by_row: bool,
     /// `beta` `[N, H]`: replace what the state already predicts for `a`
     /// instead of adding to it.
     pub correct: Option<&'a Tensor>,
@@ -168,14 +171,14 @@ per_cpu! {
 /// (`[capacity, H * R * C]`).
 pub fn recurrence(pool: &Tensor, seqs: Seqs<'_>, r: &Recurrence<'_>) -> Result<Tensor> {
     let ((n, h, rows), (_, _, cols)) = (r.a.dims3()?, r.b.dims3()?);
-    let per_column = r.decay.rank() == 3;
+    let (per_row, per_column) = (r.decay_by_row, r.decay.rank() == 3 && !r.decay_by_row);
     let (reads, width, by_rows) = match r.read {
         Read::Rows(q) => (q, cols, true),
         Read::Cols(c) => (c, rows, false),
     };
     ensure!(
         r.b.dims() == [n, h, cols]
-            && (r.decay.dims() == [n, h] || r.decay.dims() == [n, h, cols])
+            && if per_row { r.decay.dims() == [n, h, rows] } else { r.decay.dims() == [n, h] || r.decay.dims() == [n, h, cols] }
             && r.correct.is_none_or(|b| b.dims() == [n, h])
             && reads.dims() == [n, h, if by_rows { rows } else { cols }],
         "recurrence: shapes disagree: a {:?}, b {:?}, decay {:?}, read {:?}", r.a.dims(), r.b.dims(), r.decay.dims(), reads.dims()
@@ -201,7 +204,13 @@ pub fn recurrence(pool: &Tensor, seqs: Seqs<'_>, r: &Recurrence<'_>) -> Result<T
                 for t in cu[i]..cu[i + 1] {
                     let at = t * h + head;
                     let (a, mut b) = (&a[at * rows..][..rows], &b[at * cols..][..cols]);
-                    let decay = if per_column {
+                    let decay = if per_row {
+                        for (row, d) in s.chunks_exact_mut(cols).zip(&decay[at * rows..][..rows]) {
+                            row.iter_mut().for_each(|x| *x *= d);
+                        }
+                        even.fill(1.0);
+                        &even
+                    } else if per_column {
                         &decay[at * cols..][..cols]
                     } else {
                         even.fill(decay[at]);
@@ -327,18 +336,19 @@ mod tests {
     #[test]
     fn every_recurrence_matches_its_definition() {
         for (h, rows, cols) in [(3, 8, 37), (4, 24, 24), (40, 1, 16)] {
-            for (corrected, by_rows, per_column) in (0..8).map(|m| (m & 1 != 0, m & 2 != 0, m & 4 != 0)) {
+            for (corrected, by_rows, per_column, per_row) in (0..12).map(|m| (m & 1 != 0, m & 2 != 0, m / 4 == 1, m / 4 == 2)) {
                 both(6, |seqs, n| {
                     let state = randn(&[4, h * rows * cols]);
                     let pool = state.copy().unwrap();
                     let (ta, tb) = ((randn(&[n, h, rows]) * 0.3).unwrap(), randn(&[n, h, cols]));
                     let tr = randn(&[n, h, if by_rows { rows } else { cols }]);
-                    let shape: &[usize] = if per_column { &[n, h, cols] } else { &[n, h] };
+                    let shape: &[usize] = if per_column { &[n, h, cols] } else if per_row { &[n, h, rows] } else { &[n, h] };
                     let (td, tbeta) = (candle_nn::ops::sigmoid(&randn(shape)).unwrap(), candle_nn::ops::sigmoid(&randn(&[n, h])).unwrap());
                     let r = Recurrence {
                         a: &ta,
                         b: &tb,
                         decay: &td,
+                        decay_by_row: per_row,
                         correct: corrected.then_some(&tbeta),
                         read: if by_rows { Read::Rows(&tr) } else { Read::Cols(&tr) },
                     };
@@ -352,22 +362,22 @@ mod tests {
                         for at in cu[i] * h..cu[i + 1] * h {
                             let s = &mut st[slot as usize][at % h * rows * cols..][..rows * cols];
                             for c in 0..cols {
-                                let decay = if per_column { d[at * cols + c] } else { d[at] };
+                                let decay = |r: usize| if per_column { d[at * cols + c] } else if per_row { d[at * rows + r] } else { d[at] };
                                 let mut b = b[at * cols + c];
                                 if corrected {
-                                    let known: f32 = (0..rows).map(|r| s[r * cols + c] * a[at * rows + r]).sum();
-                                    b = beta[at] * (b - decay * known);
+                                    let known: f32 = (0..rows).map(|r| decay(r) * s[r * cols + c] * a[at * rows + r]).sum();
+                                    b = beta[at] * (b - known);
                                 }
                                 for r in 0..rows {
                                     let e = &mut s[r * cols + c];
-                                    *e = decay * *e + a[at * rows + r] * b;
+                                    *e = decay(r) * *e + a[at * rows + r] * b;
                                     let (o, x) = if by_rows { (c, read[at * rows + r]) } else { (r, read[at * cols + c]) };
                                     want[at * width + o] += *e * x;
                                 }
                             }
                         }
                     }
-                    let what = format!("{h}x{rows}x{cols} corrected={corrected} by_rows={by_rows} per_column={per_column}");
+                    let what = format!("{h}x{rows}x{cols} corrected={corrected} by_rows={by_rows} per_column={per_column} per_row={per_row}");
                     close(&what, &got, &Tensor::from_vec(want, (n, h, width), &Device::Cpu).unwrap());
                     close(&what, &pool, &Tensor::new(st, &Device::Cpu).unwrap());
                 });
@@ -378,7 +388,7 @@ mod tests {
     #[test]
     fn a_slot_used_twice_is_refused() {
         let (t, s) = (randn(&[2, 4, 8]), randn(&[2, 4]));
-        let r = Recurrence { a: &t, b: &t, decay: &s, correct: None, read: Read::Rows(&t) };
+        let r = Recurrence { a: &t, b: &t, decay: &s, decay_by_row: false, correct: None, read: Read::Rows(&t) };
         let twice = Seqs::Packed { slots: &[1, 1], cu_seqlens: &[0, 1, 2] };
         assert!(recurrence(&randn(&[4, 4 * 64]), twice, &r).is_err());
     }

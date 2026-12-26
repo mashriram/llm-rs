@@ -12,7 +12,7 @@ use crate::types::*;
 pub(super) fn kv_bytes_per_token(meta: &ModelMeta, kv_layers: &[usize], dtype: KvDtype) -> usize {
     kv_layers
         .iter()
-        .map(|&l| 2 * meta.n_kv_heads * flash_paged::page_row_bytes(dtype, meta.get_head_dim(l)))
+        .map(|&l| 2 * meta.get_n_kv_heads(l) * flash_paged::page_row_bytes(dtype, meta.get_head_dim(l)))
         .sum()
 }
 
@@ -105,7 +105,7 @@ impl CandleBackend {
                     self.device.synchronize()?;
                 }
                 let head_dim = meta.get_head_dim(layer_idx);
-                let pool = flash_paged::PagedPool::zeros(cap, meta.n_kv_heads, head_dim, self.compute_dtype, self.kv_config.dtype, &self.device)?;
+                let pool = flash_paged::PagedPool::zeros(cap, meta.get_n_kv_heads(layer_idx), head_dim, self.compute_dtype, self.kv_config.dtype, &self.device)?;
                 if let Some(old) = pools.get(&layer_idx) {
                     pool.copy_from(old)?;
                 }

@@ -24,6 +24,56 @@ pub struct IrCheck {
     pub tokens: Vec<u32>,
     pub ids: Vec<usize>,
     pub logits: Vec<f32>,
+    /// How far the traced model's own logits move when it runs in BF16, as a
+    /// part of their range. Files of older exporters do not say.
+    #[serde(default)]
+    pub half_drift: Option<f32>,
+}
+
+/// Stands for the number of keys in the ops of a [`TokenMask`], where
+/// `SYM_SEQ_LEN` is the number of queries.
+pub const SYM_KEY_LEN: i64 = -1000002;
+
+/// An attention mask (or bias) that a model computes from its tokens, as
+/// sparse attention does that picks keys by their content. It runs for the
+/// queries of a step and all keys so far, whose inputs are kept like K and V.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenMask {
+    pub ops: Vec<crate::graph::ops::Operator>,
+    /// The value that `ops` leave the mask in, `[..., queries, keys]`.
+    pub output: String,
+    /// `true` where a key is seen; otherwise a number to add to the scores.
+    #[serde(rename = "bool")]
+    pub is_bool: bool,
+    /// The dimension of each query input, and of each key input, that counts tokens.
+    pub query_axes: Vec<usize>,
+    pub key_axes: Vec<usize>,
+}
+
+/// How exactly the engine computes a graph it checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precision {
+    /// Weights and activations in F32.
+    Full,
+    /// Either of them in BF16 or F16.
+    Half,
+    /// Weights or KV cache in 8 or 4 bits.
+    Quantized,
+}
+
+impl IrCheck {
+    /// Difference of the logits, as a part of their range, that is rounding
+    /// and not a wrong mask, position or scale.
+    pub fn allowed(&self, precision: Precision) -> f32 {
+        const UNKNOWN: f32 = 0.03;
+        let half = self.half_drift.filter(|d| d.is_finite()).map_or(UNKNOWN, |d| (2.0 * d).clamp(0.01, 0.08));
+        match precision {
+            Precision::Full if self.half_drift.is_some() => 0.002,
+            Precision::Full => UNKNOWN,
+            Precision::Half => half,
+            Precision::Quantized => half.max(UNKNOWN),
+        }
+    }
 }
 
 /// Versioned, self-describing computation graph sidecar.
@@ -75,6 +125,20 @@ impl GraphIr {
             );
         }
         Ok(())
+    }
+
+    /// The model's sizes, see [`crate::model::config::parse_traced`].
+    pub fn model_meta(&self, dir: &Path) -> Result<crate::types::ModelMeta> {
+        let sizes = self.meta.get("config").ok_or_else(|| {
+            anyhow!("{GRAPH_IR_FILENAME} was traced by an older version and has no sizes of the model; delete it to have it traced again")
+        })?;
+        crate::model::config::parse_traced(sizes, &dir.join("config.json"))
+    }
+
+    /// The masks that attentions name in their `token_mask`.
+    pub fn token_mask(&self, name: &str) -> Result<TokenMask> {
+        let v = self.meta.get("token_masks").and_then(|m| m.get(name)).ok_or_else(|| anyhow!("{GRAPH_IR_FILENAME} has no mask {name}"))?;
+        serde_json::from_value(v.clone()).with_context(|| format!("bad mask {name} in {GRAPH_IR_FILENAME}"))
     }
 
     /// The exporter's reference logits; files of older exporters have none.
@@ -237,5 +301,23 @@ mod tests {
             graph: g,
         };
         assert!(ir.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn rounding_is_allowed_by_what_the_model_itself_loses() {
+        let with = |half_drift| IrCheck { tokens: vec![1, 2], ids: vec![0], logits: vec![0.0], half_drift };
+        // Older files say nothing: one limit for all.
+        assert!([Precision::Full, Precision::Half, Precision::Quantized].iter().all(|&p| with(None).allowed(p) == 0.03));
+        assert_eq!(with(Some(0.0325)).allowed(Precision::Half), 0.065);
+        assert_eq!(with(Some(0.001)).allowed(Precision::Half), 0.01);
+        assert_eq!(with(Some(0.5)).allowed(Precision::Half), 0.08);
+        assert_eq!(with(Some(f32::NAN)).allowed(Precision::Half), 0.03);
+        assert_eq!(with(Some(0.001)).allowed(Precision::Quantized), 0.03);
+        assert!(with(Some(0.0325)).allowed(Precision::Full) < 0.005);
     }
 }

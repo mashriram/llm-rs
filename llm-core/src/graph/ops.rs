@@ -50,6 +50,10 @@ pub enum Operator {
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
+        /// What its [`crate::graph::TokenMask`] starts from: the values of the
+        /// queries, then those of the keys.
+        #[serde(default)]
+        mask_inputs: Vec<String>,
     },
     Activation {
         input: String,
@@ -169,6 +173,18 @@ pub enum Operator {
         g: String,
         beta: String,
         l2norm: bool,
+        state_id: usize,
+        output: String,
+    },
+    /// `S = decay * S + a b^T`, `out = S c` per head with a state per
+    /// sequence: the `llm::linear_recurrence` primitive, the scan of Mamba 1
+    /// and 2 layers. `a` `[1, T, H, R]`, `b`/`c` `[1, T, H, C]`, `decay`
+    /// `[1, T, H]` or `[1, T, H, C]` -> `[1, T, H, R]`.
+    LinearRecurrence {
+        a: String,
+        b: String,
+        decay: String,
+        c: String,
         state_id: usize,
         output: String,
     },
@@ -368,9 +384,12 @@ impl Operator {
             | Operator::Exp { input, .. } => vec![input.clone()],
             Operator::Rope { q, k, .. } | Operator::RopeSkip { q, k, .. } => vec![q.clone(), k.clone()],
             Operator::RopeQ { q, .. } => vec![q.clone()],
-            Operator::PagedAttention { q, k, v, layer_idx, .. } => vec![
-                q.clone(), k.clone(), v.clone(), format!("layer_{}_q_gate", layer_idx),
-            ],
+            Operator::PagedAttention { q, k, v, layer_idx, mask_inputs, .. } => [q, k, v]
+                .into_iter()
+                .chain(mask_inputs)
+                .cloned()
+                .chain([format!("layer_{layer_idx}_q_gate")])
+                .collect(),
             Operator::ScaledDotProductAttention { q, k, v, .. } => vec![q.clone(), k.clone(), v.clone()],
             Operator::Mul { lhs, rhs, .. }
             | Operator::Add { lhs, rhs, .. }
@@ -395,6 +414,7 @@ impl Operator {
                 v
             }
             Operator::GatedDeltaRule { q, k, v, g, beta, .. } => vec![q.clone(), k.clone(), v.clone(), g.clone(), beta.clone()],
+            Operator::LinearRecurrence { a, b, decay, c, .. } => vec![a.clone(), b.clone(), decay.clone(), c.clone()],
             Operator::Aten { args, kwargs, .. } => {
                 let mut v = Vec::new();
                 args.iter().chain(kwargs.values()).for_each(|a| a.collect_acts(&mut v));
@@ -450,6 +470,7 @@ impl Operator {
             Operator::Aten { outputs, .. } => outputs.clone(),
             Operator::GatedActivation { output, .. }
             | Operator::CausalConv1d { output, .. }
+            | Operator::LinearRecurrence { output, .. }
             | Operator::GatedDeltaRule { output, .. } => vec![output.clone()],
             Operator::AddRmsNorm { sum_output, output, .. } => vec![sum_output.clone(), output.clone()],
         }

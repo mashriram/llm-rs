@@ -83,6 +83,7 @@ fn test_loader_parity() {
         bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
+        traced_attention: Vec::new(),
     };
 
     assert_eq!(meta.vocab_size, 32000);

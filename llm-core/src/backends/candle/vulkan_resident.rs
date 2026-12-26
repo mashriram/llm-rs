@@ -155,12 +155,16 @@ impl Compiler<'_> {
                 if meta.ple_dim.is_some() {
                     return Err(anyhow!("per-layer-embedding attention (normalized values)"));
                 }
+                let traced = meta.traced_attention.get(l);
+                if traced.is_some_and(|a| !a.sinks.is_empty() || !a.slopes.is_empty() || a.chunk.is_some() || a.token_mask) {
+                    return Err(anyhow!("attention scores with sinks, slopes, chunks or a mask computed from the tokens"));
+                }
                 let (q, k, v) = (self.get(q)?, self.get(k)?, self.get(v)?);
                 let head_dim = meta.get_head_dim(l);
                 if head_dim == 0 || self.width(q) % head_dim != 0 || self.width(k) % head_dim != 0 {
                     return Err(anyhow!("layer {l}: q/k widths are not whole heads of {head_dim}"));
                 }
-                let scale = match meta.attention_scale {
+                let scale = match meta.get_attention_scale(l) {
                     Some(s) => s,
                     None => (1.0 / (head_dim as f64).sqrt()) as f32,
                 };
@@ -177,7 +181,7 @@ impl Compiler<'_> {
                     head_dim,
                     scale,
                     window: meta.get_sliding_window_len(l),
-                    softcap: self.be.attn_softcap,
+                    softcap: traced.map_or(self.be.attn_softcap, |a| a.softcap),
                 });
             }
             Operator::GatedActivation { gate, up, act, output } => {
