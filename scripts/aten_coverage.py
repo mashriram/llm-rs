@@ -259,7 +259,7 @@ def test(kind, args, d):
     # traces it; done here, to keep the exporter's words.
     if isinstance(ran, str):
         why, by = ran, "traced"
-        if why and "allows only a native graph, and this model has none" not in why:
+        if why and not any(said in why for said in ("allows only a native graph", "is not supported", "is not implemented", "Failed to parse config.json")):
             return dict(result="refused", by="native", clear="panick" not in why and why != "timeout", why=why)
         log = io.StringIO()
         try:

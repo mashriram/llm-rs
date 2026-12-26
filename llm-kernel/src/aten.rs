@@ -413,6 +413,21 @@ fn expert_linear(x: &Tensor, weight: &Tensor, experts: &Tensor, transposed: bool
     Ok(Tensor::cat(&out, 0)?.index_select(&Tensor::from_vec(back, rows, x.device())?, 0)?)
 }
 
+/// Whether `cos` and `sin` hold one angle per token and dimension of `x`
+/// `[B, T, H, D]`, the second half of the dimensions repeating the first.
+fn rope_angles_fit(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<bool> {
+    let (b, t, _, d) = x.dims4()?;
+    Ok(d % 2 == 0 && one_row_per_token(cos, b, t, d) && one_row_per_token(sin, b, t, d))
+}
+
+/// The first half of the dimensions of `angles`, as candle's `rope_thd` takes it.
+fn rope_angle(x: &Tensor, angles: &Tensor) -> Result<Tensor> {
+    let (b, t, _, d) = x.dims4()?;
+    let half = angles.narrow(D::Minus1, 0, d / 2)?.reshape((b, t, d / 2))?;
+    let half = if b == 1 { half.squeeze(0)? } else { half };
+    Ok(half.to_dtype(x.dtype())?.contiguous()?)
+}
+
 fn full(shape: &[usize], v: f64, dtype: DType, dev: &Device) -> Result<Tensor> {
     Ok((Tensor::ones(shape, DType::F64, dev)? * v)?.to_dtype(dtype)?)
 }
@@ -1271,6 +1286,16 @@ where
                 single(fallback(&x, &cos, &sin)?)
             }
         }
+        "_rope_angles" => {
+            // What `_fused_rope_neox_thd` makes of its cos and sin, once for
+            // all layers; the two as they are when it has to broadcast them.
+            let (x, cos, sin) = (c.t(0, "x")?, c.t(1, "cos")?, c.t(2, "sin")?);
+            if rope_angles_fit(&x, &cos, &sin)? {
+                vec![rope_angle(&x, &cos)?, rope_angle(&x, &sin)?]
+            } else {
+                vec![cos, sin]
+            }
+        }
         "_fused_rope_neox_thd" => {
             // Same rotation as `_fused_rope_neox`, but `x` stays in its
             // `[B, T, H, D]` layout (no permute round-trip): candle's fused
@@ -1280,13 +1305,11 @@ where
             let sin = c.t(2, "sin")?;
             let (b, t, _h, d) = x.dims4()?;
             let half = d / 2;
-            if d % 2 == 0 && one_row_per_token(&cos, b, t, d) && one_row_per_token(&sin, b, t, d) {
-                let prep = |cs: &Tensor| -> Result<Tensor> {
-                    let h = cs.narrow(D::Minus1, 0, half)?.reshape((b, t, half))?;
-                    let h = if b == 1 { h.squeeze(0)? } else { h };
-                    Ok(h.to_dtype(x.dtype())?.contiguous()?)
-                };
-                single(candle_nn::rotary_emb::rope_thd(&x.contiguous()?, &prep(&cos)?, &prep(&sin)?)?)
+            // Halves come from `_rope_angles`.
+            let ready = d % 2 == 0 && [&cos, &sin].iter().all(|a| a.dims() == [b, t, half] || (b == 1 && a.dims() == [t, half]));
+            if ready || rope_angles_fit(&x, &cos, &sin)? {
+                let (cos, sin) = if ready { (cos, sin) } else { (rope_angle(&x, &cos)?, rope_angle(&x, &sin)?) };
+                single(candle_nn::rotary_emb::rope_thd(&x.contiguous()?, &cos.to_dtype(x.dtype())?, &sin.to_dtype(x.dtype())?)?)
             } else {
                 // Exact formula with cos/sin moved to [B, T, 1, D].
                 let ct = cos.transpose(1, 2)?;
