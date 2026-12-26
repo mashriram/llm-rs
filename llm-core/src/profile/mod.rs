@@ -171,7 +171,7 @@ impl HardwareProfile {
                 total as f64 / 1024.0 / 1024.0,
                 free as f64 / 1024.0 / 1024.0
             );
-        } else if let Some(vk) = llm_kernel::VulkanContext::detect_adapter() {
+        } else if let Some(vk) = llm_kernel::VulkanContext::detect_adapter().filter(|vk| !vk.software) {
             backend = BackendChoice::Vulkan;
             info!("GPU: {} ({}, vendor 0x{:04x}) via Vulkan/WGSL", vk.name, vk.backend, vk.vendor);
         } else {

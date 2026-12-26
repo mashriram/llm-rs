@@ -1,5 +1,22 @@
 # Progress
 
+## Chats side by side, first steps on NPUs and Adreno, 2026-12-26
+
+- Page: each chat has its own answer in progress. Checked in a phone-sized browser with
+  eight chats, of which five write at once. Deleting the newest chat no longer makes
+  the first question of the next one fail with "Not saved".
+- Traced models on Metal: constants need no F64, empty tensors are not uploaded. CI now
+  passes 15 families there.
+- Vulkan: a software driver is no longer chosen by itself. On an integrated Radeon
+  780M, Qwen2.5-0.5B Q4_K_M reads a prompt at 964 tok/s against 502 on the CPU and writes at
+  43 against 53 (one run each).
+- `scripts/adreno.sh` sets up Mesa's Adreno driver in Debian or Ubuntu under Termux and
+  compares GPU and CPU. Dry-run in containers only; not yet run on a phone.
+- NPU, not in the program yet: the first-generation AMD NPU of a Ryzen 9 PRO 7940HS runs
+  a 512x512 multiply at 590 GFLOP/s in BF16 (its CPU: 1115) and 1196 in int8, without root.
+
+Next: the result from the phone, then OpenVINO.
+
 ## Traced models: coverage and speed, 2026-12-26
 
 - `scripts/aten_coverage.py` checks every decoder family transformers knows on a
