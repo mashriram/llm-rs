@@ -21,7 +21,10 @@ pub type SeqId = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HiddenAct {
     SiLU,
+    /// The tanh approximation.
     GeLU,
+    /// `x * Phi(x)`.
+    GeLUExact,
     ReLU2,
 }
 

@@ -424,6 +424,7 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
 pub fn read_content<R: std::io::Read + std::io::Seek>(
     r: &mut R,
 ) -> candle_core::Result<candle_core::quantized::gguf_file::Content> {
+    check_alignment(r)?;
     let mut c = candle_core::quantized::gguf_file::Content::read(r)?;
     if c.tensor_infos.values().all(|t| t.shape.rank() == 4) {
         for t in c.tensor_infos.values_mut() {
@@ -431,6 +432,74 @@ pub fn read_content<R: std::io::Read + std::io::Seek>(
         }
     }
     Ok(c)
+}
+
+/// Fails on a `general.alignment` candle would divide by zero with, or place
+/// the tensors out of the file. A header that cannot be followed is left for
+/// candle to report.
+fn check_alignment<R: std::io::Read + std::io::Seek>(r: &mut R) -> candle_core::Result<()> {
+    let start = r.stream_position()?;
+    let declared = declared_alignment(r).ok().flatten();
+    r.seek(std::io::SeekFrom::Start(start))?;
+    match declared {
+        Some(a) if !a.is_power_of_two() || a > 1 << 20 => {
+            candle_core::bail!("GGUF general.alignment is {a}: corrupt file (it is a power of two)")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn declared_alignment<R: std::io::Read + std::io::Seek>(r: &mut R) -> std::io::Result<Option<u64>> {
+    fn int<R: std::io::Read>(r: &mut R, bytes: usize) -> std::io::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b[..bytes])?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn skip<R: std::io::Seek>(r: &mut R, bytes: u64) -> std::io::Result<()> {
+        let bytes = i64::try_from(bytes).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        r.seek(std::io::SeekFrom::Current(bytes)).map(|_| ())
+    }
+    // Bytes of a value of fixed size.
+    let size = |kind: u32| match kind {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    };
+    skip(r, 16)?; // magic, version, tensor count
+    for _ in 0..int(r, 8)?.min(MAX_REASONABLE_COUNT) {
+        let len = int(r, 8)? as usize;
+        if len > 1 << 16 {
+            return Ok(None);
+        }
+        let mut key = vec![0; len];
+        r.read_exact(&mut key)?;
+        let kind = int(r, 4)? as u32;
+        match (size(kind), kind) {
+            (Some(n), 0..=5 | 10 | 11) if key == b"general.alignment" => return int(r, n).map(Some),
+            (Some(n), _) => skip(r, n as u64)?,
+            (None, GGUF_VALUE_TYPE_STRING) => {
+                let len = int(r, 8)?;
+                skip(r, len)?;
+            }
+            (None, GGUF_VALUE_TYPE_ARRAY) => {
+                let (item, len) = (int(r, 4)? as u32, int(r, 8)?);
+                match size(item) {
+                    Some(n) => skip(r, len.saturating_mul(n as u64))?,
+                    None if item == GGUF_VALUE_TYPE_STRING => {
+                        for _ in 0..len {
+                            let len = int(r, 8)?;
+                            skip(r, len)?;
+                        }
+                    }
+                    None => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 /// `dims` (outermost first) without its leading 1s, keeping at least one.
@@ -455,6 +524,20 @@ mod content_tests {
         gguf_file::write(&mut f, &[], &refs)?;
         f.set_position(0);
         Ok(read_content(&mut f)?.tensor_infos.into_iter().map(|(n, t)| (n, t.shape.dims().to_vec())).collect())
+    }
+
+    #[test]
+    fn a_bad_alignment_is_an_error() -> Result<()> {
+        let t = QTensor::quantize(&Tensor::zeros(8, DType::F32, &Device::Cpu)?, GgmlDType::F32)?;
+        for (align, ok) in [(0, false), (24, false), (32, true), (u32::MAX, false)] {
+            let mut f = std::io::Cursor::new(Vec::new());
+            let (words, align) = (gguf_file::Value::Array(vec![gguf_file::Value::String("a".into()); 3]), gguf_file::Value::U32(align));
+            let meta = [("general.name", &gguf_file::Value::String("x".into())), ("tokens", &words), ("general.alignment", &align)];
+            gguf_file::write(&mut f, &meta, &[("t", &t)])?;
+            f.set_position(0);
+            assert_eq!(read_content(&mut f).is_ok(), ok, "{align:?}");
+        }
+        Ok(())
     }
 
     #[test]

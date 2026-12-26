@@ -67,6 +67,9 @@ pub fn detect_bnb_4bit(config: &serde_json::Value) -> Option<BnbConfig> {
     let qc = config.get("quantization_config")?;
     let method = qc.get("quant_method").and_then(|v| v.as_str()).unwrap_or("");
     let load_in_4bit = qc.get("load_in_4bit").and_then(|v| v.as_bool()).unwrap_or(false);
+    if qc.get("load_in_8bit").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
     if !matches!(method.to_lowercase().as_str(), "bitsandbytes" | "bnb" | "bnb_4bit") && !load_in_4bit {
         return None;
     }

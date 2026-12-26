@@ -479,7 +479,7 @@ fn fuse_causal_lm_with_head_dim(
     };
 
     for (idx, op) in orig_ops.iter().enumerate() {
-        if let Operator::Aten { target, args, outputs, .. } = op {
+        if let Operator::Aten { target, args, kwargs, outputs } = op {
             // 0. Fold trailing `aten.view.default(mm_out, [1, SYM_SEQ_LEN, N])` after a
             //    3D-unwrapped MatMul into zero-cost `aten.alias.default` (and if output is
             //    `"logits"`, rename the MatMul output directly so prefill last-token slicing fires).
@@ -612,7 +612,10 @@ fn fuse_causal_lm_with_head_dim(
                 if let Some(AtenArg::Act(x)) = args.first() {
                     fused_ops.push(Operator::Activation {
                         input: x.clone(),
-                        act: HiddenAct::GeLU,
+                        act: match kwargs.get("approximate") {
+                            Some(AtenArg::Str(a)) if a == "tanh" => HiddenAct::GeLU,
+                            _ => HiddenAct::GeLUExact,
+                        },
                         output: outputs[0].clone(),
                     });
                     stats.gelu_fused += 1;

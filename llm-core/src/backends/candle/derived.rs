@@ -51,6 +51,33 @@ impl CandleBackend {
         Ok(mask)
     }
 
+    /// Builds the rotations of a model that stretches its context: `full` for
+    /// layers that attend to everything, `sliding` for the others.
+    pub(super) fn set_rope_scaling(&mut self, meta: &mut ModelMeta, full: Option<&RopeScaling>, sliding: Option<&RopeScaling>) -> Result<()> {
+        self.rope_tables.clear();
+        self.inv_freq_cache.lock().clear();
+        let slides = (0..meta.n_layers).any(|l| meta.is_swa_layer(l));
+        // The runtime tells rotations apart by their base.
+        if slides && full != sliding && meta.rope_theta_swa.is_none_or(|t| t == meta.rope_theta) {
+            meta.rope_theta_swa = Some(meta.rope_theta.next_up());
+        }
+        for l in 0..meta.n_layers {
+            let Some(s) = (if meta.is_swa_layer(l) { sliding } else { full }) else { continue };
+            let head_dim = meta.get_head_dim(l);
+            let dims = self.rope_dim.filter(|&d| d > 0 && d < head_dim).unwrap_or(head_dim);
+            let theta = meta.get_rope_theta(l);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.rope_tables.entry((dims, theta.to_bits())) {
+                e.insert(s.table(dims, theta)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Factor on the cos and sin of `key`'s rotation.
+    pub(super) fn rope_amplitude(&self, key: &(usize, u32)) -> Option<f64> {
+        self.rope_tables.get(key).map(|t| f64::from(t.scale)).filter(|s| *s != 1.0)
+    }
+
     pub(super) fn get_inv_freq(&self, head_dim: usize, rope_theta: f32, device: &Device) -> Result<Tensor> {
         // `rope_theta == 0.0` is this codebase's "no RoPE on this layer"
         // convention (see `apply_rope`/`apply_rope_q`'s own early return) -
@@ -64,6 +91,11 @@ impl CandleBackend {
             return Ok(cached.clone());
         }
         let half_dim = head_dim / 2;
+        if let Some(t) = self.rope_tables.get(&key) {
+            let t = Tensor::new(&t.inv_freq[..], device)?.reshape((1, half_dim))?;
+            self.inv_freq_cache.lock().insert(key, t.clone());
+            return Ok(t);
+        }
         let mut inv_freq = crate::backends::attention::build_inv_freq(half_dim, head_dim, rope_theta, device)?;
         // Apply standard GGUF per-dimension RoPE frequency divisors (`rope_freqs.weight`,
         // used by Gemma-4 proportional RoPE, Llama-3/YaRN, LongRoPE, etc.) whenever the

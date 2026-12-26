@@ -98,7 +98,7 @@ pub fn resolve_eos_token_ids(backend: &dyn LlmBackend, tokenizer: &LlmTokenizer)
              --max-new-tokens and known chat-template stop strings only"
         );
     }
-    for tok in &["<|im_end|>", "<end_of_turn>", "<turn|>"] {
+    for tok in llm_core::types::END_TOKENS {
         if let Some(id) = tokenizer.token_to_id(tok) {
             ids.push(id);
         }

@@ -281,7 +281,7 @@ impl ModelMeta {
 
     pub fn get_head_dim(&self, l_idx: usize) -> usize {
         if self.is_swa_layer(l_idx) {
-            self.key_length_swa.unwrap_or(256)
+            self.key_length_swa.or(self.key_length).unwrap_or(self.head_dim)
         } else {
             self.key_length.unwrap_or(self.head_dim)
         }
@@ -289,7 +289,7 @@ impl ModelMeta {
 
     pub fn get_rope_theta(&self, l_idx: usize) -> f32 {
         if self.is_swa_layer(l_idx) {
-            self.rope_theta_swa.unwrap_or(10000.0)
+            self.rope_theta_swa.unwrap_or(self.rope_theta)
         } else {
             self.rope_theta
         }
@@ -304,6 +304,12 @@ impl ModelMeta {
     }
 }
 
+
+/// Tokens that end a turn or a text in one chat format or another. A model
+/// whose vocabulary has one stops there, whether its files say so or not.
+pub const END_TOKENS: &[&str] = &[
+    "<|im_end|>", "<end_of_turn>", "<turn|>", "<|eot_id|>", "<|eom_id|>", "<|end|>", "<|end_of_text|>", "<|endoftext|>", "</s>",
+];
 
 /// Weight quantization format. Maps to MLC-LLM's dtype strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

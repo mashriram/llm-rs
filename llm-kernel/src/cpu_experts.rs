@@ -20,6 +20,7 @@ pub enum Act {
     Silu,
     /// tanh-approximated GELU.
     Gelu,
+    GeluExact,
     Relu2,
 }
 
@@ -31,6 +32,10 @@ fn gate(act: Act, g: &mut [f32], u: &[f32]) {
             let x = *g;
             *g = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044_715 * x * x * x)).tanh()) * u
         }),
+        Act::GeluExact => g
+            .iter_mut()
+            .zip(u)
+            .for_each(|(g, u)| *g *= (0.5 * (1.0 + candle_core::cpu::erf::erf_f64(f64::from(*g) * std::f64::consts::FRAC_1_SQRT_2))) as f32 * u),
         Act::Relu2 => g.iter_mut().zip(u).for_each(|(g, u)| *g = g.max(0.0) * g.max(0.0) * u),
     }
 }
@@ -227,6 +232,7 @@ mod tests {
             for (act, f) in [
                 (Act::Silu, (|t| candle_nn::ops::silu(t)) as fn(&Tensor) -> candle_core::Result<Tensor>),
                 (Act::Gelu, |t| t.gelu()),
+                (Act::GeluExact, |t| t.gelu_erf()),
                 (Act::Relu2, |t| t.relu()?.sqr()),
             ] {
                 let mut want = vec![vec![0f32; h]; tokens];

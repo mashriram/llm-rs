@@ -19,6 +19,7 @@ impl CandleBackend {
                 let out = match act {
                     HiddenAct::SiLU => candle_nn::ops::silu(&in_t)?,
                     HiddenAct::GeLU => in_t.gelu()?,
+                    HiddenAct::GeLUExact => in_t.gelu_erf()?,
                     HiddenAct::ReLU2 => in_t.relu()?.sqr()?,
                 };
                 ctx.insert(output.clone(), out);
@@ -67,6 +68,11 @@ impl CandleBackend {
                 let g = ctx.get(gate)?;
                 let u = ctx.get(up)?;
                 let a = match act {
+                    // Not fused (`graph/fuse.rs`): there is no kernel for it.
+                    HiddenAct::GeLUExact => {
+                        ctx.insert(output.clone(), (g.gelu_erf()? * u)?);
+                        return Ok(());
+                    }
                     HiddenAct::SiLU => llm_kernel::fused_elementwise::GateAct::Silu,
                     HiddenAct::GeLU => llm_kernel::fused_elementwise::GateAct::GeluTanh,
                     HiddenAct::ReLU2 => llm_kernel::fused_elementwise::GateAct::Relu2,

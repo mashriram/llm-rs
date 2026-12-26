@@ -47,6 +47,7 @@ fn apply_act(t: &Tensor, act: HiddenAct) -> Result<Tensor> {
     match act {
         HiddenAct::SiLU => Ok(candle_nn::ops::silu(t)?),
         HiddenAct::GeLU => Ok(t.gelu()?),
+        HiddenAct::GeLUExact => Ok(t.gelu_erf()?),
         HiddenAct::ReLU2 => Ok(t.relu()?.sqr()?),
     }
 }
@@ -593,6 +594,7 @@ fn run_host_layer(
     let act = match act {
         HiddenAct::SiLU => Act::Silu,
         HiddenAct::GeLU => Act::Gelu,
+        HiddenAct::GeLUExact => Act::GeluExact,
         HiddenAct::ReLU2 => Act::Relu2,
     };
     let xs = x.flatten_all()?.to_vec1::<f32>()?;
@@ -627,6 +629,7 @@ pub fn run_moe<FProj>(
     router_weight: &str,
     experts: &[MoeExpertWeights],
     shared_expert: Option<&MoeExpertWeights>,
+    shared_expert_gate: Option<&str>,
     top_k: usize,
     norm_topk_prob: bool,
     act: HiddenAct,
@@ -659,9 +662,13 @@ where
         let gate = run_proj(x, &sh.gate_proj)?;
         let up = run_proj(x, &sh.up_proj)?;
         let inter = (apply_act(&gate, act)? * up)?;
-        let down = run_proj(&inter, &sh.down_proj)?
+        let mut down = run_proj(&inter, &sh.down_proj)?
             .reshape((total_tokens, hidden))?
             .to_dtype(DType::F32)?;
+        if let Some(g) = shared_expert_gate {
+            let g = run_proj(x, g)?.reshape((total_tokens, 1))?.to_dtype(DType::F32)?;
+            down = down.broadcast_mul(&candle_nn::ops::sigmoid(&g)?)?;
+        }
         acc = (acc + down)?;
     }
 
@@ -875,7 +882,7 @@ mod tests {
             MoeExpertWeights { gate_proj: "e3.gate".into(), up_proj: "e3.up".into(), down_proj: "e3.down".into() },
         ];
         let called: RefCell<Vec<String>> = RefCell::new(Vec::new());
-        let out = run_moe(&x, "router", &experts, None, 1, true, HiddenAct::SiLU, |inp, name| {
+        let out = run_moe(&x, "router", &experts, None, None, 1, true, HiddenAct::SiLU, |inp, name| {
             called.borrow_mut().push(name.to_string());
             let w = weights.get(name).unwrap();
             let (b, m, k) = inp.dims3()?;

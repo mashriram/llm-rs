@@ -3,7 +3,7 @@
 //! selected them.
 
 use super::*;
-use crate::adapter::{Adapter, AdapterId, AdapterMix};
+use crate::adapter::{Adapter, AdapterId, AdapterMix, RowOrder};
 use candle_core::D;
 use std::sync::Arc;
 
@@ -277,6 +277,16 @@ impl CandleBackend {
             println!("  [adapter] {name}: saved base-layer copy has the model's shape; using the model's own weights");
         }
         let vera = adapter.method == "VERA";
+        // GGUF files of some architectures order the rows of Q and K their own
+        // way, and an adapter has the order of the model it was made for.
+        let gguf_order = |reorders: bool| if reorders { RowOrder::Gguf } else { RowOrder::HuggingFace };
+        let base_order = gguf_order(self.weights_from_gguf && self.arch.is_some_and(Arch::gguf_reorders_qk));
+        let adapter_order = match &adapter.gguf_arch {
+            Some(name) => gguf_order(Arch::of_gguf(name)?.gguf_reorders_qk()),
+            None => RowOrder::HuggingFace,
+        };
+        let meta = self.meta.as_ref().ok_or_else(|| anyhow!("adapter: load the model first"))?;
+        let heads = self.tp_plan.as_ref().map_or((meta.n_heads, meta.n_kv_heads), |p| (p.n_heads, p.n_kv_heads));
         let plan = self.tp_plan.as_ref();
         let mut linear = HashMap::new();
         // Sorted, so tensor-parallel ranks issue their load-time collectives
@@ -290,6 +300,25 @@ impl CandleBackend {
                 .all_reduce_sum(buf)
         };
         for (name, mut la) in layers {
+            // Fused layers have other names in GGUF files.
+            let name = [("self_attn.qkv_proj.", "attn_qkv."), ("mlp.gate_up_proj.", "mlp.up_proj.")]
+                .into_iter()
+                .flat_map(|(a, b)| [(a, b), (b, a)])
+                .map(|(a, b)| name.replace(a, b))
+                .find(|n| !linear_weights.contains(name.as_str()) && linear_weights.contains(n.as_str()))
+                .unwrap_or(name);
+            if adapter_order != base_order {
+                let n = if name.ends_with(".q_proj.weight") {
+                    Some(heads.0)
+                } else if name.ends_with(".k_proj.weight") {
+                    Some(heads.1)
+                } else {
+                    None
+                };
+                if let Some(n) = n {
+                    la.reorder_rows(n, base_order).with_context(|| name.clone())?;
+                }
+            }
             if !linear_weights.contains(name.as_str()) {
                 return Err(anyhow!(
                     "adapter targets {name}, which is not a linear layer of this model (fused or renamed layers \
@@ -428,7 +457,7 @@ impl CandleBackend {
         }
         let n = linear.len() + embed.len();
         let method = adapter.method.clone();
-        let adapter = Adapter { method: adapter.method, linear, embed, base_copies: HashMap::new() };
+        let adapter = Adapter { method: adapter.method, linear, embed, ..Default::default() };
         self.adapters.write().insert(id, Arc::new(adapter));
         println!("  [adapter] {id}: {method} on {n} layer(s) from {}", path.display());
         Ok(())

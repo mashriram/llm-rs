@@ -195,6 +195,9 @@ pub enum Operator {
         #[serde(default)]
         packed_experts: Option<crate::backends::moe::PackedMoeExperts>,
         shared_expert: Option<crate::backends::moe::MoeExpertWeights>,
+        /// Scales the shared expert's output by its sigmoid.
+        #[serde(default)]
+        shared_expert_gate: Option<String>,
         top_k: usize,
         norm_topk_prob: bool,
         act: HiddenAct,

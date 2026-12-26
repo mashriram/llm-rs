@@ -28,7 +28,14 @@ pub(super) enum Format {
     Micro(MicroscalingFormat),
 }
 
-const PACKED: &[&str] = &[".weight_packed", ".weight_scale", ".weight_zero_point", ".weight_shape"];
+const PACKED: &[&str] = &[".weight_packed", ".weight_scale", ".weight_zero_point", ".weight_shape", ".weight_g_idx"];
+
+/// Microscaling codes are `weight` in ModelOpt's files and `weight_packed` in
+/// those of compressed-tensors.
+fn micro_weight(m: &SafetensorsMap, base: &str) -> String {
+    let packed = format!("{base}.weight_packed");
+    if m.contains(&packed) { packed } else { format!("{base}.weight") }
+}
 
 impl Format {
     pub fn label(&self) -> String {
@@ -74,9 +81,10 @@ impl Format {
                 (has(b, ".weight") && has(b, ".weight.absmax")).then_some(b)
             }
             Self::Micro(f) => {
-                let b = [".weight_scale_2", ".weight_scale", ".weight"].iter().find_map(|s| name.strip_suffix(s))?;
-                let w = format!("{b}.weight");
-                let ternary = matches!(f, MicroscalingFormat::Ternary)
+                let parts = [".weight_scale_2", ".weight_global_scale", ".weight_scale", ".weight_packed", ".weight"];
+                let b = parts.iter().find_map(|s| name.strip_suffix(s))?;
+                let w = micro_weight(m, b);
+                let ternary = matches!(f, MicroscalingFormat::Ternary { .. })
                     && m.dtype(&w) == Some(Dtype::U8)
                     && m.shape(&w).is_some_and(|s| s.len() == 2);
                 (m.contains(&w) && (ternary || has(b, ".weight_scale"))).then_some(b)
@@ -105,6 +113,9 @@ impl Format {
     pub fn codes(&self, m: &SafetensorsMap, base: &str) -> Result<Option<GroupCodes>> {
         let t = |s: &str| m.tensor(&format!("{base}{s}"));
         let opt = |s: &str| m.get(&format!("{base}{s}"));
+        if matches!(self, Self::Packed { .. }) && m.contains(&format!("{base}.weight_g_idx")) {
+            anyhow::bail!("{base}: groups of reordered inputs (actorder \"group\") are not supported");
+        }
         match self {
             Self::Awq { group } => awq::awq_group_codes(&t(".qweight")?, &t(".qzeros")?, &t(".scales")?, *group).map(Some),
             Self::Gptq { group, zero } => {
@@ -197,14 +208,22 @@ impl Format {
                 )
             }
             Self::Micro(f) => {
-                let w = t(".weight")?;
+                let w = m.tensor(&micro_weight(m, base))?;
                 match f {
                     MicroscalingFormat::NvFp4 { block_size } => {
-                        ms::dequantize_nvfp4_linear(&w, &t(".weight_scale")?, opt(".weight_scale_2")?.as_ref(), *block_size, cpu)
+                        // One scale for the whole layer: ModelOpt stores its
+                        // inverse, which compressed-tensors divides by.
+                        let whole = match opt(".weight_global_scale")? {
+                            Some(s) => Some(s.to_dtype(DType::F32)?.recip()?),
+                            None => opt(".weight_scale_2")?,
+                        };
+                        ms::dequantize_nvfp4_linear(&w, &t(".weight_scale")?, whole.as_ref(), *block_size, cpu)
                     }
                     MicroscalingFormat::MxFp4 { block_size } => ms::dequantize_mxfp4_linear(&w, &t(".weight_scale")?, *block_size, cpu),
                     MicroscalingFormat::MxFp8 { block_size } => ms::dequantize_mxfp8_linear(&w, &t(".weight_scale")?, *block_size, cpu),
-                    MicroscalingFormat::Ternary => ms::dequantize_ternary_linear(&w, opt(".weight_scale")?.as_ref(), cpu),
+                    MicroscalingFormat::Ternary { divided } => {
+                        ms::dequantize_ternary_linear(&w, opt(".weight_scale")?.as_ref(), *divided, cpu)
+                    }
                 }
             }
         }
@@ -215,6 +234,27 @@ impl Format {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A layer packed by the compressed-tensors library, whose scale for the
+    /// whole layer divides.
+    #[test]
+    fn nvfp4_of_compressed_tensors() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("llm_nvfp4_{}.safetensors", std::process::id()));
+        let (whole, scale) = (8f32.to_le_bytes(), [0x40u8]);
+        let tensors = HashMap::from([
+            ("a.weight_packed", safetensors::tensor::TensorView::new(Dtype::U8, vec![1, 8], &[16, 50, 84, 118, 169, 203, 237, 15])?),
+            ("a.weight_scale", safetensors::tensor::TensorView::new(Dtype::F8_E4M3, vec![1, 1], &scale)?),
+            ("a.weight_global_scale", safetensors::tensor::TensorView::new(Dtype::F32, vec![1], &whole)?),
+        ]);
+        std::fs::write(&path, safetensors::serialize(tensors, None)?)?;
+        let map = SafetensorsMap::open(&[path.clone()], |_| true)?;
+        let format = Format::Micro(MicroscalingFormat::NvFp4 { block_size: 16 });
+        assert_eq!(format.split(&map), (vec!["a".to_string()], vec![]));
+        let got = format.dense(&map, "a")?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(got, [0.0, 0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, -0.125, -0.25, -0.375, -0.5, -0.75, -1.0, -1.5, 0.0]);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
 
     /// Quantizing a few rows at a time gives what quantizing the whole
     /// expanded weight gives.

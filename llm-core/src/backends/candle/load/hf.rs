@@ -10,11 +10,61 @@ use crate::loader::gguf_map::{load_threads, map_in_order, HostTable};
 use crate::loader::st_map::SafetensorsMap;
 use candle_core::quantized::QTensor;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use llm_kernel::group_q4::{GroupQ4, PackedCodes};
 
 const WORD_TABLE: &str = "model.embed_tokens.weight";
 /// The output layer's name in the graph of a model with tied embeddings.
 const TIED_HEAD: &str = "lm_head.weight";
+
+/// The checkpoint's weight files: those its index lists, else every one in the
+/// directory. Fails when one is missing or a tensor would come from two.
+fn weight_files(path: &Path) -> Result<Vec<PathBuf>> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let index = path.join("model.safetensors.index.json");
+    if index.is_file() {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&index)?)
+            .with_context(|| format!("{} is not valid JSON", index.display()))?;
+        let names = v.get("weight_map").and_then(|m| m.as_object()).ok_or_else(|| anyhow!("{} has no weight_map", index.display()))?;
+        let files: std::collections::BTreeSet<&str> = names.values().filter_map(|f| f.as_str()).collect();
+        let missing: Vec<&str> = files.iter().copied().filter(|f| !path.join(f).is_file()).collect();
+        if !missing.is_empty() {
+            bail!("{} of {} weight files are missing in {}: {}", missing.len(), files.len(), path.display(), missing.join(", "));
+        }
+        if !files.is_empty() {
+            return Ok(files.into_iter().map(|f| path.join(f)).collect());
+        }
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).with_context(|| format!("cannot read {}", path.display()))? {
+        let p = entry?.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // Not weights of the decoder: draft heads, the constants of traced
+        // graphs, Mistral's own copy of the model, LoRA adapters.
+        let other = name.contains("_mtp.")
+            || name.starts_with("mtp.")
+            || name.contains(".ir.")
+            || name.starts_with("consolidated")
+            || name.starts_with("adapter_");
+        if name.ends_with(".safetensors") && !other {
+            files.push(p);
+        }
+    }
+    if files.is_empty() {
+        bail!("No safetensors files found in {path:?}");
+    }
+    files.sort();
+    // Named `model-00001-of-00004.safetensors`, but without an index.
+    for f in &files {
+        let of = f.file_stem().and_then(|n| n.to_str()).and_then(|n| n.rsplit_once("-of-")).and_then(|(_, n)| n.parse::<usize>().ok());
+        if let Some(n) = of.filter(|&n| n != files.len()) {
+            bail!("{} holds {} of the checkpoint's {n} weight files", path.display(), files.len());
+        }
+    }
+    Ok(files)
+}
 
 impl CandleBackend {
     /// Model metadata and tensors from the HF model directory (or file) at `path`.
@@ -84,7 +134,7 @@ impl CandleBackend {
                     // above - see that comment).
                     ids.extend(find_eos_in_hf_tokenizer_files(
                         model_dir,
-                        &["<|im_end|>", "<end_of_turn>", "<turn|>", "<|endoftext|>", "</s>"],
+                        crate::types::END_TOKENS,
                     ));
                     // Order-preserving dedup (NOT sort+dedup): `eos_token_id()`'s
                     // single-value getter takes `.first()`, which must stay the
@@ -105,34 +155,7 @@ impl CandleBackend {
                 }
                 self.eos_token_ids = eos_token_ids;
 
-                let mut sf_files = Vec::new();
-                if path.is_file() {
-                    sf_files.push(path.to_path_buf());
-                } else if let Ok(entries) = std::fs::read_dir(path) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
-                            // Skip auxiliary Multi-Token Prediction (MTP) draft-head shards
-                            // (e.g. Qwen 3.5's `model_mtp.safetensors`) which are not part of
-                            // the main decoder graph.
-                            let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                            if fname.contains("_mtp.") || fname.starts_with("mtp.") {
-                                continue;
-                            }
-                            // Graph-IR sidecars (`graph.ir.constants.safetensors`,
-                            // `vision.ir.safetensors`, ...) are loaded by the IR
-                            // loader / media encoders, not as checkpoint weights.
-                            if fname.contains(".ir.") {
-                                continue;
-                            }
-                            sf_files.push(p);
-                        }
-                    }
-                }
-                sf_files.sort();
-                if sf_files.is_empty() {
-                    return Err(anyhow!("No safetensors files found in {:?}", path));
-                }
+                let sf_files = weight_files(path)?;
 
                 // Detect AWQ/GPTQ pre-quantization from config.json (bitsandbytes
                 // is rejected earlier in `parse_config`; awq/gptq are allowed
@@ -140,9 +163,7 @@ impl CandleBackend {
                 // threading a new field through `ModelMeta` (which has ~9
                 // construction sites across the codebase) to keep this change's
                 // blast radius small.
-                let config_value: Option<serde_json::Value> = std::fs::read_to_string(&config_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+                let config_value: Option<serde_json::Value> = Some(serde_json::from_str(&std::fs::read_to_string(&config_path)?)?);
                 let packed_quant: Option<(String, usize)> = config_value.as_ref().and_then(|v| {
                     let qc = v.get("quantization_config")?;
                     let method = qc.get("quant_method")?.as_str()?.to_lowercase();
@@ -181,8 +202,19 @@ impl CandleBackend {
                     None
                 };
 
-                let ct_quant: Option<crate::loader::compressed_tensors::CompressedTensorsFormat> =
+                // Before compressed-tensors, which writes NVFP4 as one of its formats.
+                let ms_quant: Option<crate::loader::microscaling::MicroscalingFormat> =
                     if packed_quant.is_none() && mlx_quant.is_none() {
+                        match &config_value {
+                            Some(v) => crate::loader::microscaling::detect_microscaling_quant(v)?,
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                let ct_quant: Option<crate::loader::compressed_tensors::CompressedTensorsFormat> =
+                    if packed_quant.is_none() && mlx_quant.is_none() && ms_quant.is_none() {
                         match &config_value {
                             Some(v) => crate::loader::compressed_tensors::detect_compressed_tensors(v)?,
                             None => None,
@@ -192,18 +224,20 @@ impl CandleBackend {
                     };
 
                 let bnb_quant: Option<crate::loader::bnb::BnbConfig> =
-                    if packed_quant.is_none() && mlx_quant.is_none() && ct_quant.is_none() {
+                    if packed_quant.is_none() && mlx_quant.is_none() && ct_quant.is_none() && ms_quant.is_none() {
                         config_value.as_ref().and_then(crate::loader::bnb::detect_bnb_4bit)
                     } else {
                         None
                     };
 
-                let ms_quant: Option<crate::loader::microscaling::MicroscalingFormat> =
-                    if packed_quant.is_none() && mlx_quant.is_none() && ct_quant.is_none() && bnb_quant.is_none() {
-                        config_value.as_ref().and_then(crate::loader::microscaling::detect_microscaling_quant)
-                    } else {
-                        None
-                    };
+                // Weights in a scheme nobody decodes would be read as plain ones.
+                if let Some(q) = config_value.as_ref().and_then(|v| v.get("quantization_config").or_else(|| v.get("compression_config"))) {
+                    let known = packed_quant.is_some() || mlx_quant.is_some() || ct_quant.is_some() || bnb_quant.is_some() || ms_quant.is_some();
+                    if !known && q.as_object().is_some_and(|q| !q.is_empty()) {
+                        let method = q.get("quant_method").and_then(|m| m.as_str()).unwrap_or("unnamed");
+                        bail!("quantization method {method:?} in config.json is not supported");
+                    }
+                }
 
                 // Read partial RoPE dimension from HF config.json if declared.
                 if let Some(ref cv) = config_value {
@@ -226,11 +260,11 @@ impl CandleBackend {
                         // (pass through). Expressed as GGUF-style divisors so the
                         // one existing `rope_freqs` path applies it - only to layers
                         // whose half_dim matches (sliding layers keep default RoPE).
-                        let hd = tc.get("global_head_dim").or_else(|| tc.get("head_dim"))
-                            .and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(meta.head_dim);
+                        let hd = meta.key_length.unwrap_or(meta.head_dim);
                         let factor = full.and_then(|f| f.get("partial_rotary_factor")).and_then(|v| v.as_f64()).unwrap_or(1.0);
                         let angles = ((factor * hd as f64) as usize) / 2;
-                        let divisors: Vec<f32> = (0..hd / 2).map(|i| if i < angles { 1.0 } else { 1e30 }).collect();
+                        let stretch = full.and_then(|f| f.get("factor")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                        let divisors: Vec<f32> = (0..hd / 2).map(|i| if i < angles { stretch } else { 1e30 }).collect();
                         *config_rope_freqs = Some(Tensor::from_vec(divisors, hd / 2, &Device::Cpu)?);
                     } else {
                         let prf = tc.get("partial_rotary_factor")
@@ -244,27 +278,25 @@ impl CandleBackend {
                     }
                 }
 
-                let will_use_aten_ir = model_dir.join("graph.ir.json").exists()
+                // Text model only: multimodal towers are loaded by their own
+                // encoders, and multi-token-prediction heads are not run.
+                let open = |traced: bool| -> Result<SafetensorsMap> {
+                    let mut map = SafetensorsMap::open(&sf_files, |n| {
+                        !crate::loader::safetensors::is_media_tower_tensor(n) && (traced || !n.starts_with("mtp."))
+                    })?;
+                    if !traced {
+                        // Multimodal checkpoints nest the text decoder one level
+                        // down, in one of two places.
+                        map.replace_prefix("model.language_model.", "model.");
+                        map.replace_prefix("language_model.", "");
+                    }
+                    Ok(map)
+                };
+                let mut will_use_aten_ir = model_dir.join(crate::graph::GRAPH_IR_FILENAME).exists()
                     || matches!(
                         std::env::var("LLM_USE_ATEN_IR").as_deref(),
                         Ok("1") | Ok("true") | Ok("yes")
                     );
-                // Text model only: multimodal towers are loaded by their own
-                // encoders, and multi-token-prediction heads are not run.
-                let mut map = SafetensorsMap::open(&sf_files, |n| {
-                    !crate::loader::safetensors::is_media_tower_tensor(n) && (will_use_aten_ir || !n.starts_with("mtp."))
-                })?;
-                if !will_use_aten_ir {
-                    // Multimodal checkpoints nest the text decoder one level
-                    // down, in one of two places.
-                    map.replace_prefix("model.language_model.", "model.");
-                    map.replace_prefix("language_model.", "");
-                }
-
-                // Tensor parallel: decide this rank's weight split from the
-                // checkpoint's tensor roles before anything is placed.
-                self.tp_plan = self.make_tp_plan(map.names().cloned().collect(), meta.n_heads, meta.n_kv_heads)?;
-
                 let format = if let Some((method, group)) = packed_quant {
                     Some(if method == "awq" {
                         Format::Awq { group }
@@ -287,6 +319,31 @@ impl CandleBackend {
                 } else {
                     ms_quant.map(Format::Micro)
                 };
+                let mut map = open(will_use_aten_ir)?;
+                if !will_use_aten_ir {
+                    if let Err(e) = self.check_native(config_value.as_ref(), &mut meta, &map, format.as_ref()) {
+                        // Its own code knows how it computes: trace that.
+                        let never = matches!(std::env::var("LLM_USE_ATEN_IR").as_deref(), Ok("0") | Ok("false") | Ok("no"));
+                        if path.is_file() || self.tp.is_some() || never {
+                            return Err(e);
+                        }
+                        println!("  [aten-ir] {e:#}; tracing the model's own code instead");
+                        super::graph::export_aten_ir(model_dir)
+                            .with_context(|| format!("{e:#}. It would need a graph traced from its own code, which failed too"))?;
+                        will_use_aten_ir = true;
+                        map = open(true)?;
+                    }
+                }
+                if will_use_aten_ir {
+                    self.arch = None;
+                    self.attn_softcap = None;
+                    self.rope_tables.clear();
+                }
+
+                // Tensor parallel: decide this rank's weight split from the
+                // checkpoint's tensor roles before anything is placed.
+                self.tp_plan = self.make_tp_plan(map.names().cloned().collect(), meta.n_heads, meta.n_kv_heads)?;
+
                 let (layers, mut plain) = match &format {
                     Some(f) => f.split(&map),
                     None => (Vec::new(), map.names().cloned().collect()),
@@ -333,7 +390,7 @@ impl CandleBackend {
                 // with mean ~0.35) are strictly non-negative, whereas zero-centered
                 // `(w - 1)` weights have mean < 0.5 AND negative entries (< -0.05) in
                 // layer 0 or final norm. Excludes `linear_attn.norm` (always 1-centered).
-                self.use_neox_rope = true;
+                self.use_neox_rope = self.arch.is_none_or(|a| a.hf_rope != RopeOrder::Interleaved);
                 // Norm convention from the checkpoint's DECLARED model type, using
                 // a list generated from HF transformers' own modeling code
                 // (scripts/gen_norm_conventions.py): those RMSNorms compute
@@ -393,6 +450,46 @@ impl CandleBackend {
                 meta
         };
         Ok(meta)
+    }
+
+    /// Whether the native graph computes what this checkpoint's own code does:
+    /// a known architecture whose tensors are all there and all used. Sets the
+    /// parts of that math the metadata has no field for.
+    fn check_native(
+        &mut self,
+        config: Option<&serde_json::Value>,
+        meta: &mut ModelMeta,
+        map: &SafetensorsMap,
+        format: Option<&Format>,
+    ) -> Result<()> {
+        let config = config.ok_or_else(|| anyhow!("no config.json"))?;
+        let arch = Arch::of_config(config)?;
+        crate::model::arch::check_settings(config)?;
+        let (layers, plain) = match format {
+            Some(f) => f.split(map),
+            None => (Vec::new(), map.names().cloned().collect()),
+        };
+        let names: Vec<String> = layers.iter().map(|b| format!("{b}.weight")).chain(plain).collect();
+        scan_tensors(&names)?.check_complete(meta)?;
+
+        let text = config.get("text_config").unwrap_or(config);
+        let get = |key: &str| text.get(key).or_else(|| config.get(key)).filter(|v| !v.is_null());
+        self.arch = Some(arch);
+        self.attn_softcap = get("attn_logit_softcapping").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let rope = |params: Option<&serde_json::Value>| match params {
+            Some(p) => RopeScaling::from_config(p, text, meta.max_seq_len),
+            None => Ok(None),
+        };
+        let params = get("rope_scaling").or_else(|| get("rope_parameters"));
+        let (full, sliding) = match params.map(|p| (p.get("full_attention"), p.get("sliding_attention"))) {
+            Some((None, None)) | None => {
+                let all = rope(params)?;
+                let sliding = if arch.sliding_unscaled { None } else { all.clone() };
+                (all, sliding)
+            }
+            Some((full, sliding)) => (rope(full)?, rope(sliding)?),
+        };
+        self.set_rope_scaling(meta, full.as_ref(), sliding.as_ref())
     }
 
     /// Loads the layers of a pre-quantized checkpoint a few at a time: decoded

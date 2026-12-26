@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use super::ops::{ComputeGraph, Operator};
+use crate::types::HiddenAct;
 
 /// Values the runtime reads by name rather than through an op input: the
 /// final logits, and the per-layer output gate PagedAttention applies.
@@ -44,7 +45,7 @@ pub fn fuse_elementwise(graph: &mut ComputeGraph) -> usize {
             continue;
         }
         match &ops[i] {
-            Operator::Activation { input, output, act } if consumers.get(output) == Some(&1) => {
+            Operator::Activation { input, output, act } if *act != HiddenAct::GeLUExact && consumers.get(output) == Some(&1) => {
                 let found = ops.iter().enumerate().skip(i + 1).find_map(|(j, op)| match op {
                     Operator::Mul { lhs, rhs, output: out } if lhs == output || rhs == output => {
                         let up = if lhs == output { rhs.clone() } else { lhs.clone() };
