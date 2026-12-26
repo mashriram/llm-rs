@@ -816,8 +816,9 @@ mod imp {
 
     #[derive(Default)]
     pub(crate) struct SegmentGraphCache {
-        /// Shared step GPU buffers per `(batch_size, max_blocks_cap)` — uploaded ONCE per decode step.
-        step_bufs: HashMap<(usize, usize), StepGpuBuffers>,
+        /// Shared step GPU buffers per `(batch_size, max_blocks_cap)` — uploaded ONCE per decode step
+        /// — and when that step shape last ran, for LRU eviction.
+        step_bufs: HashMap<(usize, usize), (StepGpuBuffers, u64)>,
         /// Captured segment graphs keyed by `(seg_idx, batch_size, max_blocks_cap)`.
         entries: HashMap<(usize, usize, usize), CapturedSegmentGraph>,
         seen_counts: HashMap<(usize, usize), u32>,
@@ -826,7 +827,7 @@ mod imp {
 
     impl Drop for SegmentGraphCache {
         fn drop(&mut self) {
-            if let Some(first) = self.step_bufs.values().next() {
+            if let Some((first, _)) = self.step_bufs.values().next() {
                 if let Device::Cuda(cd) = first.input_ids.device() {
                     let _ = cd.cuda_stream().synchronize();
                 }
@@ -839,6 +840,11 @@ mod imp {
     impl SegmentGraphCache {
         pub(crate) fn is_disabled(&self) -> bool {
             self.disabled_reason.is_some()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn step_shapes(&self) -> Vec<(usize, usize)> {
+            self.step_bufs.keys().copied().collect()
         }
 
         pub(crate) fn disable(&mut self, reason: String) {
@@ -889,19 +895,32 @@ mod imp {
         }
 
         /// Ensure shared step GPU buffers exist for `(batch_size, max_blocks_cap)` and upload
-        /// this decode step's host inputs once.
+        /// this decode step's host inputs once. Runs before the step's first segment, so it is
+        /// also where the graphs of step shapes not seen for longest are dropped: each graph
+        /// owns its activation memory, and long contexts keep bringing new shapes.
         pub(crate) fn prepare_step(
             &mut self,
             device: &Device,
             host: &DecodeStepHostInputs,
         ) -> Result<()> {
             let key = (host.batch_size, host.max_blocks_cap);
-            if let Some(bufs) = self.step_bufs.get(&key) {
-                bufs.upload_from_host(host, false)?;
-            } else {
-                let bufs = StepGpuBuffers::allocate(device, host, false)?;
-                self.step_bufs.insert(key, bufs);
+            if let Some((bufs, last_used)) = self.step_bufs.get_mut(&key) {
+                *last_used = next_stamp();
+                return bufs.upload_from_host(host, false);
             }
+            while self.step_bufs.len() >= max_cached_graphs() {
+                let Some(oldest) = self.step_bufs.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else {
+                    break;
+                };
+                if let Device::Cuda(cd) = device {
+                    let _ = cd.cuda_stream().synchronize();
+                }
+                self.entries.retain(|&(_, b, cap), _| (b, cap) != oldest);
+                self.step_bufs.remove(&oldest);
+                trim_graph_memory(device);
+            }
+            let bufs = StepGpuBuffers::allocate(device, host, false)?;
+            self.step_bufs.insert(key, (bufs, next_stamp()));
             Ok(())
         }
 
@@ -957,7 +976,7 @@ mod imp {
             let Device::Cuda(cuda_dev) = device else {
                 bail!("cuda_graph segment requires a CUDA device");
             };
-            let Some(bufs) = self.step_bufs.get(&(b, cap)) else {
+            let Some((bufs, _)) = self.step_bufs.get(&(b, cap)) else {
                 bail!("cuda_graph segment: prepare_step was not called");
             };
 
@@ -1022,7 +1041,7 @@ mod imp {
                 } else {
                     Ok(warmup_outs)
                 };
-                self.disable(format!("segment #{seg_idx} begin_capture failed: {e}"));
+                self.disable_deferred(format!("segment #{seg_idx} begin_capture failed: {e}"));
                 return res;
             }
 
@@ -1097,7 +1116,7 @@ mod imp {
                     } else {
                         Ok(warmup_outs)
                     };
-                    self.disable(format!("segment #{seg_idx} capture failed: {e}"));
+                    self.disable_deferred(format!("segment #{seg_idx} capture failed: {e}"));
                     res
                 }
                 (_, Err(e)) => {
@@ -1113,7 +1132,7 @@ mod imp {
                     } else {
                         Ok(warmup_outs)
                     };
-                    self.disable(format!("segment #{seg_idx} end_capture failed: {e}"));
+                    self.disable_deferred(format!("segment #{seg_idx} end_capture failed: {e}"));
                     res
                 }
                 _ => {
@@ -1129,7 +1148,7 @@ mod imp {
                     } else {
                         Ok(warmup_outs)
                     };
-                    self.disable(format!("segment #{seg_idx} end_capture returned empty graph"));
+                    self.disable_deferred(format!("segment #{seg_idx} end_capture returned empty graph"));
                     res
                 }
             }
@@ -1147,6 +1166,14 @@ mod imp {
         graph: SendCudaGraph,
         input_bufs: Vec<(String, Tensor)>,
         output_bufs: Vec<Tensor>,
+        /// Recency stamp for LRU eviction.
+        last_used: u64,
+    }
+
+    /// Copies in memory of their own. The graph's buffers are written again by
+    /// its next run, while callers keep results (several images of one prompt).
+    fn detach(outs: &[Tensor]) -> Result<Vec<Tensor>> {
+        Ok(outs.iter().map(|t| t.force_contiguous()).collect::<candle_core::Result<_>>()?)
     }
 
     #[derive(Default)]
@@ -1169,6 +1196,11 @@ mod imp {
     }
 
     impl IrGraphCache {
+        #[cfg(test)]
+        pub(crate) fn len(&self) -> usize {
+            self.entries.len()
+        }
+
         /// Execute a pure functional IR graph (`inputs -> Vec<Tensor>`), automatically
         /// capturing and replaying a CUDA graph per unique `(name, shape, dtype)` signature.
         /// Falls back transparently to eager execution if non-CUDA or if any op host-syncs.
@@ -1200,7 +1232,8 @@ mod imp {
                 .collect();
 
             // Fast path: replay cached IR CUDA graph.
-            if let Some(entry) = self.entries.get(&key) {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.last_used = next_stamp();
                 for ((_, dst), (_, src)) in entry.input_bufs.iter().zip(sorted.iter()) {
                     copy_tensor_inplace(dst, src)?;
                 }
@@ -1209,7 +1242,7 @@ mod imp {
                     .0
                     .launch()
                     .map_err(|e| anyhow!("ir cuda_graph launch failed: {e}"))?;
-                return Ok(entry.output_bufs.clone());
+                return detach(&entry.output_bufs);
             }
 
             // Allocate fixed-address GPU staging buffers for inputs.
@@ -1251,22 +1284,23 @@ mod imp {
                         input_bufs.len(),
                         output_bufs.len()
                     );
-                    if self.entries.contains_key(&key) {
-                        if let Device::Cuda(cd) = device {
-                            let _ = cd.cuda_stream().synchronize();
-                        }
-                        self.entries.remove(&key);
+                    // Bounded like the decode graphs: every image size and
+                    // audio length is a signature of its own.
+                    while self.entries.len() >= max_cached_graphs() {
+                        let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) else {
+                            break;
+                        };
+                        let _ = stream.synchronize();
+                        self.entries.remove(&oldest);
+                        trim_graph_memory(device);
                     }
                     self.entries.insert(
                         key,
-                        CapturedIrGraph {
-                            graph: SendCudaGraph(graph),
-                            input_bufs,
-                            output_bufs,
-                        },
+                        CapturedIrGraph { graph: SendCudaGraph(graph), input_bufs, output_bufs, last_used: next_stamp() },
                     );
-                    // Pure functional IR graph: warmup already produced the exact outputs.
-                    Ok(warmup_outs)
+                    // Pure functional IR graph: warmup already produced the
+                    // exact outputs. One may be a view of an input buffer.
+                    detach(&warmup_outs)
                 }
                 (Err(e), _) => {
                     tracing::debug!("IR CUDA graph capture skipped (host-syncing op): {e}");
@@ -1453,5 +1487,24 @@ mod tests {
             }
             other => panic!("expected CaptureSafe segment, got {other:?}"),
         }
+    }
+
+    /// Step buffers and graphs of the step shapes used last stay; the rest goes.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn segment_cache_keeps_a_bounded_number_of_step_shapes() -> Result<()> {
+        let Ok(dev) = open_cuda(0) else { return Ok(()) };
+        let mut cache = SegmentGraphCache::default();
+        let host = |blocks: usize| {
+            let before = (blocks - 1) * PAGED_BLOCK_SIZE;
+            DecodeStepHostInputs::build(&[1], &[(0..blocks as u32).collect()], &[before], Vec::new())
+        };
+        for blocks in [4, 8, 16, 32, 64, 128, 256] {
+            cache.prepare_step(&dev, &host(4)?)?; // in constant use
+            cache.prepare_step(&dev, &host(blocks)?)?;
+            assert!(cache.step_shapes().len() <= 4, "{:?}", cache.step_shapes());
+        }
+        assert!(cache.step_shapes().contains(&(1, 4)) && cache.step_shapes().contains(&(1, 256)), "{:?}", cache.step_shapes());
+        Ok(())
     }
 }
