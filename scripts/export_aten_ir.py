@@ -1281,6 +1281,8 @@ PRIMITIVE_HOOKS = {
     "causal_conv1d_fn": "causal_conv1d",
     "torch_chunk_gated_delta_rule": "gated_delta_rule",
     "torch_recurrent_gated_delta_rule": "gated_delta_rule",
+    "chunk_kimi_delta_attention": "channel_delta_rule",
+    "recurrent_kimi_delta_attention": "channel_delta_rule",
     "mamba2_chunk_scan": "mamba2_scan",
     "mamba_selective_scan": "selective_scan",
 }
@@ -1305,8 +1307,9 @@ def _define_primitives() -> None:
 
     @torch.library.custom_op("llm::gated_delta_rule", mutates_args=(), schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, bool use_qk_l2norm) -> Tensor")
     def gated_delta_rule(q, k, v, g, beta, use_qk_l2norm):
-        """q/k [B, T, Hk, Dk], v [B, T, Hv, Dv], g/beta [B, T, Hv] -> [B, T, Hv, Dv]."""
-        out, _ = _REFERENCE["gated_delta_rule"](q, k, v, g=g, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=use_qk_l2norm)
+        """q/k [B, T, Hk, Dk], v [B, T, Hv, Dv], g/beta [B, T, Hv] -> [B, T, Hv, Dv].
+        g [B, T, Hv, Dk] is a decay per key channel."""
+        out, _ = _REFERENCE["gated_delta_rule" if g.dim() == 3 else "channel_delta_rule"](q, k, v, g=g, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=use_qk_l2norm)
         return out.contiguous().clone()
 
     @gated_delta_rule.register_fake
@@ -1396,7 +1399,7 @@ def _install_opaque_primitives(model) -> list[str]:
         y = y if D is None else y + hidden_states * D[None, :, None]
         return (y if z is None else y * F.silu(z)).to(hidden_states.dtype)
 
-    hooks = {"causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook, "mamba2_scan": mamba2_hook, "selective_scan": selective_hook}
+    hooks = {"causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook, "channel_delta_rule": gdr_hook, "mamba2_scan": mamba2_hook, "selective_scan": selective_hook}
     patched: list[str] = []
     for mod in [m for n, m in list(sys.modules.items()) if n.startswith("transformers.models.") and m is not None]:
         for name, key in PRIMITIVE_HOOKS.items():

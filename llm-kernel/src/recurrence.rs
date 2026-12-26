@@ -17,7 +17,7 @@ pub fn linear_recurrence(pool: &Tensor, seqs: Seqs<'_>, a: &Tensor, b: &Tensor, 
         "recurrence: shapes disagree: a {:?}, b {:?}, decay {:?}, c {:?}", a.dims(), b.dims(), decay.dims(), c.dims()
     );
     if cpu_recurrence::ok(pool) {
-        return cpu_recurrence::recurrence(pool, seqs, &Recurrence { a, b, decay, correct: None, read: Read::Cols(c) });
+        return cpu_recurrence::recurrence(pool, seqs, &Recurrence { a, b, decay, decay_by_row: false, correct: None, read: Read::Cols(c) });
     }
     if decay.rank() == 2 && crate::mamba2::fused_ok(pool.device(), k) {
         let one = Tensor::ones((n, h), DType::F32, pool.device())?;
