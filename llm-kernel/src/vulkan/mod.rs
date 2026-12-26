@@ -14,6 +14,9 @@ pub struct VulkanDeviceInfo {
     pub name: String,
     pub vendor: u32,
     pub backend: String,
+    /// A driver that computes on the CPU (Mesa's lavapipe): for tests, and
+    /// slower than the CPU backend.
+    pub software: bool,
 }
 
 #[cfg(feature = "vulkan")]
@@ -272,6 +275,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    /// Reads wgpu's own switches too: a driver that has not passed Vulkan's
+    /// conformance tests yet, as for the newest Adreno GPUs, is left out unless
+    /// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` is set.
+    fn instance() -> wgpu::Instance {
+        wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::default().with_env(),
+            ..Default::default()
+        })
+    }
+
     impl VulkanContext {
         /// [`scoped`] on this context's device. Not to be nested.
         pub(crate) fn checked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -298,10 +312,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         /// Probe whether a real Vulkan GPU adapter is available on this machine.
         pub fn detect_adapter() -> Option<VulkanDeviceInfo> {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..Default::default()
-            });
+            let instance = instance();
             let adapter = run_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
@@ -314,15 +325,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 name: info.name,
                 vendor: info.vendor,
                 backend: format!("{:?}", info.backend),
+                software: info.device_type == wgpu::DeviceType::Cpu,
             })
         }
 
         /// Initialize a Vulkan GPU compute context and compile all WGSL pipelines.
         pub fn try_new() -> Result<Self> {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                ..Default::default()
-            });
+            let instance = instance();
             let adapter = run_sync(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
@@ -386,6 +395,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     name: adapter_info.name,
                     vendor: adapter_info.vendor,
                     backend: format!("{:?}", adapter_info.backend),
+                    software: adapter_info.device_type == wgpu::DeviceType::Cpu,
                 },
                 device,
                 queue,
