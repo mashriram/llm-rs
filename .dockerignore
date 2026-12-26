@@ -1,0 +1,11 @@
+# Not part of the build, and large or private.
+.git
+.env
+.venv
+target
+models
+hwcheck-results
+qwen2.5-*
+*.gguf
+*.safetensors
+*.log
