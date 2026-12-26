@@ -7,7 +7,7 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 - A GGUF file works without a `tokenizer.json` next to it: the tokenizer inside the file is used.
 - Several fine-tuning adapters can be blended with weights, per request or as a named blend: `llm chat --adapter legal=0.7 --adapter french=0.3`, `llm serve --blend`, or on the page.
 - GGUF files with IQ, ternary, 1-bit, 2-bit, MXFP4, NVFP4 or FP8 blocks load, for example the Unsloth "UD" files. They are converted while loading, so the small ones take more memory than their file size.
-- A model whose family is not supported is refused with the reason. Before, some loaded and wrote nonsense, for example Falcon-H1. The [list of families](https://github.com/mashriram/llm-rs#which-models-run) says what runs.
+- A model whose family is not supported is refused with the reason. Before, some loaded and wrote nonsense, for example Falcon-H1. The engine is generic, and the README [explains how it works and what is tested](https://github.com/mashriram/llm-rs#any-model-one-engine).
 - Wrong or weaker answers fixed for several families, among them ERNIE 4.5, EXAONE 4, OLMo 2 and 3, SmolLM 3, Gemma 2 and 3, and long contexts of Phi 3, Llama 3 and Qwen 3 with context scaling. If one of these gave you odd answers, try it again.
 - Missing or cut-off weight files are an error that names them.
 - DoRA, VeRA, LoHa, LoKr and IA3 adapters work beside LoRA, on Hugging Face and GGUF models.

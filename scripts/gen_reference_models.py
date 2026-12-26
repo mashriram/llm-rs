@@ -34,6 +34,7 @@ FIRST = 20  # logits from here on: the prompt's end, then one token at a time
 
 # name -> (model_type, config, edits of the written config.json)
 LONG = dict(max_position_embeddings=4096)
+WIDE = dict(hidden_size=32, intermediate_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=8)
 LONGROPE = dict(short_factor=[1.0, 1.1, 1.3, 1.7], long_factor=[1.5, 2.5, 7.0, 20.0])
 MODELS = {
     "llama_linear": ("llama", dict(LONG, rope_parameters=dict(rope_type="linear", factor=4.0, rope_theta=10000.0)), {}),
@@ -81,6 +82,10 @@ MODELS = {
     "nemotron": ("nemotron", {}, dict(partial_rotary_factor=0.5)),
     "glm": ("glm", {}, {}),
     "starcoder2": ("starcoder2", dict(sliding_window=None), {}),
+    # Rows of whole blocks of 32, which the Vulkan kernels need: the others
+    # are too narrow and run on the CPU there.
+    "llama_wide": ("llama", WIDE, {}),
+    "gemma2_softcap_wide": ("gemma2", dict(WIDE, sliding_window=8, query_pre_attn_scalar=8, attn_logit_softcapping=2.0), dict(layer_types=None)),
 }
 # Of these a .gguf file too.
 GGUF = ["llama_llama3", "phi3_longrope", "smollm3", "gemma3", "gemma2_softcap", "olmo2", "nemotron", "starcoder2"]

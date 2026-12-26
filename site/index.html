@@ -62,7 +62,7 @@ footer.wrap{margin-top:72px;border-top:1px solid var(--line);padding:24px 0 40px
 <body>
 <header class="wrap">
 <strong><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="var(--accent)"/><path d="M11 8v16h11" stroke="var(--on)" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>llm-rs</strong>
-<nav aria-label="Page"><a href="#downloads">Downloads</a><a href="#about">About</a><a href="https://github.com/mashriram/llm-rs">GitHub</a></nav>
+<nav aria-label="Page"><a href="#downloads">Downloads</a><a href="docs/">Documentation</a><a href="#about">About</a><a href="https://github.com/mashriram/llm-rs">GitHub</a></nav>
 </header>
 <main class="wrap">
 <div class="hero">
@@ -114,7 +114,7 @@ footer.wrap{margin-top:72px;border-top:1px solid var(--line);padding:24px 0 40px
 <dl>
 <dt>Security warning</dt><dd>The files are not signed yet, so Windows and macOS ask before opening them. On Windows choose <b>More info</b>, then <b>Run anyway</b>. On macOS open <b>System Settings</b>, <b>Privacy &amp; Security</b>, then <b>Open Anyway</b>. You can check a file against the <a href="https://github.com/mashriram/llm-rs/releases/latest/download/SHA256SUMS">list of checksums</a>.</dd>
 <dt>GPU on Windows</dt><dd>The Windows version runs on the processor. NVIDIA GPUs are supported on Linux, or by building from source.</dd>
-<dt>Which models</dt><dd>GGUF files and Hugging Face models, also when they are split over several files. <a href="https://github.com/mashriram/llm-rs#which-models-run">See the list of model families</a>. A family that is not supported is refused with the reason.</dd>
+<dt>Which models</dt><dd>GGUF files and Hugging Face models. The engine is generic: it works out how a model computes from its files or its code. <a href="docs/models.html">How that works and which models are tested</a>. A model it cannot run correctly is refused with the reason.</dd>
 <dt>Memory</dt><dd>A model needs about as much free memory as its file size, plus room for the conversation.</dd>
 </dl>
 </section>
@@ -131,7 +131,7 @@ footer.wrap{margin-top:72px;border-top:1px solid var(--line);padding:24px 0 40px
 <p class="soft">Built with help from Claude by Anthropic and Gemini by Google.</p>
 </section>
 </main>
-<footer class="wrap"><a href="https://github.com/mashriram/llm-rs">Source code</a><a href="https://github.com/mashriram/llm-rs/releases">All versions</a><a href="https://github.com/mashriram/llm-rs/issues">Report a problem</a></footer>
+<footer class="wrap"><a href="docs/">Documentation</a><a href="https://github.com/mashriram/llm-rs">Source code</a><a href="https://github.com/mashriram/llm-rs/releases">All versions</a><a href="https://github.com/mashriram/llm-rs/issues">Report a problem</a></footer>
 <script>
 const $=i=>document.getElementById(i),base="https://github.com/mashriram/llm-rs/releases/latest/download/";
 const script=`curl -fsSL ${base}install.sh | sh`;

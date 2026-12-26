@@ -1,6 +1,6 @@
 //! Device-resident Vulkan programs against a plain CPU reference: a
 //! two-layer decoder (biases, q/k norm, neox and partial interleaved RoPE,
-//! GQA, a sliding window, paged non-contiguous KV) run as prefill + decode.
+//! GQA, a sliding window, capped scores, paged non-contiguous KV) run as prefill + decode.
 #![cfg(feature = "vulkan")]
 
 use std::collections::HashMap;
@@ -19,6 +19,13 @@ const V: usize = 40;
 const BS: usize = 4;
 const EPS: f32 = 1e-6;
 
+/// None without a Vulkan driver; LLM_REQUIRE_VULKAN makes that a failure.
+fn context() -> Option<VulkanContext> {
+    let vk = VulkanContext::try_new().ok();
+    assert!(vk.is_some() || std::env::var_os("LLM_REQUIRE_VULKAN").is_none(), "LLM_REQUIRE_VULKAN set but no Vulkan adapter");
+    vk
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> f32 {
@@ -36,14 +43,15 @@ fn f16_round(v: &[f32]) -> Vec<f32> {
 
 struct Layer {
     window: Option<usize>,
+    softcap: Option<f32>,
     neox: bool,
     rot: usize,
     table: usize,
 }
 
 const LAYERS: [Layer; 2] = [
-    Layer { window: None, neox: true, rot: HD, table: 0 },
-    Layer { window: Some(3), neox: false, rot: 8, table: 1 },
+    Layer { window: None, softcap: None, neox: true, rot: HD, table: 0 },
+    Layer { window: Some(3), softcap: Some(0.4), neox: false, rot: 8, table: 1 },
 ];
 
 struct Model {
@@ -119,6 +127,7 @@ fn spec(m: &Model) -> ProgramSpec {
             head_dim: HD,
             scale: 1.0 / (HD as f32).sqrt(),
             window: layer.window,
+            softcap: layer.softcap,
         });
         let o = val(D, tok);
         ops.push(DeviceOp::MatMul { x: att, weight: format!("{l}.o"), bias: None, out: o });
@@ -212,6 +221,7 @@ fn reference(m: &Model, emb: &[f32]) -> Vec<f32> {
                 let qv = &q[(ti * NH + hh) * HD..][..HD];
                 let scores: Vec<f32> = (start..=ti)
                     .map(|j| qv.iter().zip(&k[(j * NKV + kvh) * HD..][..HD]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .map(|s| layer.softcap.map_or(s, |c| c * (s / c).tanh()))
                     .collect();
                 let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
                 let e: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
@@ -246,9 +256,7 @@ fn assert_close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
-    let Ok(vk) = VulkanContext::try_new() else {
-        return; // No Vulkan ICD (headless CI).
-    };
+    let Some(vk) = context() else { return };
     eprintln!("adapter: {:?}", VulkanContext::detect_adapter());
     let vk = Arc::new(vk);
     let mut rng = Rng(0x5eed);
@@ -291,9 +299,7 @@ fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
 
 #[test]
 fn resident_program_rejects_mismatched_shapes() {
-    let Ok(vk) = VulkanContext::try_new() else {
-        return;
-    };
+    let Some(vk) = context() else { return };
     let vk = Arc::new(vk);
     let mut rng = Rng(7);
     let model = build_model(&vk, &mut rng);

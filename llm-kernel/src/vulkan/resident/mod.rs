@@ -76,6 +76,8 @@ pub enum DeviceOp {
         head_dim: usize,
         scale: f32,
         window: Option<usize>,
+        /// Scores `s` become `cap * tanh(s / cap)`.
+        softcap: Option<f32>,
     },
     /// `out = act(gate) * up`.
     GatedAct { gate: usize, up: usize, act: GateKind, out: usize },

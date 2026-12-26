@@ -66,7 +66,7 @@ enum Dispatch {
     Bias { bias: String, y: usize },
     Rope { x: usize, out: usize, head_dim: usize, half: usize, neox: bool, table: usize },
     KvWrite { k: usize, v: usize, layer: usize },
-    Attention { q: usize, out: usize, layer: usize, nh: usize, nkv: usize, hd: usize, scale: f32, window: usize },
+    Attention { q: usize, out: usize, layer: usize, nh: usize, nkv: usize, hd: usize, scale: f32, window: usize, softcap: f32 },
     Gated { g: usize, u: usize, out: usize, act: GateKind },
     Gather { x: usize, out: usize },
 }
@@ -414,7 +414,7 @@ impl Program {
                 let words = self.kv.get(layer).map_or(0, |l| l.words);
                 put(&[u(self.rows(*k, d)), u(words), u(self.spec.block_size), u(d.mb), u(d.off_pos), u(d.off_seq), u(d.off_tab)])
             }
-            Dispatch::Attention { q, nh, nkv, hd, scale, window, .. } => put(&[
+            Dispatch::Attention { q, nh, nkv, hd, scale, window, softcap, .. } => put(&[
                 u(self.rows(*q, d)),
                 u(*nh),
                 u(*nkv),
@@ -426,6 +426,7 @@ impl Program {
                 u(d.off_pos),
                 u(d.off_seq),
                 u(d.off_tab),
+                softcap.to_bits(),
             ]),
             Dispatch::Gated { g, act, .. } => {
                 let act = match act {
@@ -589,7 +590,7 @@ fn lower(vk: &VulkanContext, spec: &ProgramSpec) -> Result<Vec<Dispatch>> {
                 same_rows(*x, *o)?;
                 out.push(Dispatch::Rope { x: *x, out: *o, head_dim: *head_dim, half, neox: *neox, table: *table });
             }
-            DeviceOp::Attention { q, k, v, out: o, kv_layer, n_heads, n_kv_heads, head_dim, scale, window } => {
+            DeviceOp::Attention { q, k, v, out: o, kv_layer, n_heads, n_kv_heads, head_dim, scale, window, softcap } => {
                 let (nh, nkv, hd) = (*n_heads, *n_kv_heads, *head_dim);
                 if hd == 0 || hd % 2 != 0 || hd > MAX_HEAD_DIM || nkv == 0 || nh % nkv != 0 {
                     return Err(bad(format!("{nh} heads / {nkv} KV heads of dim {hd} unsupported")));
@@ -612,6 +613,7 @@ fn lower(vk: &VulkanContext, spec: &ProgramSpec) -> Result<Vec<Dispatch>> {
                     hd,
                     scale: *scale,
                     window: window.unwrap_or(0),
+                    softcap: softcap.unwrap_or(0.0),
                 });
             }
             DeviceOp::GatedAct { gate, up, act, out: o } => {
