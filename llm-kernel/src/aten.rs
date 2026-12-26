@@ -121,7 +121,55 @@ struct Call<'a> {
     kwargs: HashMap<&'a str, V>,
 }
 
+/// `t` on `device`. Nothing is copied for an empty tensor, as a GPU driver
+/// refuses that.
+fn moved(t: &Tensor, device: &Device) -> Result<Tensor> {
+    Ok(if t.elem_count() == 0 {
+        Tensor::zeros(t.dims(), t.dtype(), device)?
+    } else {
+        t.to_device(device)?
+    })
+}
+
 impl<'a> Call<'a> {
+    fn tensors(&mut self) -> Vec<&mut Tensor> {
+        let mut all = Vec::new();
+        for v in self.args.iter_mut().chain(self.kwargs.values_mut()) {
+            match v {
+                V::T(t) => all.push(t),
+                V::Ts(ts) => all.extend(ts),
+                V::OptTs(ts) => all.extend(ts.iter_mut().flatten()),
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// A GPU refuses to start a kernel over no elements, so a call with an
+    /// empty input is computed on the CPU. Returns the device its results
+    /// belong on, if the inputs were moved.
+    fn leave_gpu_if_empty(&mut self) -> Result<Option<Device>> {
+        // Joining on nothing is no work: an empty part is left out.
+        if self.target.starts_with("aten.cat.") {
+            if let Some(V::Ts(ts)) = self.args.first_mut() {
+                if ts.iter().any(|t| t.elem_count() > 0) {
+                    ts.retain(|t| t.elem_count() > 0);
+                }
+            }
+        }
+        let mut all = self.tensors();
+        let Some(home) = all.iter().map(|t| t.device()).find(|d| !d.is_cpu()).cloned() else {
+            return Ok(None);
+        };
+        if all.iter().all(|t| t.elem_count() > 0) {
+            return Ok(None);
+        }
+        for t in &mut all {
+            **t = moved(t, &Device::Cpu)?;
+        }
+        Ok(Some(home))
+    }
+
     fn get(&self, i: usize, name: &str) -> Option<&V> {
         self.args.get(i).or_else(|| self.kwargs.get(name)).filter(|v| !matches!(v, V::N))
     }
@@ -336,6 +384,20 @@ fn reduce_dims(x: &Tensor, dims: &[i64]) -> Result<Vec<usize>> {
     dims.iter().map(|&d| norm_dim(d, x.rank())).collect()
 }
 
+/// `index_select` that also takes a selection of nothing, which a GPU refuses
+/// to start a kernel for.
+fn pick(x: &Tensor, idx: &Tensor, dim: usize) -> Result<Tensor> {
+    let mut shape = x.dims().to_vec();
+    shape[dim] = idx.elem_count();
+    if shape.contains(&0) {
+        return Ok(Tensor::zeros(shape, x.dtype(), x.device())?);
+    }
+    if x.elem_count() == 0 {
+        bail!("aten: {} entries picked out of an empty dimension", idx.elem_count());
+    }
+    Ok(x.contiguous()?.index_select(idx, dim)?)
+}
+
 fn slice(x: &Tensor, dim: usize, start: Option<i64>, end: Option<i64>, step: i64) -> Result<Tensor> {
     let n = x.dim(dim)? as i64;
     let fix = |v: i64| if v < 0 { (v + n).max(0) } else { v.min(n) };
@@ -346,7 +408,7 @@ fn slice(x: &Tensor, dim: usize, start: Option<i64>, end: Option<i64>, step: i64
     }
     let idx: Vec<i64> = (s..e).step_by(step as usize).collect();
     let idx = Tensor::new(idx.as_slice(), x.device())?;
-    Ok(x.contiguous()?.index_select(&idx, dim)?)
+    pick(x, &idx, dim)
 }
 
 /// Where integer index tensors for the leading dimensions of `x` point in it,
@@ -399,7 +461,7 @@ fn expert_linear(x: &Tensor, weight: &Tensor, experts: &Tensor, transposed: bool
     for (at, &r) in order.iter().enumerate() {
         back[r as usize] = at as u32;
     }
-    let sorted = x.index_select(&Tensor::from_vec(order.clone(), rows, x.device())?, 0)?;
+    let sorted = pick(&x, &Tensor::from_vec(order.clone(), rows, x.device())?, 0)?;
     let mut out = Vec::new();
     let mut at = 0;
     while at < rows {
@@ -497,7 +559,7 @@ where
             AtenArg::None => V::N,
         })
     }
-    let c = Call {
+    let mut c = Call {
         target,
         args: args
             .iter()
@@ -508,10 +570,16 @@ where
             .map(|(k, a)| Ok((k.as_str(), resolve(a, tensors, sym_seq_len, &mut get_weight)?)))
             .collect::<Result<_>>()?,
     };
+    let home = c.leave_gpu_if_empty()?;
+    let device = if home.is_some() { &Device::Cpu } else { device };
+    let put = |t: Tensor| match &home {
+        Some(home) => moved(&t, home),
+        None => Ok(t),
+    };
     if target == "llm.expert_linear.default" {
         let y = expert_linear(&c.t(0, "x")?, &c.t(1, "weight")?, &c.t(2, "experts")?, c.b(3, "transposed", false)?)?;
         let out = outputs.first().ok_or_else(|| anyhow!("{target}: no output"))?;
-        tensors.insert(out.clone(), y);
+        tensors.insert(out.clone(), put(y)?);
         return Ok(());
     }
     // Complex numbers are pairs in the last dimension.
@@ -526,7 +594,7 @@ where
             ((ar.broadcast_mul(&br)? - ai.broadcast_mul(&bi)?)?, (ar.broadcast_mul(&bi)? + ai.broadcast_mul(&br)?)?)
         };
         let out = outputs.first().ok_or_else(|| anyhow!("{target}: no output"))?;
-        tensors.insert(out.clone(), Tensor::stack(&[re, im], D::Minus1)?);
+        tensors.insert(out.clone(), put(Tensor::stack(&[re, im], D::Minus1)?)?);
         return Ok(());
     }
     let op = target.strip_prefix("aten.").unwrap_or(target);
@@ -617,6 +685,8 @@ where
                     parts.push(x.narrow(dim, e, n as usize - e)?);
                 }
                 single(Tensor::cat(&parts, dim)?)
+            } else if src.elem_count() == 0 {
+                single(x)
             } else {
                 let idx: Vec<u32> = (s..e).step_by(step as usize).map(|i| i as u32).collect();
                 let idx = Tensor::new(idx.as_slice(), x.device())?;
@@ -1022,12 +1092,12 @@ where
             let flat = idx.flatten_all()?.to_dtype(DType::U32)?;
             let mut shape = idx.dims().to_vec();
             shape.push(w.dim(1)?);
-            single(w.contiguous()?.index_select(&flat, 0)?.reshape(shape)?)
+            single(pick(&w, &flat, 0)?.reshape(shape)?)
         }
         "index_select" => {
             let x = c.t(0, "self")?;
             let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
-            single(x.contiguous()?.index_select(&c.t(2, "index")?.to_dtype(DType::U32)?.contiguous()?, d)?)
+            single(pick(&x, &c.t(2, "index")?.to_dtype(DType::U32)?.contiguous()?, d)?)
         }
         "index" => {
             let x = c.t(0, "self")?.contiguous()?;
@@ -1075,7 +1145,7 @@ where
                     .map(|v| (if v < 0 { v + dim_sz } else { v }) as u32)
                     .collect();
                 let flat = Tensor::from_vec(flat_u32, ix.elem_count(), x.device())?;
-                let picked = x.index_select(&flat, *d)?;
+                let picked = pick(&x, &flat, *d)?;
                 let mut shape: Vec<usize> = x.dims()[..*d].to_vec();
                 shape.extend_from_slice(ix.dims());
                 shape.extend_from_slice(&x.dims()[*d + 1..]);
@@ -1090,7 +1160,7 @@ where
                 let tail = &x.dims()[k..];
                 let mut flat_x_shape = vec![stride];
                 flat_x_shape.extend_from_slice(tail);
-                let picked = x.reshape(flat_x_shape)?.index_select(&flat_idx, 0)?;
+                let picked = pick(&x.reshape(flat_x_shape)?, &flat_idx, 0)?;
                 let mut out_shape = bcast_shape;
                 out_shape.extend_from_slice(tail);
                 single(picked.reshape(out_shape)?)
@@ -1337,7 +1407,7 @@ where
         bail!("{target}: produced {} outputs, graph expects {}", res.len(), outputs.len());
     }
     for (name, t) in outputs.iter().zip(res) {
-        tensors.insert(name.clone(), t);
+        tensors.insert(name.clone(), put(t)?);
     }
     Ok(())
 }
@@ -1373,6 +1443,40 @@ mod tests {
             1,
         )?;
         assert_eq!(o[0].to_vec2::<f32>()?, vec![vec![1., 3.], vec![6., 8.]]);
+        Ok(())
+    }
+
+    /// Runs on the GPU when there is one: only there did an empty selection fail.
+    #[test]
+    fn a_selection_of_nothing_is_empty() -> Result<()> {
+        let device = Device::cuda_if_available(0)?;
+        let x = Tensor::arange(0f32, 10., &device)?.reshape((2, 5))?;
+        let step = |start, end| {
+            vec![AtenArg::Act("x".into()), AtenArg::Int(-1), AtenArg::Int(start), AtenArg::Int(end), AtenArg::Int(3)]
+        };
+        let o = run("aten.slice.Tensor", step(2, 0), &[("x", x.clone())], 1)?;
+        assert_eq!(o[0].dims(), &[2, 0]);
+        let none = Tensor::zeros((2, 0), DType::F32, &device)?;
+        let mut args = step(2, 0);
+        args.insert(1, AtenArg::Act("s".into()));
+        let o = run("aten.slice_scatter.default", args, &[("x", x.clone()), ("s", none)], 1)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, x.to_vec2::<f32>()?);
+        let at = Tensor::zeros(0, DType::I64, &device)?;
+        let args = vec![AtenArg::Act("x".into()), AtenArg::Int(0), AtenArg::Act("i".into())];
+        let o = run("aten.index_select.default", args, &[("x", x), ("i", at)], 1)?;
+        assert_eq!(o[0].dims(), &[0, 5]);
+        let (a, b) = (AtenArg::Act("a".into()), AtenArg::Act("b".into()));
+        let none = Tensor::zeros((2, 0), DType::F32, &device)?;
+        let inputs = [("a", none.clone()), ("b", Tensor::ones((2, 1), DType::F32, &device)?)];
+        let o = run("aten.add.Tensor", vec![a.clone(), b.clone()], &inputs, 1)?;
+        assert_eq!(o[0].dims(), &[2, 0]);
+        assert!(o[0].device().same_device(&device));
+        let o = run("aten.cat.default", vec![AtenArg::Acts(vec![a.clone(), b]), AtenArg::Int(1)], &inputs, 1)?;
+        assert_eq!(o[0].dims(), &[2, 1]);
+        // A sum over nothing is zero, not empty.
+        let o = run("aten.sum.dim_IntList", vec![a, AtenArg::Ints(vec![1])], &inputs, 1)?;
+        assert_eq!(o[0].to_vec1::<f32>()?, vec![0., 0.]);
+        assert!(o[0].device().same_device(&device));
         Ok(())
     }
 
