@@ -14,7 +14,13 @@ TAG=mesa-27.0.0-devel-20261129-r2
 HERE=$(cd "$(dirname "$0")" && pwd)
 DIR=${XDG_DATA_HOME:-$HOME/.local/share}/llm-rs
 OUT=$DIR/adreno
-LLM=${LLM:-$HERE/llm}; [ -x "$LLM" ] || LLM=$(command -v llm) || { echo "llm is not here: put it next to this script"; exit 1; }
+# Android runs no programs from its shared storage (Download): work on a copy.
+if [ -z "${LLM:-}" ] && [ -f "$HERE/llm" ]; then
+  mkdir -p "$DIR/bin"
+  cmp -s "$HERE/llm" "$DIR/bin/llm" || { cp "$HERE/llm" "$DIR/bin/llm.new" && mv "$DIR/bin/llm.new" "$DIR/bin/llm"; }
+  chmod +x "$DIR/bin/llm"; LLM=$DIR/bin/llm
+fi
+LLM=${LLM:-$(command -v llm || true)}; [ -x "$LLM" ] || { echo "llm is not here: put it next to this script"; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
 say "System"
@@ -56,6 +62,8 @@ fi
 export RUST_LOG=error
 
 say "llm-rs sees"
+echo "Program: $LLM"
+grep -qa WGPU_ "$LLM" || { echo "This llm was built without Vulkan: use the one that came with this script."; exit 1; }
 "$LLM" --version
 "$LLM" devices
 if ! "$LLM" devices | grep -q '^Selected backend : Vulkan'; then
