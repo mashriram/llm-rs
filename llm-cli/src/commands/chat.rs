@@ -30,6 +30,11 @@ pub struct ChatArgs {
     #[arg(long)]
     pub top_p: Option<f32>,
 
+    /// Draw from the K likeliest tokens only (0 = off).
+    /// Default: what the model's makers recommend.
+    #[arg(long)]
+    pub top_k: Option<usize>,
+
     /// Maximum new tokens per response.
     #[arg(short = 'n', long, default_value_t = 512)]
     pub max_new_tokens: usize,
@@ -121,6 +126,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
     let usual = llm_cli::models::Sampling::of(model_path);
     let temperature = args.temperature.unwrap_or(usual.temperature);
     let top_p = args.top_p.unwrap_or(usual.top_p);
+    let top_k = args.top_k.unwrap_or(usual.top_k);
     let repetition_penalty = args.repetition_penalty.unwrap_or(usual.repetition_penalty);
     if !model_path.exists() {
         anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
@@ -284,7 +290,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             sample_params: SampleParams {
                 temperature,
                 top_p,
-                top_k: 0,
+                top_k,
                 repetition_penalty,
                 max_new_tokens: args.max_new_tokens,
                 ignore_eos: false,
@@ -293,20 +299,16 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             adapters: adapters.clone(),
         };
 
-        // Subscribe to events BEFORE adding the request
-        let mut rx = engine.subscribe();
-        let this_seq_id = seq_id;
         seq_id += 1;
 
         print!("Assistant: ");
         io::stdout().flush()?;
 
-        engine.add_request(req)?;
+        let mut rx = engine.add_request_stream(req)?;
 
         let mut assistant_response = String::new();
         let gen_result = llm_cli::consume_generation(
             &mut rx,
-            this_seq_id,
             &tokenizer,
             &eos_token_ids,
             args.max_new_tokens,
@@ -332,8 +334,8 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
                 ttft_dur.as_millis(), prefill_tps, decode_tps, n_gen
             );
         }
-        if gen_result.lagged {
-            println!("  [warn] event stream lagged; response above may be truncated.");
+        if let Some(e) = &gen_result.error {
+            eprintln!("  [error] {e}");
         }
         println!();
 

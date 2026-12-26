@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use libc::c_void;
 
-use llm_core::backends::candle::CandleBackend;
+use llm_cli::models::Sampling;
 use llm_core::backend::LlmBackend;
-use llm_core::tokenizer::LlmTokenizer;
-use llm_core::types::{InferRequest, SampleParams};
+use llm_core::tokenizer::{Detokenizer, LlmTokenizer};
+use llm_core::types::{InferRequest, ModelMeta, SampleParams};
 use llm_scheduler::engine::{ServingEngine, TokenEvent};
 
 /// Sentinel returned by [`send_request`] to signal failure. `0` is a valid
@@ -27,18 +28,21 @@ pub const INVALID_SEQ_ID: u64 = u64::MAX;
 pub struct EngineConfig {
     pub model_path: *const c_char,
     /// Path to a `tokenizer.json` compatible with `llm_core::tokenizer::LlmTokenizer`.
-    /// May be null only if `use_dummy` is `true`.
+    /// May be null only if `use_dummy` is `true`; such an engine can be
+    /// created and destroyed but takes no requests.
     pub tokenizer_path: *const c_char,
     pub block_pool_size: usize,
     /// Explicit, unambiguous opt-in to a non-functional dummy backend for
     /// testing the FFI plumbing without real weights. This is never inferred
     /// from `model_path` (a real model path could legitimately contain the
     /// substrings "dummy"/"tmp"/"temp", e.g. `/tmp/models/llama.gguf`).
+    /// Its answers are made-up tokens.
     pub use_dummy: bool,
 }
 
 #[repr(C)]
 pub struct ChatRequest {
+    /// Given to the model as it is: no chat template is applied.
     pub prompt: *const c_char,
     pub temperature: f32,
     pub top_p: f32,
@@ -73,11 +77,18 @@ impl GenerationResult {
 pub struct FfiEngineContext {
     runtime: tokio::runtime::Runtime,
     engine: ServingEngine,
-    tokenizer: Option<std::sync::Arc<LlmTokenizer>>,
-    /// One dedicated per-request receiver per in-flight `seq_id`, populated
-    /// directly by `ServingEngine::add_request_stream` (O(1) delivery, immune
-    /// to broadcast lag) and drained by `poll_token`.
-    pending: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedReceiver<TokenEvent>>>,
+    tokenizer: Option<Arc<LlmTokenizer>>,
+    meta: ModelMeta,
+    /// What the model's makers recommend, for what a request cannot say.
+    sampling: Sampling,
+    /// The answers that are not complete yet; `None` while a `poll_token` call
+    /// waits for the next token of it.
+    pending: Mutex<HashMap<u64, Option<Answer>>>,
+}
+
+struct Answer {
+    events: tokio::sync::mpsc::UnboundedReceiver<TokenEvent>,
+    text: Detokenizer<Arc<LlmTokenizer>>,
 }
 
 fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
@@ -125,36 +136,51 @@ fn create_engine_impl(config: EngineConfig) -> *mut c_void {
         }
     };
 
-    let tokenizer = if config.use_dummy {
-        None
-    } else {
-        let tok_path = match cstr_to_str(config.tokenizer_path) {
-            Some(s) => s,
-            None => {
-                eprintln!("[llm-ffi] create_engine: tokenizer_path is required unless use_dummy is set");
-                return std::ptr::null_mut();
-            }
-        };
-        match LlmTokenizer::from_file(tok_path) {
-            Ok(t) => Some(std::sync::Arc::new(t)),
-            Err(e) => {
-                eprintln!("[llm-ffi] create_engine: failed to load tokenizer from {:?}: {:?}", tok_path, e);
-                return std::ptr::null_mut();
-            }
-        }
-    };
-
-    let backend: Box<dyn LlmBackend> = if config.use_dummy {
-        Box::new(llm_core::backend::DummyBackend::new())
-    } else {
-        let mut backend = Box::new(CandleBackend::new());
-        if let Err(e) = backend.load_weights(std::path::Path::new(model_path)) {
-            eprintln!("[llm-ffi] create_engine: failed to load model weights from {:?}: {:?}", model_path, e);
+    let tokenizer = match (cstr_to_str(config.tokenizer_path), config.use_dummy) {
+        (None, true) => None,
+        (None, false) => {
+            eprintln!("[llm-ffi] create_engine: tokenizer_path is required unless use_dummy is set");
             return std::ptr::null_mut();
         }
-        backend
+        (Some(path), _) => match LlmTokenizer::from_file(path) {
+            Ok(t) => Some(Arc::new(t)),
+            Err(e) => {
+                eprintln!("[llm-ffi] create_engine: failed to load tokenizer from {path:?}: {e:?}");
+                return std::ptr::null_mut();
+            }
+        },
     };
 
+    if config.use_dummy {
+        let dummy = llm_core::backend::DummyBackend::new();
+        let meta = dummy.meta.clone();
+        return start_engine(Box::new(dummy), meta, tokenizer, Sampling::default(), config.block_pool_size);
+    }
+    if let Some(text) = llm_cli::missing_gpu_support() {
+        eprintln!("[llm-ffi] create_engine: {text}");
+    }
+    // A folder with a single GGUF file stands for that file.
+    let loaded = llm_cli::models::resolve(model_path).and_then(|path| {
+        let path = Path::new(&path);
+        let (backend, meta) = llm_cli::load_candle_backend(path, false, false, None)?;
+        Ok((backend, meta, Sampling::of(path)))
+    });
+    match loaded {
+        Ok((backend, meta, sampling)) => start_engine(backend, meta, tokenizer, sampling, config.block_pool_size),
+        Err(e) => {
+            eprintln!("[llm-ffi] create_engine: {e:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn start_engine(
+    backend: Box<dyn LlmBackend>,
+    meta: ModelMeta,
+    tokenizer: Option<Arc<LlmTokenizer>>,
+    sampling: Sampling,
+    block_pool_size: usize,
+) -> *mut c_void {
     // Multi-thread runtime: ServingEngine::new spawns a background driver
     // task and send_request spawns a per-request forwarding task, both of
     // which need worker threads distinct from whatever thread the C caller
@@ -178,13 +204,15 @@ fn create_engine_impl(config: EngineConfig) -> *mut c_void {
     // `block_on` anything.
     let engine = {
         let _guard = runtime.enter();
-        ServingEngine::new(backend, config.block_pool_size)
+        ServingEngine::new(backend, block_pool_size)
     };
 
     let context = Box::new(FfiEngineContext {
         runtime,
         engine,
         tokenizer,
+        meta,
+        sampling,
         pending: Mutex::new(HashMap::new()),
     });
     Box::into_raw(context) as *mut c_void
@@ -248,18 +276,25 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
     let tokenizer = match &context.tokenizer {
         Some(t) => t.clone(),
         None => {
-            eprintln!("[llm-ffi] send_request: engine has no tokenizer loaded (use_dummy engine?)");
+            eprintln!("[llm-ffi] send_request: this use_dummy engine was created without a tokenizer_path");
             return INVALID_SEQ_ID;
         }
     };
 
-    let prompt_tokens = match tokenizer.encode(prompt, true) {
+    if !(0.0..=f32::MAX).contains(&request.temperature) || !(0.0..=1.0).contains(&request.top_p) || request.max_tokens == 0 {
+        eprintln!("[llm-ffi] send_request: temperature must be at least 0, top_p from 0 to 1 and max_tokens at least 1");
+        return INVALID_SEQ_ID;
+    }
+
+    let mut prompt_tokens = match tokenizer.encode(prompt, true) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("[llm-ffi] send_request: failed to tokenize prompt: {:?}", e);
             return INVALID_SEQ_ID;
         }
     };
+
+    llm_cli::maybe_prepend_bos(&mut prompt_tokens, &context.meta);
 
     let seq_id = next_seq_id();
 
@@ -269,8 +304,8 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
         sample_params: SampleParams {
             temperature: request.temperature,
             top_p: request.top_p,
-            top_k: 40,
-            repetition_penalty: 1.1,
+            top_k: context.sampling.top_k,
+            repetition_penalty: context.sampling.repetition_penalty,
             max_new_tokens: request.max_tokens,
             ignore_eos: false,
         },
@@ -279,13 +314,18 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
         adapters: Default::default(),
     };
 
-    let rx = match context.engine.add_request_stream(infer_req) {
+    let events = match context.engine.add_request_stream(infer_req) {
         Ok(rx) => rx,
-        Err(_) => return INVALID_SEQ_ID,
+        Err(e) => {
+            eprintln!("[llm-ffi] send_request: {e:#}");
+            return INVALID_SEQ_ID;
+        }
     };
+    let skip = tokenizer.special_ids(&[]);
+    let answer = Answer { events, text: Detokenizer::new(tokenizer, skip) };
 
     if let Ok(mut map) = context.pending.lock() {
-        map.insert(seq_id, rx);
+        map.insert(seq_id, Some(answer));
     } else {
         context.engine.cancel_request(seq_id);
         return INVALID_SEQ_ID;
@@ -294,7 +334,8 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
     seq_id
 }
 
-/// Cancel an in-flight request and immediately free its KV blocks.
+/// Cancel an in-flight request and immediately free its KV blocks. A
+/// `poll_token` call that waits for it returns the end of the stream.
 ///
 /// # SAFETY: The caller must pass a valid engine pointer.
 #[no_mangle]
@@ -316,6 +357,9 @@ pub unsafe extern "C" fn cancel_request(engine: *mut c_void, seq_id: u64) {
 /// until one is available (this is a synchronous, C-callable function; a C
 /// caller cannot `.await`, so we `block_on` the owned runtime here).
 ///
+/// A `seq_id` that is unknown, already ended or being polled by another
+/// thread is an error, not the end of a stream.
+///
 /// # SAFETY: The caller must pass a valid engine pointer.
 #[no_mangle]
 pub unsafe extern "C" fn poll_token(engine: *mut c_void, seq_id: u64) -> GenerationResult {
@@ -336,45 +380,55 @@ fn poll_token_impl(engine: *mut c_void, seq_id: u64) -> GenerationResult {
     // aliasing `&mut` UB under concurrent FFI calls.
     let context = unsafe { &*(engine as *const FfiEngineContext) };
 
-    let tokenizer = match &context.tokenizer {
-        Some(t) => t.clone(),
-        None => return GenerationResult::error(),
-    };
-
-    let mut rx = match context.pending.lock() {
-        Ok(mut map) => match map.remove(&seq_id) {
-            Some(rx) => rx,
-            None => return GenerationResult::done(),
+    let mut answer = match context.pending.lock() {
+        Ok(mut map) => match map.get_mut(&seq_id).map(Option::take) {
+            Some(Some(answer)) => answer,
+            Some(None) => {
+                eprintln!("[llm-ffi] poll_token: another thread is polling seq {seq_id}");
+                return GenerationResult::error();
+            }
+            None => {
+                eprintln!("[llm-ffi] poll_token: seq {seq_id} is unknown or has ended");
+                return GenerationResult::error();
+            }
         },
         Err(_) => return GenerationResult::error(),
     };
 
-    let recv_result = context.runtime.block_on(rx.recv());
-
-    match recv_result {
-        Some(event) => {
-            if let Some(err_msg) = event.error {
-                eprintln!("[llm-ffi] poll_token seq {seq_id} error: {err_msg}");
-                return GenerationResult::error();
-            }
-            if !event.is_eos {
-                if let Ok(mut map) = context.pending.lock() {
-                    map.insert(seq_id, rx);
-                }
-            }
-            let text = tokenizer.decode(&[event.token_id], true).unwrap_or_default();
-            let c_string = match CString::new(text) {
-                Ok(c) => c,
-                Err(_) => CString::new(" ").unwrap_or_default(),
-            };
-            GenerationResult {
-                token: event.token_id,
-                text: c_string.into_raw(),
-                is_eos: event.is_eos,
-                is_error: false,
-            }
+    let event = context.runtime.block_on(answer.events.recv());
+    let Ok(mut map) = context.pending.lock() else {
+        return GenerationResult::error();
+    };
+    if !map.contains_key(&seq_id) {
+        return GenerationResult::done(); // cancelled meanwhile
+    }
+    let event = match event {
+        Some(TokenEvent { error: None, .. }) => event,
+        Some(TokenEvent { error: Some(e), .. }) => {
+            eprintln!("[llm-ffi] poll_token seq {seq_id} error: {e}");
+            None
         }
-        None => GenerationResult::done(),
+        None => {
+            eprintln!("[llm-ffi] poll_token seq {seq_id}: the engine stopped before the answer was complete");
+            None
+        }
+    };
+    let Some(event) = event else {
+        map.remove(&seq_id);
+        return GenerationResult::error();
+    };
+    // C strings cannot hold a zero byte.
+    let text = answer.text.push(event.token_id, event.is_eos).replace('\0', "");
+    if event.is_eos {
+        map.remove(&seq_id);
+    } else {
+        map.insert(seq_id, Some(answer));
+    }
+    GenerationResult {
+        token: event.token_id,
+        text: CString::new(text).unwrap_or_default().into_raw(),
+        is_eos: event.is_eos,
+        is_error: false,
     }
 }
 
@@ -460,5 +514,131 @@ mod tests {
         let result = unsafe { poll_token(std::ptr::null_mut(), 42) };
         assert!(result.is_error);
         assert!(result.text.is_null());
+    }
+
+    use llm_core::types::*;
+
+    /// Answers with the tokens of `ANSWER` in turn, slowly, then ends or panics.
+    struct Script {
+        panics: bool,
+        step: std::sync::atomic::AtomicUsize,
+        prompt: Arc<Mutex<Vec<u32>>>,
+    }
+    const ANSWER: [u32; 6] = [0, 1, 2, 3, 4, 5];
+
+    impl LlmBackend for Script {
+        fn load_weights(&mut self, _: &Path) -> anyhow::Result<ModelMeta> {
+            anyhow::bail!("nothing to load")
+        }
+        fn forward_pass(&self, b: &BatchInput) -> anyhow::Result<BatchOutput> {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if b.is_prefill[0] {
+                if let Ok(mut p) = self.prompt.lock() {
+                    p.clone_from(&b.token_ids);
+                }
+            }
+            let step = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(!self.panics || step < 2, "backend bug");
+            Ok(BatchOutput { seq_ids: b.seq_ids.clone(), next_tokens: vec![ANSWER[step % ANSWER.len()]], logits: None })
+        }
+        fn sample(&self, _: &[f32], _: &SampleParams, _: &[TokenId]) -> anyhow::Result<TokenId> {
+            Ok(0)
+        }
+        fn kv_cache_config(&self) -> KvCacheConfig {
+            llm_core::backend::DummyBackend::new().kv_cache_config()
+        }
+        fn name(&self) -> &str {
+            "script"
+        }
+    }
+
+    /// Words that carry their space, and a character of four byte tokens.
+    const TOKENIZER: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+        "normalizer":null,"pre_tokenizer":null,"post_processor":null,
+        "decoder":{"type":"Sequence","decoders":[
+            {"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"},{"type":"Fuse"},
+            {"type":"Strip","content":" ","start":1,"stop":0}]},
+        "model":{"type":"BPE","unk_token":null,"byte_fallback":true,"merges":[],
+            "vocab":{"▁Hello":0,"▁world":1,"<0xF0>":2,"<0x9F>":3,"<0x98>":4,"<0x80>":5,"h":6,"i":7}}}"#;
+
+    /// An engine, and the prompt tokens its backend sees.
+    fn scripted(panics: bool) -> (*mut c_void, Arc<Mutex<Vec<u32>>>) {
+        let prompt = Arc::new(Mutex::new(Vec::new()));
+        let backend = Script { panics, step: Default::default(), prompt: prompt.clone() };
+        let meta = ModelMeta { add_bos_token: true, bos_token_id: Some(5), ..llm_core::backend::DummyBackend::new().meta };
+        let tokenizer = Arc::new(LlmTokenizer::from_str(TOKENIZER).unwrap());
+        let engine = start_engine(Box::new(backend), meta, Some(tokenizer), Sampling::default(), 64);
+        assert!(!engine.is_null());
+        (engine, prompt)
+    }
+
+    fn send(engine: *mut c_void, max_tokens: usize, temperature: f32) -> u64 {
+        let prompt = CString::new("hi").unwrap();
+        unsafe { send_request(engine, ChatRequest { prompt: prompt.as_ptr(), temperature, top_p: 0.9, max_tokens }) }
+    }
+
+    fn poll(engine: *mut c_void, seq_id: u64) -> (String, bool, bool) {
+        let r = unsafe { poll_token(engine, seq_id) };
+        let text = cstr_to_str(r.text).unwrap_or_default().to_string();
+        unsafe { free_string(r.text) };
+        (text, r.is_eos, r.is_error)
+    }
+
+    #[test]
+    fn an_answer_arrives_whole_and_its_id_ends_with_it() {
+        let (engine, prompt) = scripted(false);
+        let seq = send(engine, 6, 0.0);
+        let parts: Vec<_> = (0..6).map(|_| poll(engine, seq)).collect();
+        assert_eq!(parts.iter().map(|p| p.0.as_str()).collect::<String>(), "Hello world😀");
+        assert_eq!(parts.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(), [[(false, false); 5].as_slice(), &[(true, false)]].concat());
+        assert_eq!(*prompt.lock().unwrap(), [5, 6, 7], "the model's BOS token is missing");
+        assert_eq!(poll(engine, seq), (String::new(), true, true));
+        assert_eq!(send(engine, 6, f32::NAN), INVALID_SEQ_ID);
+        assert_eq!(send(engine, 0, 0.0), INVALID_SEQ_ID);
+        unsafe { destroy_engine(engine) };
+    }
+
+    #[test]
+    fn a_crashed_engine_is_an_error_not_the_end_of_the_answer() {
+        let (engine, _) = scripted(true);
+        let seq = send(engine, 100, 0.0);
+        let last = loop {
+            let r = poll(engine, seq);
+            if r.1 {
+                break r;
+            }
+        };
+        assert!(last.2, "reported as a clean end");
+        assert_eq!(send(engine, 100, 0.0), INVALID_SEQ_ID);
+        unsafe { destroy_engine(engine) };
+    }
+
+    #[test]
+    fn a_second_poller_gets_an_error_and_a_cancelled_one_the_end() {
+        let (engine, _) = scripted(false);
+        let seq = send(engine, 1_000_000, 0.0);
+        let shared = engine as usize;
+        // Two threads poll the same id until each has seen an end or error.
+        let both: Vec<_> = (0..2)
+            .map(|_| {
+                std::thread::spawn(move || loop {
+                    let (_, end, error) = poll(shared as *mut c_void, seq);
+                    if error {
+                        break true;
+                    }
+                    if end {
+                        break false;
+                    }
+                })
+            })
+            .collect();
+        while both.iter().all(|t| !t.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe { cancel_request(engine, seq) };
+        let errors = both.into_iter().map(|t| t.join().unwrap()).filter(|e| *e).count();
+        assert!(errors >= 1, "both pollers saw a clean end");
+        assert!(poll(engine, seq).2);
+        unsafe { destroy_engine(engine) };
     }
 }

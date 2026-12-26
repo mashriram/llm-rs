@@ -147,24 +147,23 @@ pub fn log_compiled_backend_support() {
         cuda_compiled, metal_compiled
     );
 
-    let profile = llm_core::profile::HardwareProfile::get();
-    match profile.backend {
-        llm_core::profile::BackendChoice::Cuda if !cuda_compiled => {
-            warn!(
-                "HardwareProfile detected a CUDA-capable GPU, but this binary was compiled WITHOUT \
-                 --features cuda. Only CPU inference is available regardless of detected hardware. \
-                 Rebuild with --features cuda to use the GPU."
-            );
-        }
-        llm_core::profile::BackendChoice::Metal if !metal_compiled => {
-            warn!(
-                "HardwareProfile detected Metal (Apple Silicon), but this binary was compiled WITHOUT \
-                 --features metal. Only CPU inference is available regardless of detected hardware. \
-                 Rebuild with --features metal to use the GPU."
-            );
-        }
-        _ => {
-            info!("Detected hardware backend ({:?}) matches compiled-in support.", profile.backend);
-        }
+    match missing_gpu_support() {
+        Some(text) => warn!("{text}"),
+        None => info!("Detected hardware backend: {:?}", llm_core::profile::HardwareProfile::get().backend),
     }
+}
+
+/// What to tell the user if this machine has a GPU that this build cannot use.
+/// `HardwareProfile` does not say so: it only sees what is compiled in.
+pub fn missing_gpu_support() -> Option<String> {
+    let (gpu, feature) = if llm_core::profile::env_flag("LLM_FORCE_CPU") || cfg!(any(feature = "cuda", feature = "metal", feature = "vulkan")) {
+        return None;
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ("an Apple GPU", "metal")
+    } else if llm_core::profile::query_nvidia_smi().is_some() {
+        ("an NVIDIA GPU", "cuda")
+    } else {
+        return None;
+    };
+    Some(format!("this machine has {gpu}, but llm-rs was built without support for it and runs on the CPU; build it with `--features {feature}`"))
 }

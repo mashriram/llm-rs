@@ -2189,8 +2189,11 @@ dependencies = [
  "candle-core",
  "clap",
  "llm-core",
+ "rand 0.10.2",
  "serde",
  "serde_json",
+ "sha2",
+ "socket2",
  "sysinfo",
  "tokio",
  "tracing",
@@ -2228,6 +2231,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "llm-cli",
  "llm-core",
  "llm-scheduler",
  "rand 0.10.2",
@@ -2258,6 +2262,7 @@ name = "llm-py"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "llm-cli",
  "llm-core",
  "llm-scheduler",
