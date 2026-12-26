@@ -60,13 +60,14 @@ struct Model {
     inv_freq: Vec<Vec<f32>>,
 }
 
-fn build_model(vk: &VulkanContext, rng: &mut Rng) -> Model {
+/// `limit`: most bytes of a weight in one buffer.
+fn build_model(vk: &VulkanContext, rng: &mut Rng, limit: u64) -> Model {
     let mut mats = HashMap::new();
     let mut vectors = HashMap::new();
     let mut mat = |name: String, n: usize, k: usize, rng: &mut Rng| {
         let w = f16_round(&rng.vec(n * k, 1.0 / (k as f32).sqrt()));
         let bytes: Vec<u8> = w.iter().flat_map(|&x| f16::from_f32(x).to_le_bytes()).collect();
-        vk.upload_weight(&name, VkWeightFormat::F16, &bytes, n, k).unwrap();
+        vk.upload_weight_within(&name, VkWeightFormat::F16, &bytes, n, k, limit).unwrap();
         mats.insert(name, (w, n, k));
     };
     for l in 0..LAYERS.len() {
@@ -256,11 +257,21 @@ fn assert_close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
+    matches_reference(u64::MAX);
+}
+
+/// Every weight in pieces of 7 rows, as on a device that binds little at once.
+#[test]
+fn resident_program_with_weights_in_pieces_matches_cpu_reference() {
+    matches_reference((7 * D * 2 + 4) as u64);
+}
+
+fn matches_reference(limit: u64) {
     let Some(vk) = context() else { return };
     eprintln!("adapter: {:?}", VulkanContext::detect_adapter());
     let vk = Arc::new(vk);
     let mut rng = Rng(0x5eed);
-    let model = build_model(&vk, &mut rng);
+    let model = build_model(&vk, &mut rng, limit);
     let mut prog = DeviceProgram::new(&vk, spec(&model)).unwrap();
 
     // Sequence lengths over three steps: prefill 6 + 3, decode both, decode B
@@ -302,7 +313,7 @@ fn resident_program_rejects_mismatched_shapes() {
     let Some(vk) = context() else { return };
     let vk = Arc::new(vk);
     let mut rng = Rng(7);
-    let model = build_model(&vk, &mut rng);
+    let model = build_model(&vk, &mut rng, u64::MAX);
     let mut bad = spec(&model);
     if let Some(DeviceOp::MatMul { weight, .. }) = bad.ops.iter_mut().find(|op| matches!(op, DeviceOp::MatMul { .. })) {
         *weight = "0.down".into();
