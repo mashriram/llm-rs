@@ -384,6 +384,32 @@ fn reduce_dims(x: &Tensor, dims: &[i64]) -> Result<Vec<usize>> {
     dims.iter().map(|&d| norm_dim(d, x.rank())).collect()
 }
 
+/// The longest row candle's CUDA sort takes: it holds the row, padded to a
+/// power of two, in the 48 KB a block of threads shares.
+const CUDA_SORT_ROW: usize = 8192;
+
+/// Sorts the last dimension: values and where they were. Equal values stay in
+/// their order on every device, so that `topk` picks the same ones everywhere.
+/// The CPU and Metal sorts do that; candle's CUDA sort does not.
+fn sort_rows(x: &Tensor, descending: bool) -> Result<(Tensor, Tensor)> {
+    if !x.device().is_cuda() {
+        return Ok(x.sort_last_dim(!descending)?);
+    }
+    let n = x.dim(D::Minus1)?;
+    if n > CUDA_SORT_ROW || !matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+        let (values, at) = x.to_device(&Device::Cpu)?.sort_last_dim(!descending)?;
+        return Ok((values.to_device(x.device())?, at.to_device(x.device())?));
+    }
+    // The place breaks ties: it moves a value by far less than the distance to
+    // the next F32 (2^-24 of it, 1e-45 at zero), but by more than F64 rounds.
+    let wide = x.to_dtype(DType::F64)?.clamp(-1e39, 1e39)?;
+    let place = Tensor::arange(0u32, n as u32, x.device())?.to_dtype(DType::F64)?;
+    let by = ((wide.abs()? * 2f64.powi(-44))? + 1e-60)?.broadcast_mul(&place)?;
+    let keys = if descending { (wide - by)? } else { (wide + by)? };
+    let at = keys.contiguous()?.arg_sort_last_dim(!descending)?;
+    Ok((x.gather(&at, D::Minus1)?, at))
+}
+
 /// `index_select` that also takes a selection of nothing, which a GPU refuses
 /// to start a kernel for.
 fn pick(x: &Tensor, idx: &Tensor, dim: usize) -> Result<Tensor> {
@@ -1232,7 +1258,7 @@ where
             let d = norm_dim(c.i(if topk { 2 } else { 1 }, "dim", Some(-1))?, x.rank())?;
             let descending = if topk { c.b(3, "largest", true)? } else { c.b(2, "descending", false)? };
             let last = x.rank() - 1;
-            let (values, at) = x.transpose(d, last)?.contiguous()?.sort_last_dim(!descending)?;
+            let (values, at) = sort_rows(&x.transpose(d, last)?.contiguous()?, descending)?;
             let k = if topk { c.i(1, "k", None)? as usize } else { x.dim(d)? };
             let back = |t: Tensor| -> Result<Tensor> { Ok(t.narrow(last, 0, k)?.transpose(d, last)?.contiguous()?) };
             vec![back(values)?, back(at)?.to_dtype(DType::I64)?]
@@ -1447,6 +1473,41 @@ mod tests {
             1,
         )?;
         assert_eq!(o[0].to_vec2::<f32>()?, vec![vec![1., 3.], vec![6., 8.]]);
+        Ok(())
+    }
+
+    /// On the GPU when there is one: its own sort mixes equal values, and
+    /// takes rows of 8192 at most.
+    #[test]
+    fn sort_keeps_the_order_of_equal_values() -> Result<()> {
+        let device = Device::cuda_if_available(0)?;
+        for n in [7usize, 300, 8192, 9000] {
+            let rows: Vec<f32> = (0..2 * n)
+                .map(|i| match i * 7919 % 11 {
+                    0..5 => 0.0,
+                    5 => f32::NEG_INFINITY,
+                    6 => 1e-45,
+                    7 => 1.0,
+                    8 => 1.0 + f32::EPSILON,
+                    9 => -3e38,
+                    _ => f32::INFINITY,
+                })
+                .collect();
+            let x = Tensor::from_vec(rows.clone(), (2, n), &device)?;
+            for descending in [false, true] {
+                let (values, at) = sort_rows(&x, descending)?;
+                let (values, at) = (values.to_vec2::<f32>()?, at.to_vec2::<u32>()?);
+                for (r, row) in rows.chunks(n).enumerate() {
+                    let mut want: Vec<u32> = (0..n as u32).collect();
+                    want.sort_by(|&a, &b| {
+                        let o = row[a as usize].total_cmp(&row[b as usize]);
+                        if descending { o.reverse() } else { o }
+                    });
+                    assert!(at[r] == want, "row {r} of {n}, descending: {descending}");
+                    assert!(values[r].iter().zip(&want).all(|(v, &i)| *v == row[i as usize]));
+                }
+            }
+        }
         Ok(())
     }
 

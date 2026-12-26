@@ -405,7 +405,12 @@ impl CandleBackend {
         // Models with media encoders never compile to a device program.
         let logits = if let Some(res) = self.vk_resident.as_ref().filter(|_| !has_adapters) {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
-            self.resident_logits(&mut res.lock(), batch, &before)?
+            let logits = self.resident_logits(&mut res.lock(), batch, &before)?;
+            // The device keeps what lies between.
+            if let Some((_, acts)) = dump_acts.as_mut() {
+                acts.insert("logits".to_string(), logits.contiguous()?);
+            }
+            logits
         } else if is_whole_cuda_graph {
             let before: Vec<usize> = batch.seq_ids.iter().map(|&s| kv_cache.get_seq_len(s)).collect();
             let seq_slots = if self.has_ssm_ops {

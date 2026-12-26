@@ -300,6 +300,14 @@ def test(kind, args, d):
     off = float((got.reshape(-1, first.shape[0])[-1].float() - first).abs().max()) if got is not None else float("nan")
     # Weights and the KV cache are F16 with Vulkan.
     limit = 4e-3 * float(first.abs().max()) if args.device == "vulkan" else 1e-3 * spread
+    if args.device == "vulkan" and off >= limit:
+        # Some models round more than others: allow twice what transformers
+        # itself is off in F16. Last, as it changes the model.
+        text = torch.tensor([first_text or ids[: len(ids) - len(want)]])
+        with torch.no_grad(), first_of_equals():
+            half = float((model.half()(input_ids=text, use_cache=False).logits[0, -1].float() - first).abs().max())
+        facts["off_in_f16"] = round(half / spread, 7)
+        limit = max(limit, 2 * half)
     same = next((i for i, (a, b) in enumerate(zip(new, want)) if a != b), len(new))
     tie = same < len(new) and margins[same] < 0.01 * spread
     ok = off < limit and len(new) > 0 and (same == len(new) or tie)
