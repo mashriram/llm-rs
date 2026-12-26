@@ -57,7 +57,7 @@ impl CandleBackend {
                         .map(|i| batch.cu_seqlens[i + 1].saturating_sub(1))
                         .collect();
                     let idx_t = Tensor::from_vec(last_indices, num_seqs, in_t.device())?;
-                    in_t = in_t.index_select(&idx_t, 1)?.contiguous()?;
+                    in_t = in_t.contiguous()?.index_select(&idx_t, 1)?.contiguous()?;
                 }
                 let adapter_in = (!adapters.is_empty()).then(|| in_t.clone());
                 if let Some(x) = &adapter_in {

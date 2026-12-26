@@ -17,6 +17,15 @@ use crate::graph::ops::ComputeGraph;
 pub const GRAPH_IR_VERSION: u32 = 1;
 pub const GRAPH_IR_FILENAME: &str = "graph.ir.json";
 
+/// What the traced model computes for a short text: the lowest and the highest
+/// logits after its last token.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IrCheck {
+    pub tokens: Vec<u32>,
+    pub ids: Vec<usize>,
+    pub logits: Vec<f32>,
+}
+
 /// Versioned, self-describing computation graph sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphIr {
@@ -66,6 +75,16 @@ impl GraphIr {
             );
         }
         Ok(())
+    }
+
+    /// The exporter's reference logits; files of older exporters have none.
+    pub fn check(&self) -> Result<Option<IrCheck>> {
+        let Some(v) = self.meta.get("check") else { return Ok(None) };
+        let c: IrCheck = serde_json::from_value(v.clone()).with_context(|| format!("bad check in {GRAPH_IR_FILENAME}"))?;
+        if c.tokens.len() < 2 || c.ids.is_empty() || c.ids.len() != c.logits.len() {
+            bail!("bad check in {GRAPH_IR_FILENAME}");
+        }
+        Ok(Some(c))
     }
 
     pub fn to_file(&self, path: &Path) -> Result<()> {

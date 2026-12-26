@@ -495,7 +495,8 @@ impl CandleBackend {
                 let final_logit_softcapping = meta_f32_arch(&model.metadata, "final_logit_softcapping");
 
                 let ple_dim = meta_u32_arch(&model.metadata, "embedding_length_per_layer_input")
-                    .map(|v| v as usize);
+                    .map(|v| v as usize)
+                    .or((arch == "gemma4").then_some(0));
 
                 // Detect activation function from GGUF metadata first, then fall back to arch heuristic.
                 // GGUF key: "<arch>.feed_forward_type" (e.g. "llama.feed_forward_type" = "SiLU")

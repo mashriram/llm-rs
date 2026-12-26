@@ -39,7 +39,7 @@ impl CandleBackend {
         weights: &mut HashMap<String, Tensor>,
         quantized_weights: &HashMap<String, candle_core::quantized::QTensor>,
         packed_qmatmuls: HashMap<String, QMatMul>,
-    ) -> Result<ComputeGraph> {
+    ) -> Result<(ComputeGraph, Option<IrCheck>)> {
         // Build graph from ALL known weight names (dense + packed QMatMul + GGUF QTensor)
         let names: Vec<String> = if weights.is_empty() && packed_qmatmuls.is_empty() && self.group_q4.is_empty() {
             quantized_weights.keys().chain(self.host_tables.keys()).chain(&self.tied_table).cloned().collect()
@@ -73,7 +73,7 @@ impl CandleBackend {
                                 weights_map: &mut HashMap<String, Tensor>,
                                 dev: &Device,
                                 meta_ref: &ModelMeta|
-         -> Result<ComputeGraph> {
+         -> Result<(ComputeGraph, Option<IrCheck>)> {
             let mut ir = crate::graph::GraphIr::from_file(ir_file)?;
             if !is_gguf {
                 ir.check_checkpoint(ir_dir)?;
@@ -118,6 +118,10 @@ impl CandleBackend {
                     }
                 }
             }
+            if ir.task == "causal_lm" {
+                crate::graph::aten_mask::match_attention(&mut ir, meta_ref)
+                    .with_context(|| format!("the graph traced from this model's own code ({}) cannot run", ir_file.display()))?;
+            }
             let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
@@ -132,7 +136,8 @@ impl CandleBackend {
                 "Loaded declarative Graph IR from {} (model_type='{}', task='{}', {} operators)",
                 ir_file.display(), ir.model_type, ir.task, ir.graph.ops.len()
             );
-            Ok(ir.graph)
+            let check = ir.check()?;
+            Ok((ir.graph, check))
         };
 
         if self.tp_plan.is_some() && (ir_path.exists() || force_aten_ir) {
@@ -142,16 +147,15 @@ impl CandleBackend {
                 ir_path.display()
             ));
         }
-        let graph = if ir_path.exists() {
+        let (mut graph, check) = if ir_path.exists() {
             load_and_fuse_ir(&ir_path, weights, &self.device, &meta)?
         } else {
             let group = scan_tensors(&names)?;
             group.check_complete(meta)?;
             let g = build_graph(meta, &group);
             tracing::info!("Compute graph built: {} operators", g.ops.len());
-            g
+            (g, None)
         };
-        let mut graph = graph;
         if let Some(plan) = &self.tp_plan {
             let weight_len = |name: &str| -> Option<usize> {
                 weights
@@ -167,6 +171,46 @@ impl CandleBackend {
             tracing::info!("Fused {n_fused} elementwise blocks (gated activation / residual+RMSNorm)");
         }
 
-        Ok(graph)
+        Ok((graph, check))
+    }
+
+    /// Runs the text of a traced graph's sidecar, all but the last token as a
+    /// prompt and then the last one, and fails when the logits are not the
+    /// traced model's own.
+    pub(super) fn run_ir_check(&self, check: &IrCheck) -> Result<()> {
+        // No scheduler is running yet, so any id is free.
+        const SEQ: crate::types::SeqId = 0;
+        let n = check.tokens.len();
+        let blocks = n.div_ceil(self.kv_cache_config().block_size.max(1)) as u32;
+        let mut logits = Vec::new();
+        for (from, to) in [(0, n - 1), (n - 1, n)] {
+            let batch = BatchInput {
+                seq_ids: vec![SEQ],
+                token_ids: check.tokens[from..to].to_vec(),
+                cu_seqlens: vec![0, (to - from) as u32],
+                block_tables: vec![(0..blocks).collect()],
+                is_prefill: vec![from == 0],
+                media: vec![],
+                need_logits: vec![true],
+                sampling: vec![],
+                penalty_tokens: vec![],
+                adapters: vec![],
+            };
+            logits = self.forward_pass(&batch)?.logits.and_then(|mut l| l.pop()).unwrap_or_default();
+        }
+        self.clear_sequence(SEQ);
+        let (low, high) = check.logits.iter().fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+        // Wider than f16 rounding, narrower than a wrong mask or position.
+        let allowed = 0.03 * (high - low);
+        for (&id, want) in check.ids.iter().zip(&check.logits) {
+            let got = logits.get(id).copied().unwrap_or(f32::NAN);
+            if !((got - want).abs() <= allowed) {
+                bail!(
+                    "this architecture runs through a graph traced from transformers, and the engine does not compute what \
+                     the traced model does (logit {got} instead of {want}): the model is not supported"
+                );
+            }
+        }
+        Ok(())
     }
 }

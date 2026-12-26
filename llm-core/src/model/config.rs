@@ -353,7 +353,10 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
     // see `is_gemma_arch`'s doc comment for why this must not be duplicated independently.
     let is_gemma = crate::types::is_gemma_arch(model_type, &architectures);
 
-    let ple_dim = lookup("hidden_size_per_layer_input").and_then(|v| v.as_u64()).map(|v| v as usize);
+    // `Some` also selects Gemma-4's other math (value norm, unscaled scores),
+    // which its large models without per-layer embeddings share.
+    let ple_dim = lookup("hidden_size_per_layer_input").and_then(|v| v.as_u64()).map(|v| v as usize)
+        .or(arch.filter(|a| a.gguf.contains(&"gemma4")).map(|_| 0));
 
     // Real, generic BOS-prepending signal (not an `is_gemma` special case -
     // see `ModelMeta::add_bos_token`'s own doc comment): `bos_token_id` is

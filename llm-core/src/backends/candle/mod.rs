@@ -12,7 +12,7 @@ use crate::model::arch::{Arch, RopeOrder};
 use crate::model::config::parse_config;
 use crate::model::rope::{RopeScaling, RopeTable};
 use crate::sampler::sample_logits;
-use crate::graph::{ComputeGraph, Operator, scan_tensors, build_graph, map_gguf_name};
+use crate::graph::{ComputeGraph, IrCheck, Operator, scan_tensors, build_graph, map_gguf_name};
 use crate::backends::vision::VisionEncoder;
 use crate::backends::attention::{RmsNorm, RawKvCache, repeat_kv, rms_norm_no_scale};
 use crate::backends::weights::{ExecContext, WeightStore, meta_u32, meta_u32_arch, meta_f32_arch, find_meta_key};

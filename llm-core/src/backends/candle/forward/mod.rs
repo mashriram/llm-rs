@@ -612,7 +612,7 @@ impl CandleBackend {
             }
             let last: Vec<u32> = (0..num_seqs).map(|i| batch.cu_seqlens[i + 1] - 1).collect();
             let idx = Tensor::from_vec(last, num_seqs, logits.device())?;
-            logits.squeeze(0)?.index_select(&idx, 0)?
+            logits.squeeze(0)?.contiguous()?.index_select(&idx, 0)?
         };
         // Argmax on the device for every row (NaN-free rows; NaN logits are a
         // model bug surfaced elsewhere); only `num_seqs` ids cross to the host.

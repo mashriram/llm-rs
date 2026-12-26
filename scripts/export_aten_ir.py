@@ -637,6 +637,15 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         max_diff = (exp_logits.float() - ref_logits.float()).abs().max().item()
         _fail(f"exported CausalLM diverges from eager HF model (max_diff={max_diff:.6f})")
 
+    # The engine runs these tokens after loading and refuses the graph when it
+    # computes something else (a mask, scale or position it does not carry over).
+    vocab = ref_logits.shape[-1]
+    check_ids = torch.tensor([[(i * 7919 + 11) % vocab for i in range(32)]], dtype=torch.long)
+    with torch.no_grad():
+        check_logits = wrapper(check_ids, torch.arange(32)[None])[0, -1].float()
+    k = min(16, vocab)
+    picked = sorted({*check_logits.topk(k).indices.tolist(), *(-check_logits).topk(k).indices.tolist()})
+
     out_dir.mkdir(parents=True, exist_ok=True)
     sdpa_count = sum(1 for o in ops if "scaled_dot_product" in o.get("target", ""))
     ir = {
@@ -650,6 +659,11 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             "sdpa_layers": sdpa_count,
             "vocab_size": int(getattr(model.config, "vocab_size", 0) or 0),
             "checkpoint": checkpoint_fingerprint(model_dir),
+            "check": {
+                "tokens": check_ids[0].tolist(),
+                "ids": picked,
+                "logits": [float(check_logits[i]) for i in picked],
+            },
         },
         "graph": {"ops": ops},
     }
