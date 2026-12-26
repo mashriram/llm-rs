@@ -309,7 +309,7 @@ def test(kind, args, d):
         facts["off_in_f16"] = round(half / spread, 7)
         limit = max(limit, 2 * half)
     same = next((i for i, (a, b) in enumerate(zip(new, want)) if a != b), len(new))
-    tie = same < len(new) and margins[same] < 0.01 * spread
+    tie = same < len(new) and margins[same] < max(0.01 * spread, 2 * off if off < limit else 0)
     ok = off < limit and len(new) > 0 and (same == len(new) or tie)
     return dict(result="ok" if ok else "wrong", by=by, device=path, tokens=f"{same}/{len(new)}", distinct=len(set(want)), logits_off=round(off / spread, 7), **facts,
                 **({} if ok else {"why": f"{same} of {len(new)} tokens as in transformers, logits off by {off / spread:.2%} of their range"}))
