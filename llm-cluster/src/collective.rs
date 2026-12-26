@@ -176,7 +176,7 @@ fn welcome(s: &mut TcpStream, key: &str, world: usize) -> Result<(u8, usize, usi
     nonce[16..].copy_from_slice(&(world as u32).to_le_bytes());
     s.write_all(&[&nonce[..], &proof(key, b'A', &h, &nonce)].concat())?;
     let mut theirs = [0u8; 32];
-    s.read_exact(&mut theirs)?;
+    s.read_exact(&mut theirs).context("it closed the connection; does it have another LLM_TP_KEY?")?;
     if !same(&theirs, &proof(key, b'D', &h, &nonce)) {
         bail!("it has another LLM_TP_KEY");
     }
@@ -471,13 +471,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// What each rank of a group gets from [`TcpGroup::connect`].
-    fn connect_all(ranks: Vec<(usize, Vec<SocketAddr>, &'static str)>) -> Vec<Option<String>> {
-        let hs: Vec<_> = ranks
-            .into_iter()
-            .map(|(rank, peers, key)| std::thread::spawn(move || TcpGroup::connect(rank, &peers, key).err().map(|e| format!("{e:#}"))))
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Some("panicked".to_string()))).collect()
+    /// The first error of the ranks of a group. The others may wait for the
+    /// failed one until [`CONNECT_TIMEOUT`]: to them it is a rank not yet up.
+    fn first_error(ranks: Vec<(usize, Vec<SocketAddr>, &'static str)>) -> Result<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (rank, peers, key) in ranks {
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send(TcpGroup::connect(rank, &peers, key).err().map(|e| format!("{e:#}"))));
+        }
+        rx.recv_timeout(Duration::from_secs(30))?.ok_or_else(|| anyhow!("connected"))
     }
 
     #[test]
@@ -505,14 +507,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wrong_key_or_world_size_is_an_error_at_once() -> Result<()> {
-        let t = Instant::now();
         let peers = free_ports(2)?;
-        let errors = connect_all(vec![(0, peers.clone(), "one"), (1, peers, "two")]);
-        assert!(errors.iter().flatten().any(|e| e.contains("LLM_TP_KEY")), "{errors:?}");
+        let e = first_error(vec![(0, peers.clone(), "one"), (1, peers, "two")])?;
+        assert!(e.contains("LLM_TP_KEY"), "{e}");
         let peers = free_ports(3)?;
-        let errors = connect_all(vec![(0, peers[..2].to_vec(), "")].into_iter().chain([(1, peers, "")]).collect());
-        assert!(errors.iter().flatten().filter(|e| e.contains("world size")).count() == 2, "{errors:?}");
-        assert!(t.elapsed() < Duration::from_secs(30), "took {:?}", t.elapsed());
+        let e = first_error(vec![(0, peers[..2].to_vec(), ""), (1, peers, "")])?;
+        assert!(e.contains("world size"), "{e}");
         Ok(())
     }
 

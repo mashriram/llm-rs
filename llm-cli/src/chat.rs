@@ -23,9 +23,18 @@ use crate::api::{
     ChatResponseMessage, DeltaMessage, ToolCallDelta, Usage,
 };
 use crate::media::{expand_media_placeholders, extract_request_media};
-use crate::prompt::{maybe_prepend_bos, output_format, render_chat, ChatExtras};
+use crate::prompt::{encode_prompt, output_format, render_chat, ChatExtras};
 use crate::server::{bad_request_json, service_unavailable_json, AppState};
 use crate::tools::{tool_call, Piece, Splitter};
+
+/// Tokens generated for a request that sets no limit.
+const DEFAULT_MAX_TOKENS: usize = 128;
+/// Each token is checked against every stop string.
+const MAX_STOPS: usize = 64;
+const MAX_STOP_BYTES: usize = 1024;
+
+/// Decoding a file can take a few hundred MB.
+static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 const ENGINE_STOPPED: &str = "inference engine stopped before completing the request";
 
@@ -66,90 +75,83 @@ struct Admitted {
 
 /// Validates the body, builds the prompt and enqueues it. Every rejection is
 /// returned as the HTTP response to send.
-async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json::Value) -> Result<Admitted, Response> {
+async fn admit(state: &Arc<AppState>, usual: crate::models::Sampling, raw: serde_json::Value) -> Result<Admitted, Response> {
+    let refuse = |message: &str| bad_request_json(message, "invalid_request_error");
+    let mut raw = raw;
+    if let Some(fields) = raw.as_object_mut() {
+        // Clients send `null` for what they leave out.
+        fields.retain(|_, v| !v.is_null());
+    }
+    if let Some(what) = crate::api::unsupported(&raw) {
+        return Err(refuse(&format!("this server does not support {what}")));
+    }
     // Media first (borrows the raw body), then the typed request.
-    let media = extract_request_media(&raw).map_err(|e| bad_request_json(&e.to_string(), "invalid_request_error"))?;
+    let media = extract_request_media(&raw).map_err(|e| refuse(&e.to_string()))?;
     let extras = ChatExtras::of(&raw);
-    let req: ChatCompletionRequest = serde_json::from_value(raw).map_err(|e| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": { "message": format!("invalid request body: {e}"), "type": "invalid_request_error" } })),
-        )
-            .into_response()
-    })?;
+    let req: ChatCompletionRequest = serde_json::from_value(raw).map_err(|e| refuse(&format!("invalid request body: {e}")))?;
+    let asked = req.max_completion_tokens.or(req.max_tokens);
+    let sample_params = SampleParams {
+        temperature: req.temperature.unwrap_or(usual.temperature),
+        top_p: req.top_p.unwrap_or(usual.top_p),
+        top_k: req.top_k.unwrap_or(usual.top_k),
+        repetition_penalty: req.repetition_penalty.unwrap_or(usual.repetition_penalty),
+        max_new_tokens: 0,
+        ignore_eos: req.ignore_eos,
+    };
+    let stop_seqs: Vec<String> = req.stop.as_ref().map(|s| s.as_vec().into_iter().filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    check_limits(&sample_params, asked, state.max_tokens_limit, &stop_seqs).map_err(|e| refuse(&e))?;
+    if req.messages.is_empty() {
+        return Err(refuse("messages must hold at least one message"));
+    }
+
     let mut media_tokens = llm_core::media::MediaTokens::default();
     if !media.is_empty() {
         // Decode on a blocking thread: large images/audio must not stall the
         // async runtime, and a corrupt file must fail THIS request only.
+        let _turn = DECODERS.acquire().await;
         let (m, meta) = (media.clone(), state.meta.clone());
         match tokio::task::spawn_blocking(move || llm_core::media::inspect(&m, &meta)).await {
             Ok(Ok(t)) => media_tokens = t,
-            Ok(Err(e)) => return Err(bad_request_json(&format!("{e:#}"), "invalid_request_error")),
-            Err(e) => return Err(bad_request_json(&format!("media decode task failed: {e}"), "invalid_request_error")),
+            Ok(Err(e)) => return Err(refuse(&format!("{e:#}"))),
+            Err(e) => return Err(refuse(&format!("media decode task failed: {e}"))),
         }
-    }
-    if req.repetition_penalty.is_some_and(|p| !p.is_finite() || p <= 0.0) {
-        return Err(bad_request_json("repetition_penalty must be a positive number", "invalid_request_error"));
-    }
-    if let Some(requested) = req.max_tokens {
-        if requested == 0 {
-            return Err(bad_request_json("max_tokens must be at least 1", "invalid_request_error"));
-        }
-        if requested > state.max_tokens_limit {
-            return Err(bad_request_json(
-                &format!("max_tokens ({}) exceeds this server's limit of {}", requested, state.max_tokens_limit),
-                "invalid_request_error",
-            ));
-        }
-    }
-
-    if req.messages.is_empty() {
-        return Err(bad_request_json("messages must hold at least one message", "invalid_request_error"));
     }
 
     let seq_id = rand::random::<u64>();
-    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
-        && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    let max_new_tokens = req.max_tokens.unwrap_or(128);
-    let stop_seqs: Vec<String> = req
-        .stop
-        .as_ref()
-        .map(|s| s.as_vec().into_iter().filter(|x| !x.is_empty()).collect())
-        .unwrap_or_default();
-
-    let tools = req.tools.as_deref().filter(|_| has_tools);
-    let prompt = render_chat(&req.messages, tools, &extras, &state.meta);
-    let format = output_format(&state.meta);
-    let skip = state.tokenizer.special_ids(&format.markers());
-    let opened = format.opens_thinking(&prompt);
-    let splitter = Splitter::new(format, opened, tools);
-    let prompt = expand_media_placeholders(&prompt, &state.tokenizer, &media_tokens)
-        .map_err(|e| bad_request_json(&e.to_string(), "invalid_request_error"))?;
-    let prompt_tokens = match state.tokenizer.encode(&prompt, true) {
-        Ok(mut t) => {
-            maybe_prepend_bos(&mut t, &state.meta);
-            t
-        }
+    // A long conversation takes a while to render and tokenize.
+    let ChatCompletionRequest { messages, tools, tool_choice, .. } = &req;
+    let tools = tools.clone().filter(|t| !t.is_empty() && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none"));
+    let (messages, shared) = (messages.clone(), Arc::clone(state));
+    let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (meta, tokenizer) = (&shared.meta, &shared.tokenizer);
+        let prompt = render_chat(&messages, tools.as_deref(), &extras, meta)?;
+        let format = output_format(meta);
+        let skip = tokenizer.special_ids(&format.markers());
+        let opened = format.opens_thinking(&prompt);
+        let splitter = Splitter::new(format, opened, tools.as_deref());
+        let prompt = expand_media_placeholders(&prompt, tokenizer, &media_tokens)?;
+        let prompt_tokens = encode_prompt(&prompt, tokenizer, meta)?;
+        llm_core::media::check_placeholders(&prompt_tokens, &media_tokens)?;
+        Ok((prompt_tokens, splitter, skip))
+    });
+    let (prompt_tokens, splitter, skip) = match prepared.await {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return Err(refuse(&format!("{e:#}"))),
         Err(e) => {
-            error!("Failed to encode prompt: {:?}", e);
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Failed to encode prompt").into_response());
+            error!("building the prompt failed: {e}");
+            let body = json!({ "error": { "message": "building the prompt failed", "type": "server_error" } });
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response());
         }
     };
-    if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &media_tokens) {
-        return Err(bad_request_json(&format!("{e:#}"), "invalid_request_error"));
-    }
     let prompt_token_count = prompt_tokens.len();
     if prompt_token_count == 0 {
-        return Err(bad_request_json("prompt encoded to zero tokens", "invalid_request_error"));
+        return Err(refuse("prompt encoded to zero tokens"));
     }
-    if state.meta.max_seq_len > 0 && prompt_token_count + max_new_tokens > state.meta.max_seq_len {
-        return Err(bad_request_json(
-            &format!(
-                "prompt ({}) + max_tokens ({}) exceeds model context window ({})",
-                prompt_token_count, max_new_tokens, state.meta.max_seq_len
-            ),
-            "invalid_request_error",
-        ));
+    let context = state.context_tokens();
+    let room = context.saturating_sub(prompt_token_count);
+    let max_new_tokens = asked.unwrap_or(DEFAULT_MAX_TOKENS.min(state.max_tokens_limit).min(room.max(1)));
+    if max_new_tokens > room {
+        return Err(refuse(&format!("prompt ({prompt_token_count}) + max_tokens ({max_new_tokens}) exceeds the context window ({context})")));
     }
 
     // `model` naming a loaded adapter or a blend selects it. Without adapters
@@ -185,14 +187,7 @@ async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json
     let infer_req = InferRequest {
         seq_id,
         prompt_tokens,
-        sample_params: SampleParams {
-            temperature: req.temperature.unwrap_or(usual.temperature),
-            top_p: req.top_p.unwrap_or(usual.top_p),
-            top_k: req.top_k.unwrap_or(usual.top_k),
-            repetition_penalty: req.repetition_penalty.unwrap_or(usual.repetition_penalty),
-            max_new_tokens,
-            ignore_eos: req.ignore_eos,
-        },
+        sample_params: SampleParams { max_new_tokens, ..sample_params },
         max_new_tokens,
         media,
         adapters,
@@ -201,7 +196,11 @@ async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json
     // Dedicated O(1) per-sequence channel (immune to broadcast lag) + RAII cancel guard.
     let token_rx = state.engine.add_request_stream(infer_req).map_err(|e| {
         let msg = e.to_string();
-        error!("Failed to enqueue request: {}", msg);
+        warn!("request refused: {msg}");
+        if e.is::<llm_scheduler::engine::QueueFull>() {
+            let body = Json(json!({ "error": { "message": msg, "type": "rate_limit_error" } }));
+            return (StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER, "1")], body).into_response();
+        }
         service_unavailable_json(&msg)
     })?;
     let guard = CancelGuard::new(state.engine.clone(), seq_id);
@@ -220,6 +219,28 @@ async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json
         token_rx,
         guard,
     })
+}
+
+/// Whether the numbers of a request make sense, and what is wrong if not.
+fn check_limits(p: &SampleParams, max_tokens: Option<usize>, limit: usize, stops: &[String]) -> Result<(), String> {
+    if !(0.0..=100.0).contains(&p.temperature) {
+        return Err("temperature must be between 0 and 100".to_string());
+    }
+    if !(p.top_p > 0.0 && p.top_p <= 1.0) {
+        return Err("top_p must be above 0 and at most 1".to_string());
+    }
+    if !(p.repetition_penalty > 0.0 && p.repetition_penalty <= 100.0) {
+        return Err("repetition_penalty must be above 0 and at most 100".to_string());
+    }
+    match max_tokens {
+        Some(0) => return Err("max_tokens must be at least 1".to_string()),
+        Some(n) if n > limit => return Err(format!("max_tokens ({n}) exceeds this server's limit of {limit}")),
+        _ => {}
+    }
+    if stops.len() > MAX_STOPS || stops.iter().any(|s| s.len() > MAX_STOP_BYTES) {
+        return Err(format!("stop takes at most {MAX_STOPS} strings of at most {MAX_STOP_BYTES} bytes"));
+    }
+    Ok(())
 }
 
 /// Finds the first stop string in text that arrives in parts.
@@ -275,7 +296,10 @@ impl<'a> Output<'a> {
         }
         pieces.extend(self.splitter.finish());
         self.count(&pieces);
-        let reason = if self.calls > 0 {
+        let reason = if !stopped && event.finish_reason.as_deref() == Some("length") {
+            // Also with calls: more of them, or of the answer, may be missing.
+            "length".to_string()
+        } else if self.calls > 0 {
             "tool_calls".to_string()
         } else if stopped {
             "stop".to_string()
@@ -321,31 +345,38 @@ fn stream_response(state: &Arc<AppState>, adm: Admitted, timeout_secs: u64) -> R
             Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
         };
         let failure = |message: &str, kind: &str| Event::default().data(json!({ "error": { "message": message, "type": kind } }).to_string());
-        // When a send fails the client is gone; `guard` then cancels the work.
+        // When a send fails the client is gone, or has read nothing until the
+        // deadline; `guard` then cancels the work.
+        let send = async |event: Event| matches!(tokio::time::timeout_at(deadline, tx.send(event)).await, Ok(Ok(())));
         let start = DeltaMessage { role: Some("assistant".to_string()), content: Some(String::new()), ..Default::default() };
-        if tx.send(chunk(start, None, None)).await.is_err() {
+        if !send(chunk(start, None, None)).await {
             return;
         }
         let mut sent_calls = 0;
         loop {
-            let event = match tokio::time::timeout_at(deadline, token_rx.recv()).await {
+            let next = tokio::select! {
+                next = tokio::time::timeout_at(deadline, token_rx.recv()) => next,
+                // Noticed here too: a long prompt sends nothing for a while.
+                () = tx.closed() => return,
+            };
+            let event = match next {
                 Ok(Some(event)) => event,
                 Ok(None) => {
                     // The engine removes a sender only after a terminal event,
                     // so a close without one means the engine itself stopped.
                     guard.disarm();
-                    let _ = tx.send(failure(ENGINE_STOPPED, "server_error")).await;
+                    send(failure(ENGINE_STOPPED, "server_error")).await;
                     return;
                 }
                 Err(_) => {
                     warn!("stream for seq_id {} timed out after {}s", seq_id, timeout_secs);
-                    let _ = tx.send(failure("request timed out", "timeout_error")).await;
+                    let _ = tx.try_send(failure("request timed out", "timeout_error"));
                     return;
                 }
             };
             if let Some(message) = &event.error {
                 guard.disarm();
-                let _ = tx.send(failure(message, "server_error")).await;
+                send(failure(message, "server_error")).await;
                 return;
             }
             let (pieces, end) = output.token(&event);
@@ -360,7 +391,7 @@ fn stream_response(state: &Arc<AppState>, adm: Admitted, timeout_secs: u64) -> R
                         DeltaMessage { tool_calls: Some(vec![ToolCallDelta { index, call }]), ..Default::default() }
                     }
                 };
-                if tx.send(chunk(delta, None, None)).await.is_err() {
+                if !send(chunk(delta, None, None)).await {
                     return;
                 }
             }
@@ -368,8 +399,8 @@ fn stream_response(state: &Arc<AppState>, adm: Admitted, timeout_secs: u64) -> R
                 if event.is_eos {
                     guard.disarm(); // otherwise a stop string ended it early: cancel the rest
                 }
-                let _ = tx.send(chunk(DeltaMessage::default(), Some(reason), Some(output.usage(prompt_token_count)))).await;
-                let _ = tx.send(Event::default().data("[DONE]")).await;
+                send(chunk(DeltaMessage::default(), Some(reason), Some(output.usage(prompt_token_count)))).await;
+                send(Event::default().data("[DONE]")).await;
                 return;
             }
         }
@@ -401,8 +432,13 @@ async fn complete_response(state: &AppState, adm: Admitted, timeout_secs: u64) -
             guard.disarm();
             // Device memory exhaustion is transient: 503 so clients and load
             // balancers back off and retry.
-            let transient = message.contains("OUT_OF_MEMORY");
-            let status = if transient { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR };
+            let status = if message.contains("OUT_OF_MEMORY") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if message.contains("is not loaded") {
+                StatusCode::NOT_FOUND // the adapter was unloaded meanwhile
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
             return failure(status, message, "server_error");
         }
         let (pieces, end) = output.token(&event);

@@ -24,12 +24,12 @@ use pyo3::prelude::*;
 use llm_cli::models::Sampling;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::{InferRequest, ModelMeta, SampleParams, SeqId, TokenId};
-use llm_scheduler::engine::ServingEngine;
+use llm_scheduler::engine::{QueueFull, ServingEngine};
 
 // Reuse the exact same chat-template rendering `llm-cli`'s HTTP server and
 // chat TUI use, rather than a third independent (and, per a prior audit,
 // inevitably drifting) copy of this logic.
-use llm_cli::{maybe_prepend_bos, render_prompt, ChatMessage};
+use llm_cli::{encode_prompt, maybe_prepend_bos, render_prompt, ChatMessage};
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() > n {
@@ -284,17 +284,16 @@ impl LLM {
 
         let mut requests = Vec::with_capacity(prompts.len());
         for prompt in &prompts {
-            let rendered = if apply_chat_template {
+            let prompt_tokens = if apply_chat_template {
                 let messages = [ChatMessage { role: "user".to_string(), content: prompt.clone() }];
-                render_prompt(&messages, &self.meta)
+                render_prompt(&messages, &self.meta).and_then(|p| encode_prompt(&p, &self.tokenizer, &self.meta))
             } else {
-                prompt.clone()
-            };
-            let mut prompt_tokens = self
-                .tokenizer
-                .encode(&rendered, true)
-                .map_err(|e| PyRuntimeError::new_err(format!("failed to tokenize prompt: {e:#}")))?;
-            maybe_prepend_bos(&mut prompt_tokens, &self.meta);
+                self.tokenizer.encode(prompt, true).map(|mut tokens| {
+                    maybe_prepend_bos(&mut tokens, &self.meta);
+                    tokens
+                })
+            }
+            .map_err(|e| PyRuntimeError::new_err(format!("failed to tokenize prompt: {e:#}")))?;
             requests.push(InferRequest {
                 seq_id: self.next_seq_id.fetch_add(1, Ordering::Relaxed),
                 prompt_tokens,
@@ -444,7 +443,7 @@ async fn run_one(engine: &ServingEngine, eos_token_ids: &[u32], request: InferRe
         match engine.add_request_stream(request.clone()) {
             Ok(events) => break events,
             // Its queue is full: other threads generate as well.
-            Err(_) if engine.is_alive() => tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(e) if e.is::<QueueFull>() => tokio::time::sleep(Duration::from_millis(10)).await,
             Err(e) => return Err(PyRuntimeError::new_err(format!("{e:#}"))),
         }
     };

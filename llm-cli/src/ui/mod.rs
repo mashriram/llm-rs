@@ -4,13 +4,15 @@
 //! This process holds no model. Downloads (`llm pull`) and the server
 //! (`llm serve`) run as child processes, so a failed load or a crash leaves
 //! the page working and its message readable. Requests for the running model
-//! (`/v1/*`, `/metrics`, `/dashboard`) are passed on to it. Chats are kept in
+//! (`/v1/*`, `/metrics`) are passed on to it. Chats are kept in
 //! an SQLite file on this machine.
 //!
 //! It starts programs, so it listens on this machine only, refuses requests
-//! other web sites could make a browser send, and answers only browsers that
-//! once opened the address with the key it prints (see `guard`). Without the
-//! key, other users of a shared machine could read chats.
+//! other web sites could make a browser send, and answers only pages that hold
+//! the key of the address it prints (see `guard`). Without the key, other users
+//! of a shared machine could read chats. So the key must not show in a process
+//! list or reach another port: a browser gets it from a private file and keeps
+//! it in the page's own storage, as cookies go to every port of a machine.
 
 pub mod manage;
 mod mcp;
@@ -22,10 +24,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -83,6 +85,8 @@ impl Jobs for Vec<Job> {
 pub struct Ui {
     dirs: Vec<PathBuf>,
     http: reqwest::Client,
+    /// For the model server.
+    local: reqwest::Client,
     server: Mutex<Option<Running>>,
     jobs: Mutex<Vec<Job>>,
     store: Mutex<Store>,
@@ -108,6 +112,15 @@ impl From<anyhow::Error> for Failure {
 
 fn refuse(message: impl Into<String>) -> Failure {
     Failure(StatusCode::BAD_REQUEST, message.into())
+}
+
+/// For requests to `url`. A proxy set for the internet cannot reach a server
+/// on this machine, and is not to see what is sent to it.
+pub(crate) fn client_for(url: &str) -> reqwest::ClientBuilder {
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string));
+    let here = host.is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    let client = reqwest::Client::builder();
+    if here { client.no_proxy() } else { client }
 }
 
 type Answer = Result<Json<Value>, Failure>;
@@ -143,15 +156,41 @@ fn follow(mut from: impl AsyncReadExt + Unpin + Send + 'static, log: Log) {
     });
 }
 
+/// Set for the programs the page starts: their input ends when the page does,
+/// even if it was killed and could not end them.
+const FROM_PAGE: &str = "LLM_FROM_PAGE";
+
+/// Calls `then` once the page that started this program is gone. Never for a
+/// program started in another way, whose input may be closed from the start.
+pub fn when_page_ends(then: impl FnOnce() + Send + 'static) {
+    if std::env::var_os(FROM_PAGE).is_some() {
+        std::thread::spawn(move || {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
+            then();
+        });
+    }
+}
+
+/// This program's file, to start it again.
+fn program() -> Result<PathBuf> {
+    let file = std::env::current_exe()?;
+    ensure!(file.exists(), "llm was updated or moved while this page was running: end `llm ui` and start it again");
+    Ok(file)
+}
+
 fn spawn(args: &[&std::ffi::OsStr], env: &[(&str, &str)]) -> Result<(Child, Log)> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = Command::new(program()?)
         .args(args)
+        // The page would not know that key, and the model would refuse it.
+        .env_remove("LLM_API_KEY")
         .envs(env.iter().copied())
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .env(FROM_PAGE, "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        // A download ends with its input, after removing its unfinished file.
+        .kill_on_drop(!args.iter().any(|a| *a == "pull"))
         .spawn()
         .context("cannot start the llm program")?;
     let log = Log::default();
@@ -183,7 +222,7 @@ impl Ui {
 
 async fn state(State(ui): State<Shared>) -> Answer {
     if let ("loading", Some(port)) = ui.server_state() {
-        let up = ui.http.get(format!("http://127.0.0.1:{port}/health")).timeout(Duration::from_millis(500)).send().await;
+        let up = ui.local.get(format!("http://127.0.0.1:{port}/health")).timeout(Duration::from_millis(500)).send().await;
         if up.is_ok_and(|r| r.status().is_success()) {
             if let Some(r) = ui.server.lock().as_mut().filter(|r| r.port == port) {
                 r.ready = true;
@@ -191,7 +230,7 @@ async fn state(State(ui): State<Shared>) -> Answer {
         }
     }
     let (status, port) = ui.server_state();
-    let server = ui.server.lock().as_ref().map(|r| (r.model.clone(), r.log.lock().iter().rev().take(40).rev().cloned().collect::<Vec<_>>()));
+    let server = ui.server.lock().as_ref().map(|r| ((r.model.clone(), r.path.clone()), r.log.lock().iter().rev().take(40).rev().cloned().collect::<Vec<_>>()));
     let jobs: Vec<Value> = ui
         .jobs
         .lock()
@@ -210,9 +249,10 @@ async fn state(State(ui): State<Shared>) -> Answer {
         .collect();
     let u = ui.clone();
     let models = tokio::task::spawn_blocking(move || u.models()).await.map_err(|e| anyhow!(e))?;
-    let (model, log) = server.unzip();
+    let (which, log) = server.unzip();
+    let (model, path) = which.unzip();
     let shared = ui.server.lock().as_ref().is_some_and(|r| r.shared);
-    Ok(Json(json!({ "server": { "state": status, "port": port, "model": model, "log": log, "shared": shared }, "jobs": jobs, "models": models })))
+    Ok(Json(json!({ "server": { "state": status, "port": port, "model": model, "path": path, "log": log, "shared": shared }, "jobs": jobs, "models": models })))
 }
 
 #[derive(Deserialize)]
@@ -252,6 +292,7 @@ async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
     if req.shared && key.is_none() {
         return Err(refuse("set a key before you let other computers in"));
     }
+    program()?; // or the running model would be ended for nothing
     ui.end_server().await;
     let host = if req.shared { "0.0.0.0" } else { "127.0.0.1" };
     let port = std::net::TcpListener::bind((host, req.port.unwrap_or(0)))
@@ -274,6 +315,9 @@ async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
     }
     // A chat is sent whole each time, with its images and clips.
     args.push(format!("--max-body-bytes={MAX_BODY}").into());
+    // The user sees the answer grow and can stop it, so neither a clock nor
+    // the usual limit does; a slow computer takes long for a long answer.
+    args.extend(["--request-timeout-secs=86400".into(), "--max-tokens-limit=1048576".into()]);
     // With an adapter folder the server is strict about model names, which
     // other programs often leave at some default. So only if it is of use.
     // The server follows no link out of these, so a linked adapter is named.
@@ -320,7 +364,7 @@ async fn bench(State(ui): State<Shared>, Json(c): Json<Chosen>) -> Answer {
 
 /// What `llm devices` finds.
 async fn device() -> Answer {
-    let out = Command::new(std::env::current_exe().map_err(|e| anyhow!(e))?).arg("devices").env("NO_COLOR", "1").output().await.map_err(|e| anyhow!(e))?;
+    let out = Command::new(program()?).arg("devices").env("NO_COLOR", "1").output().await.map_err(|e| anyhow!(e))?;
     Ok(Json(json!({ "text": String::from_utf8_lossy(&out.stdout) })))
 }
 
@@ -371,10 +415,23 @@ async fn files(State(ui): State<Shared>, Query(s): Query<Search>) -> Answer {
     }
     let tree = hub(&ui.http, &format!("models/{}/tree/main", s.q), &[]).await?;
     let all: Vec<(&str, u64)> = tree.as_array().into_iter().flatten().filter_map(|f| Some((f["path"].as_str()?, f["size"].as_u64().unwrap_or(0)))).collect();
-    let gguf: Vec<Value> =
-        all.iter().filter(|(p, _)| p.ends_with(".gguf") && !p.contains("mmproj")).map(|(p, b)| json!({ "file": p, "bytes": b })).collect();
+    let gguf = versions(&all);
     let safetensors: u64 = all.iter().filter(|(p, _)| p.ends_with(".safetensors")).map(|(_, b)| b).sum();
     Ok(Json(json!({ "gguf": gguf, "safetensors": safetensors })))
+}
+
+/// The GGUF files among `all`. One that was cut up is one entry, marked, as it
+/// cannot be loaded.
+fn versions(all: &[(&str, u64)]) -> Vec<Value> {
+    let mut out: Vec<(&str, u64, bool)> = Vec::new();
+    for &(path, bytes) in all.iter().filter(|(p, _)| p.ends_with(".gguf") && !p.contains("mmproj")) {
+        let front = models::piece_of(path);
+        match out.iter_mut().find(|o| front.is_some_and(|f| f == o.0)) {
+            Some(o) => o.1 += bytes,
+            None => out.push((front.unwrap_or(path), bytes, front.is_some())),
+        }
+    }
+    out.into_iter().map(|(file, bytes, pieces)| json!({ "file": file, "bytes": bytes, "pieces": pieces })).collect()
 }
 
 #[derive(Deserialize)]
@@ -390,9 +447,8 @@ async fn pull(State(ui): State<Shared>, Json(p): Json<Pull>) -> Answer {
     if ui.jobs.lock().iter().any(|j| j.repo == p.repo && j.done.is_none()) {
         return Err(refuse("that model is already downloading"));
     }
-    let name = p.repo.split_once('/').map_or(p.repo.as_str(), |(_, n)| n);
-    let to = ui.dirs.first().ok_or_else(|| anyhow!("no models folder"))?.join(name);
-    let mut args: Vec<&std::ffi::OsStr> = vec!["pull".as_ref(), p.repo.as_ref(), "--output-dir".as_ref(), to.as_os_str()];
+    let to = ui.dirs.first().ok_or_else(|| anyhow!("no models folder"))?;
+    let mut args: Vec<&std::ffi::OsStr> = vec!["pull".as_ref(), p.repo.as_ref(), "--models-dir".as_ref(), to.as_os_str()];
     if let Some(f) = &p.file {
         args.extend::<[&std::ffi::OsStr; 2]>(["--quant".as_ref(), f.as_ref()]);
     }
@@ -401,12 +457,15 @@ async fn pull(State(ui): State<Shared>, Json(p): Json<Pull>) -> Answer {
 }
 
 async fn cancel(State(ui): State<Shared>, UrlPath(id): UrlPath<u64>) -> Answer {
-    let job = {
+    let mut job = {
         let mut jobs = ui.jobs.lock();
         let at = jobs.iter().position(|j| j.id == id).ok_or_else(|| Failure(StatusCode::NOT_FOUND, "no such download".into()))?;
         jobs.remove(at)
     };
-    drop(job); // ends the process if it still runs
+    // Waiting closes its input, at which it cleans up and ends.
+    if tokio::time::timeout(Duration::from_secs(5), job.child.wait()).await.is_err() {
+        job.child.kill().await.ok();
+    }
     Ok(Json(json!({})))
 }
 
@@ -423,7 +482,7 @@ async fn forward(State(ui): State<Shared>, req: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return Failure(StatusCode::PAYLOAD_TOO_LARGE, "the request is too large".into()).into_response();
     };
-    let mut out = ui.http.request(parts.method, format!("http://127.0.0.1:{port}{path}")).body(body);
+    let mut out = ui.local.request(parts.method, format!("http://127.0.0.1:{port}{path}")).body(body);
     if let Some(key) = ui.server.lock().as_ref().and_then(|r| r.key.as_ref()) {
         out = out.bearer_auth(key);
     }
@@ -459,28 +518,40 @@ async fn new_chat(State(ui): State<Shared>, Json(c): Json<NewChat>) -> Answer {
 }
 
 async fn chat(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>) -> Answer {
-    Ok(Json(json!(ui.store.lock().messages(id)?)))
+    let store = ui.store.lock();
+    let rev = store.rev(id)?.ok_or_else(|| Failure(StatusCode::NOT_FOUND, "no such chat".into()))?;
+    Ok(Json(json!({ "rev": rev, "messages": store.messages(id)? })))
 }
 
-async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(m): Json<Message>) -> Answer {
+/// The revision of the chat that the page shows.
+#[derive(Deserialize)]
+struct Seen {
+    rev: i64,
+}
+
+/// The new revision, or why nothing was written.
+fn written(done: bool, seen: Seen) -> Answer {
+    if !done {
+        return Err(Failure(StatusCode::CONFLICT, "this chat was changed or deleted in another tab: open it again from the list".into()));
+    }
+    Ok(Json(json!({ "rev": seen.rev + 1 })))
+}
+
+async fn add_message(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Query(seen): Query<Seen>, Json(m): Json<Message>) -> Answer {
     if !known_role(&m.role) {
         return Err(refuse("unknown role"));
     }
-    if !ui.store.lock().add(id, &m)? {
-        return Err(Failure(StatusCode::NOT_FOUND, "no such chat".into()));
-    }
-    Ok(Json(json!({})))
+    let done = ui.store.lock().add(id, seen.rev, &m)?;
+    written(done, seen)
 }
 
 /// Replaces a chat's messages: after an edit, a deletion or another try.
-async fn set_messages(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Json(all): Json<Vec<Message>>) -> Answer {
+async fn set_messages(State(ui): State<Shared>, UrlPath(id): UrlPath<i64>, Query(seen): Query<Seen>, Json(all): Json<Vec<Message>>) -> Answer {
     if all.iter().any(|m| !known_role(&m.role)) {
         return Err(refuse("unknown role"));
     }
-    if !ui.store.lock().replace(id, &all)? {
-        return Err(Failure(StatusCode::NOT_FOUND, "no such chat".into()));
-    }
-    Ok(Json(json!({})))
+    let done = ui.store.lock().replace(id, seen.rev, &all)?;
+    written(done, seen)
 }
 
 fn known_role(role: &str) -> bool {
@@ -546,13 +617,12 @@ async fn call_tool(State(ui): State<Shared>, Json(c): Json<CallTool>) -> Answer 
     Ok(Json(json!({ "text": text, "failed": failed })))
 }
 
-/// Lets through what this page itself sends. The host must be this machine by
-/// name, which defeats sites that point their own name at it, and whatever
-/// changes something needs a header other sites cannot send.
-fn allowed(method: &Method, headers: &HeaderMap) -> bool {
+/// Whether the request names this machine as its host, which defeats sites that
+/// point their own name at it.
+fn allowed(headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(n, _)| n);
-    matches!(name, "127.0.0.1" | "localhost" | "[::1]") && (matches!(*method, Method::GET | Method::HEAD) || headers.contains_key("x-llm-ui"))
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 /// A new empty file that only this user can read, from its first moment.
@@ -565,6 +635,9 @@ fn private_file(path: &Path) -> Result<std::fs::File> {
     new.open(path).with_context(|| format!("cannot create {}", path.display()))
 }
 
+/// The header with the key. Other sites cannot send it.
+const KEY: &str = "x-llm-ui";
+/// Held the key before that, and is removed from browsers that still have it.
 const COOKIE: &str = "llm_ui";
 
 /// The page's key: random, readable by this user only, and kept so that a
@@ -582,19 +655,20 @@ fn page_key(file: &Path) -> Result<String> {
     Ok(key)
 }
 
-fn signed_in(headers: &HeaderMap, key: &str) -> bool {
+fn old_cookie(headers: &HeaderMap, key: &str) -> bool {
     let sent = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
     sent.filter_map(|c| c.trim().split_once('=')).any(|(name, value)| name == COOKIE && value == key)
 }
 
 async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware::Next) -> Response {
-    if allowed(req.method(), req.headers()) {
-        if req.uri().path() == "/" && req.uri().query().and_then(|q| q.strip_prefix("key=")) == Some(&*key) {
-            // The key leaves the address bar and the history at once.
-            let cookie = format!("{COOKIE}={key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
-            return (StatusCode::SEE_OTHER, [(header::LOCATION, "/".to_string()), (header::SET_COOKIE, cookie)]).into_response();
+    if allowed(req.headers()) {
+        // The page itself is no secret, and takes the key from its address.
+        let page = req.uri().path() == "/";
+        if page && old_cookie(req.headers(), &key) {
+            let gone = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+            return (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/?key={key}")), (header::SET_COOKIE, gone)]).into_response();
         }
-        if !signed_in(req.headers(), &key) {
+        if !page && req.headers().get(KEY).is_none_or(|k| k.as_bytes() != key.as_bytes()) {
             const HELP: &str = "open the address that llm ui printed in its terminal; it contains the key to this page";
             return Failure(StatusCode::UNAUTHORIZED, HELP.into()).into_response();
         }
@@ -608,13 +682,14 @@ async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware
 }
 
 /// The page and its API, over models in `dirs` and chats in the file
-/// `chats_file`, next to `mcp.json` with the tools. Answers only browsers that
-/// opened `/?key=` with `key`.
+/// `chats_file`, next to `mcp.json` with the tools. Answers only requests with
+/// `key`, which the page takes from its address, `/?key=`.
 pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router> {
     let ui = Arc::new(Ui {
         dirs,
-        tools: Tools::new(chats_file.with_file_name("mcp.json"))?,
+        tools: Tools::new(chats_file.with_file_name("mcp.json")),
         http: reqwest::Client::new(),
+        local: client_for("http://127.0.0.1").build()?,
         server: Mutex::new(None),
         jobs: Mutex::new(Vec::new()),
         store: Mutex::new(Store::open(chats_file)?),
@@ -644,8 +719,6 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router
         .route("/api/tools/call", post(call_tool))
         .route("/v1/{*path}", get(forward).post(forward))
         .route("/metrics", get(forward))
-        .route("/dashboard", get(forward))
-        .route("/dashboard/frame", get(forward))
         .layer(axum::middleware::from_fn_with_state(Arc::<str>::from(key), guard))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(ui))
@@ -672,7 +745,44 @@ pub struct UiArgs {
     pub open: bool,
 }
 
-fn open_in_browser(url: &str) {
+/// A page only this user can read that leads to the address with the key. It
+/// goes when dropped.
+struct SignIn(PathBuf);
+
+impl SignIn {
+    /// In `home` and not hidden, as browsers from a Snap see nothing else.
+    fn new(home: &Path, address: &str) -> Result<Self> {
+        let file = home.join("llm-rs-sign-in.html");
+        let text = format!("<!doctype html><meta charset=\"utf-8\"><title>llm-rs</title><script>location.replace(\"{address}\")</script><a href=\"{address}\">Open llm-rs</a>");
+        std::io::Write::write_all(&mut private_file(&file)?, text.as_bytes())?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+/// Opens the page and gives the browser `time` to start. Everybody can see the
+/// arguments of programs, so not with the key in them. On Windows only the user
+/// can.
+async fn open_page(address: String, time: Duration) {
+    if cfg!(windows) {
+        return open_in_browser(address.as_ref());
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).context("there is no home folder");
+    match home.and_then(|h| SignIn::new(Path::new(&h), &address)) {
+        Ok(page) => {
+            open_in_browser(page.0.as_ref());
+            tokio::time::sleep(time).await;
+        }
+        Err(e) => println!("No browser could be opened ({e:#}); open the address yourself."),
+    }
+}
+
+fn open_in_browser(url: &std::ffi::OsStr) {
     let (program, first): (&str, &[&str]) = if cfg!(windows) {
         ("rundll32", &["url.dll,FileProtocolHandler"])
     } else if cfg!(target_os = "macos") {
@@ -689,12 +799,26 @@ pub async fn execute(args: UiArgs) -> Result<()> {
     let chats = args.chats.map_or_else(|| data_dir().map(|d| d.join("chats.sqlite")), Ok)?;
     let dirs = models::folders(args.models_dirs)?;
     let key = page_key(&chats.with_file_name("ui-key"))?;
-    let app = router(dirs, &chats, &key)?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await.with_context(|| format!("port {} is not free", args.port))?;
     let address = format!("http://127.0.0.1:{}/?key={key}", args.port);
+    // Locked by the page on this port as long as it runs: whatever else has
+    // the port must not be sent the key.
+    let lock = std::fs::File::create(chats.with_file_name(format!("ui-{}.lock", args.port)))?;
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await {
+        Err(_) if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) => {
+            println!("llm-rs is already open at {address}");
+            if args.open {
+                open_page(address, Duration::from_secs(15)).await;
+            }
+            return Ok(());
+        }
+        l => l.with_context(|| format!("port {} is not free", args.port))?,
+    };
+    lock.try_lock().ok();
+    // After the port, as it starts the tools.
+    let app = router(dirs, &chats, &key)?;
     println!("llm-rs is open at {address}\nChats are kept in {}", chats.display());
     if args.open {
-        open_in_browser(&address);
+        tokio::spawn(open_page(address, Duration::from_secs(60)));
     }
     // Ends without waiting for open streams; dropping the state ends the
     // child processes.
@@ -704,7 +828,24 @@ pub async fn execute(args: UiArgs) -> Result<()> {
     }
 }
 
-async fn asked_to_end() {
+/// Ends on Ctrl-C, on SIGTERM and with the page that started this program.
+pub async fn asked_to_end() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    when_page_ends(|| {
+        tx.send(()).ok();
+    });
+    let page = async {
+        if rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = signalled() => {}
+        _ = page => {}
+    }
+}
+
+async fn signalled() {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         tokio::select! {
@@ -722,19 +863,64 @@ mod tests {
 
     #[test]
     fn only_the_page_itself_is_let_in() {
-        let h = |host: &str, own: bool| {
-            let mut h = HeaderMap::new();
-            h.insert(header::HOST, host.parse().unwrap());
-            if own {
-                h.insert("x-llm-ui", "1".parse().unwrap());
-            }
-            h
-        };
-        assert!(allowed(&Method::GET, &h("127.0.0.1:8090", false)) && allowed(&Method::POST, &h("localhost:8090", true)));
-        assert!(!allowed(&Method::POST, &h("127.0.0.1:8090", false)));
+        let h = |host: &str| HeaderMap::from_iter([(header::HOST, host.parse().unwrap())]);
+        assert!(allowed(&h("127.0.0.1:8090")) && allowed(&h("localhost:8090")));
         for host in ["evil.example", "127.0.0.1.evil.example:8090", ""] {
-            assert!(!allowed(&Method::GET, &h(host, true)), "{host}");
+            assert!(!allowed(&h(host)), "{host}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_header_opens_the_page_api() -> Result<()> {
+        use tower::ServiceExt;
+        let d = std::env::temp_dir().join(format!("llm_ui_guard_{}", std::process::id()));
+        let app = router(vec![d.join("models")], &d.join("chats.sqlite"), "k3y")?;
+        let ask = |method: &str, path: &str, header: &str, value: &str| {
+            let r = Request::builder().method(method).uri(path).header(header::HOST, "127.0.0.1:1").header(header, value);
+            let body = if method == "GET" { "" } else { "{\"title\":\"t\",\"model\":\"m\"}" };
+            app.clone().oneshot(r.header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).unwrap())
+        };
+        assert_eq!(ask("GET", "/", "x", "").await?.status(), 200);
+        assert_eq!(ask("GET", "/api/chats", KEY, "k3y").await?.status(), 200);
+        for (header, value) in [("x", ""), (KEY, "1"), (KEY, ""), ("cookie", "llm_ui=k3y")] {
+            assert_eq!(ask("GET", "/api/chats", header, value).await?.status(), 401, "{header} {value}");
+            assert_eq!(ask("POST", "/api/chats", header, value).await?.status(), 401, "{header} {value}");
+        }
+        // A browser that signed in before keeps working, without the cookie.
+        let old = ask("GET", "/", "cookie", "llm_ui=k3y").await?;
+        assert_eq!((old.status().as_u16(), &old.headers()[header::LOCATION]), (303, &header::HeaderValue::from_static("/?key=k3y")));
+        assert!(old.headers()[header::SET_COOKIE].to_str()?.contains("Max-Age=0"));
+        assert_eq!(ask("GET", "/", "cookie", "llm_ui=other").await?.status(), 200);
+        // Two tabs: the second one writes from an old state.
+        assert_eq!(ask("POST", "/api/chats", KEY, "k3y").await?.status(), 200);
+        let put = |rev: i64| {
+            let r = Request::builder().method("PUT").uri(format!("/api/chats/1?rev={rev}")).header(header::HOST, "localhost").header(KEY, "k3y");
+            app.clone().oneshot(r.header(header::CONTENT_TYPE, "application/json").body(Body::from("[{\"role\":\"user\",\"content\":\"x\"}]")).unwrap())
+        };
+        assert_eq!((put(0).await?.status().as_u16(), put(0).await?.status().as_u16(), put(1).await?.status().as_u16()), (200, 409, 200));
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_browser_gets_the_key_from_a_private_file() -> Result<()> {
+        let d = std::env::temp_dir().join(format!("llm_ui_sign_in_{}", std::process::id()));
+        std::fs::create_dir_all(&d)?;
+        let page = SignIn::new(&d, "http://127.0.0.1:1/?key=k3y")?;
+        let file = page.0.clone();
+        assert!(std::fs::read_to_string(&file)?.contains("location.replace(\"http://127.0.0.1:1/?key=k3y\")"));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file)?.permissions()) & 0o777, 0o600);
+        drop(page);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cut_up_models_are_one_marked_entry() {
+        let got = versions(&[("a-Q4.gguf", 1), ("a-q8-00001-of-00002.gguf", 5), ("mmproj-a.gguf", 9), ("a-q8-00002-of-00002.gguf", 3), ("README.md", 2)]);
+        assert_eq!(got, [json!({ "file": "a-Q4.gguf", "bytes": 1, "pieces": false }), json!({ "file": "a-q8", "bytes": 8, "pieces": true })]);
     }
 
     #[test]
@@ -748,11 +934,11 @@ mod tests {
         std::fs::write(&file, "")?;
         assert_ne!(page_key(&file)?, "");
         let with = |c: &str| HeaderMap::from_iter([(header::COOKIE, c.parse().unwrap())]);
-        assert!(signed_in(&with(&format!("a=b; llm_ui={key}")), &key));
+        assert!(old_cookie(&with(&format!("a=b; llm_ui={key}")), &key));
         for bad in ["llm_ui=", "llm_ui=x", "x=1", &format!("x{COOKIE}={key}")] {
-            assert!(!signed_in(&with(bad), &key), "{bad}");
+            assert!(!old_cookie(&with(bad), &key), "{bad}");
         }
-        assert!(!signed_in(&HeaderMap::new(), &key));
+        assert!(!old_cookie(&HeaderMap::new(), &key));
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }

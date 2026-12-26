@@ -66,6 +66,16 @@ pub struct AppState {
     pub max_tokens_limit: usize,
 }
 
+impl AppState {
+    /// Tokens one conversation can hold: what the model was made for, or less
+    /// if the KV pool is smaller.
+    pub fn context_tokens(&self) -> usize {
+        match self.meta.max_seq_len {
+            0 => self.engine.pool_tokens(),
+            n => n.min(self.engine.pool_tokens()),
+        }
+    }
+}
 
 /// Build the router with the default request body size cap
 /// ([`DEFAULT_MAX_BODY_BYTES`]). Use [`create_router_with_config`] to
@@ -79,6 +89,9 @@ pub fn create_router_with_body_limit(state: Arc<AppState>, max_body_bytes: usize
 }
 
 pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> Router {
+    if let Err(e) = state.engine.reserve_name(&state.model_name) {
+        tracing::error!("{e:#}; requests for it get the adapter");
+    }
     let api_key = Arc::new(config.api_key);
     let timeout_secs = config.request_timeout_secs;
     // Holding a weak reference, the sampler ends with the router's state.
@@ -125,6 +138,13 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
         // Caps request body size so a client can't exhaust server memory
         // with an oversized request. Must sit "outside" body extraction.
         .layer(RequestBodyLimitLayer::new(config.max_body_bytes))
+        // Axum's own limit of 2 MB would otherwise come first.
+        .layer(axum::extract::DefaultBodyLimit::disable())
+}
+
+/// Equality in a time that does not tell how much of a guess is right.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 /// Whether the request carries `key`, as a bearer token or as the password of
@@ -135,11 +155,11 @@ fn has_key(headers: &axum::http::HeaderMap, key: &str) -> bool {
         return false;
     };
     if scheme.eq_ignore_ascii_case("bearer") {
-        return sent == key;
+        return same(sent.as_bytes(), key.as_bytes());
     }
     scheme.eq_ignore_ascii_case("basic")
         && base64::engine::general_purpose::STANDARD.decode(sent).is_ok_and(|pair| {
-            pair.iter().position(|&b| b == b':').is_some_and(|at| &pair[at + 1..] == key.as_bytes())
+            pair.iter().position(|&b| b == b':').is_some_and(|at| same(&pair[at + 1..], key.as_bytes()))
         })
 }
 
@@ -271,7 +291,7 @@ pub async fn models(
         parent: None,
         adapters: None,
         capabilities,
-        max_model_len: state.meta.max_seq_len,
+        max_model_len: state.context_tokens(),
     }];
     let blends = state.engine.blends().into_iter().map(|(name, parts)| (name, Some(parts.into_iter().collect())));
     data.extend(state.engine.adapter_names().into_iter().map(|name| (name, None)).chain(blends).map(|(id, adapters)| ModelObject {
@@ -283,7 +303,7 @@ pub async fn models(
         owned_by: "llm-rs".to_string(),
         parent: Some(state.model_name.clone()),
         capabilities,
-        max_model_len: state.meta.max_seq_len,
+        max_model_len: state.context_tokens(),
     }));
     Json(ModelsResponse { object: "list".to_string(), data })
 }
@@ -374,9 +394,6 @@ async fn blends(Extension(state): Extension<Arc<AppState>>) -> Json<serde_json::
 }
 
 async fn define_blend(Extension(state): Extension<Arc<AppState>>, Json(req): Json<BlendRequest>) -> axum::response::Response {
-    if req.name == state.model_name {
-        return bad_request_json("this is the name of the served model", "invalid_request_error");
-    }
     let engine = Arc::clone(&state.engine);
     let made = tokio::task::spawn_blocking(move || {
         let parts: Vec<_> = req.parts.into_iter().collect();

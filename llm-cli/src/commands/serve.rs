@@ -61,10 +61,15 @@ pub struct ServeArgs {
     #[arg(long = "mmproj", alias = "mmproj-path")]
     pub mmproj_path: Option<String>,
 
-    /// API key required on /v1/*, /metrics and the dashboard (also reads LLM_API_KEY env var).
-    /// A browser asks for it as a password.
+    /// API key required on /v1/*, /metrics and the dashboard. A browser asks for
+    /// it as a password. Better set as LLM_API_KEY: other users of this computer
+    /// can see a program's arguments.
     #[arg(long)]
     pub api_key: Option<String>,
+
+    /// Requests that may wait for their turn; more get 429 Too Many Requests.
+    #[arg(long, default_value_t = llm_scheduler::engine::DEFAULT_MAX_WAITING)]
+    pub max_waiting: usize,
 
     /// Per-request generation timeout in seconds (default: 300).
     #[arg(long, default_value_t = 300)]
@@ -137,12 +142,17 @@ async fn address(host: &str, port: Option<u16>) -> anyhow::Result<SocketAddr> {
 }
 
 pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
+    // Taken out first, so that the log does not show it.
+    let given_key = args.api_key.take();
+    if given_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+        anyhow::bail!("--api-key is empty; leave it out to serve without a key");
+    }
+    // Or a killed page would leave the model in memory, seen by nobody.
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     info!("Starting llm serve with args: {:?}", args);
     log_compiled_backend_support();
 
-    let api_key = args
-        .api_key
-        .clone()
+    let api_key = given_key
         .or_else(|| std::env::var("LLM_API_KEY").ok().filter(|s| !s.is_empty()));
     if api_key.is_some() {
         info!(
@@ -265,6 +275,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         None => args.block_pool_size,
     };
     let engine = Arc::new(ServingEngine::new(backend, blocks));
+    engine.set_max_waiting(args.max_waiting);
+    let model_name = path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("llama-model")
+        .to_string();
+    engine.reserve_name(&model_name)?;
     if !args.lora_dir.is_empty() {
         engine.enable_adapter_serving();
     }
@@ -286,10 +302,6 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         tokio::task::spawn_blocking(move || eng.define_blend(&name, &parts)).await?.map_err(|e| anyhow::anyhow!("--blend {spec}: {e:#}"))?;
         info!("Blend {spec} is ready");
     }
-    let model_name = path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("llama-model")
-        .to_string();
 
     let (tokenizer, tokenizer_path) = tokenizer
         .join()
@@ -324,14 +336,32 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         anyhow::anyhow!("failed to bind {}: {} (is the port already in use?)", addr, e)
     })?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let asked_to_stop = Arc::new(tokio::sync::Notify::new());
+    let asked = Arc::clone(&asked_to_stop);
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        info!("shutting down: running requests get {} s to finish", DRAIN.as_secs());
+        asked.notify_one();
+    });
+    tokio::select! {
+        ended = server => ended?,
+        // A client that stopped reading must not keep the process alive.
+        () = async {
+            asked_to_stop.notified().await;
+            tokio::select! {
+                () = tokio::time::sleep(DRAIN) => {}
+                () = shutdown_signal() => {}
+            }
+        } => tracing::warn!("stopped with requests still running"),
+    }
 
     engine_for_shutdown.shutdown();
     info!("Server and engine thread shut down cleanly.");
     Ok(())
 }
+
+/// How long running requests may take after the signal to stop.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Resolves once Ctrl-C (or, on Unix, SIGTERM) is received, letting
 /// `axum::serve`'s graceful shutdown drain in-flight requests instead of
@@ -360,7 +390,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    tracing::info!("shutdown signal received, draining in-flight requests...");
 }
 
 #[cfg(test)]

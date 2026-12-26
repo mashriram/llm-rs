@@ -528,21 +528,12 @@ impl CandleBackend {
                 );
                 let bos_token_id = meta_u32(&model.metadata, "tokenizer.ggml.bos_token_id");
 
-                // EOS token string for chat formatting (e.g. "<|im_end|>" or "<end_of_turn>")
-                let eos_token_str = if is_gemma {
-                    Some("<end_of_turn>".to_string())
-                } else {
-                    // Try to infer from chat_template
-                    chat_template.as_deref().and_then(|t| {
-                        if t.contains("<|im_end|>") {
-                            Some("<|im_end|>".to_string())
-                        } else if t.contains("</s>") {
-                            Some("</s>".to_string())
-                        } else {
-                            None
-                        }
-                    })
+                let token_text = |id: Option<u32>| match model.metadata.get("tokenizer.ggml.tokens")? {
+                    candle_core::quantized::gguf_file::Value::Array(all) => all.get(id? as usize)?.to_string().ok().cloned(),
+                    _ => None,
                 };
+                let bos_token_str = token_text(bos_token_id);
+                let eos_token_str = token_text(meta_u32(&model.metadata, "tokenizer.ggml.eos_token_id"));
 
                 ModelMeta {
                     vocab_size,
@@ -595,6 +586,7 @@ impl CandleBackend {
                     arch: arch.to_string(),
                     chat_template,
                     eos_token_str,
+                    bos_token_str,
                     add_bos_token,
                     bos_token_id,
                 }

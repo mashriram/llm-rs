@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use llm_core::types::{InferRequest, SampleParams};
 use llm_cli::{
-    ChatMessage, load_candle_backend, log_compiled_backend_support, maybe_prepend_bos,
+    ChatMessage, encode_prompt, load_candle_backend, log_compiled_backend_support,
     render_prompt, resolve_eos_token_ids, resolve_tokenizer_path,
 };
 use llm_scheduler::engine::ServingEngine;
@@ -103,6 +103,7 @@ struct RequestOutcome {
 }
 
 pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     log_compiled_backend_support();
 
     args.model_path = llm_cli::models::resolve(&args.model_path)?;
@@ -147,9 +148,8 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     let prompt = render_prompt(
         &[ChatMessage { role: "user".to_string(), content: args.prompt.clone() }],
         &meta,
-    );
-    let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
-    maybe_prepend_bos(&mut prompt_tokens, &meta);
+    )?;
+    let prompt_tokens = encode_prompt(&prompt, &tokenizer, &meta)?;
 
     // One engine, loaded once, reused across every concurrency level below -
     // the realistic way a server is actually used (load once, serve many
