@@ -52,7 +52,9 @@ enum Commands {
     },
 }
 
-type ActiveNodes = Arc<Mutex<HashMap<String, NodeCapability>>>;
+/// Each node with the address of the connection it registered on, so that the
+/// end of an old connection does not remove a node that is back on a new one.
+type ActiveNodes = Arc<Mutex<HashMap<String, (SocketAddr, NodeCapability)>>>;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -137,7 +139,7 @@ async fn run_coordinator(listen_addr: SocketAddr, heartbeat_timeout_secs: u64) -
         let health_monitor = health_monitor.clone();
         let active_nodes = active_nodes.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_worker_connection(stream, health_monitor, active_nodes.clone()).await {
+            if let Err(e) = handle_worker_connection(stream, peer_addr, health_monitor, active_nodes).await {
                 warn!("Connection from {peer_addr} ended: {e:#}");
             }
         });
@@ -146,17 +148,18 @@ async fn run_coordinator(listen_addr: SocketAddr, heartbeat_timeout_secs: u64) -
 
 async fn handle_worker_connection(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
     health_monitor: Arc<Mutex<ClusterHealthMonitor>>,
     active_nodes: ActiveNodes,
 ) -> anyhow::Result<()> {
     // First message on a new connection must be Hello.
-    let node_id = match read_message(&mut stream).await? {
+    let (node_id, capability) = match read_message(&mut stream).await? {
         Some(ClusterMessage::Hello { node_id, capability }) => {
             info!("Node '{node_id}' registered: {capability:?}");
-            active_nodes.lock().await.insert(node_id.clone(), capability);
+            active_nodes.lock().await.insert(node_id.clone(), (peer_addr, capability.clone()));
             health_monitor.lock().await.record_heartbeat(&node_id);
             write_message(&mut stream, &ClusterMessage::Welcome).await?;
-            node_id
+            (node_id, capability)
         }
         Some(other) => {
             anyhow::bail!("expected Hello as the first message, got {other:?}");
@@ -178,6 +181,8 @@ async fn handle_worker_connection(
                         );
                     }
                     health_monitor.lock().await.record_heartbeat(&node_id);
+                    // A node that was only late is active again.
+                    active_nodes.lock().await.entry(node_id.clone()).or_insert_with(|| (peer_addr, capability.clone()));
                 }
                 Some(ClusterMessage::Hello { .. }) => {
                     warn!("node '{node_id}' sent a second Hello on an already-registered connection - ignoring");
@@ -198,7 +203,10 @@ async fn handle_worker_connection(
     // frame, I/O error), remove the node immediately rather than waiting
     // for the heartbeat-timeout sweep to notice - a closed socket is a
     // stronger, more immediate signal than a missed heartbeat.
-    active_nodes.lock().await.remove(&node_id);
+    let mut nodes = active_nodes.lock().await;
+    if nodes.get(&node_id).is_some_and(|(owner, _)| *owner == peer_addr) {
+        nodes.remove(&node_id);
+    }
     result
 }
 
@@ -252,5 +260,57 @@ async fn connect_and_serve(
     loop {
         sleep(Duration::from_secs(heartbeat_interval_secs)).await;
         write_message(&mut stream, &ClusterMessage::Heartbeat { node_id: node_id.to_string() }).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn join(addr: SocketAddr) -> anyhow::Result<TcpStream> {
+        let mut s = TcpStream::connect(addr).await?;
+        write_message(&mut s, &ClusterMessage::Hello { node_id: "a".to_string(), capability: profile_node()? }).await?;
+        read_message(&mut s).await?;
+        Ok(s)
+    }
+
+    /// Waits until node "a" is active or not.
+    async fn until(nodes: &ActiveNodes, active: bool) -> anyhow::Result<()> {
+        for _ in 0..200 {
+            if nodes.lock().await.contains_key("a") == active {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("node is not {}", if active { "active" } else { "gone" })
+    }
+
+    #[tokio::test]
+    async fn a_late_or_reconnected_node_stays_active() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let nodes: ActiveNodes = Default::default();
+        let ended = Arc::new(tokio::sync::Semaphore::new(0));
+        let (theirs, ends) = (nodes.clone(), ended.clone());
+        tokio::spawn(async move {
+            let health = Arc::new(Mutex::new(ClusterHealthMonitor::new(Duration::from_secs(5))));
+            while let Ok((s, peer)) = listener.accept().await {
+                let (health, nodes, ends) = (health.clone(), theirs.clone(), ends.clone());
+                tokio::spawn(async move {
+                    let _ = handle_worker_connection(s, peer, health, nodes).await;
+                    ends.add_permits(1);
+                });
+            }
+        });
+        let mut first = join(addr).await?;
+        nodes.lock().await.remove("a"); // evicted for a late heartbeat
+        write_message(&mut first, &ClusterMessage::Heartbeat { node_id: "a".to_string() }).await?;
+        until(&nodes, true).await?;
+        let second = join(addr).await?;
+        drop(first);
+        ended.acquire().await?.forget();
+        until(&nodes, true).await?;
+        drop(second);
+        until(&nodes, false).await
     }
 }
