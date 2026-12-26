@@ -212,10 +212,6 @@ def lower_exported_program(
         emit(sdpa, wide, out + ".wide", **{k: conv(x) for k, x in info.items()})
         emit("aten.slice.Tensor", [act(out + ".wide"), conv(3), conv(0), conv(int(value_dim))], out)
 
-    def noop_slice(node):
-        start, end, step = [*node.args[2:], *(None, None, None)][:3]
-        return start in (None, 0) and step in (None, 1) and (end is None or (isinstance(end, int) and end >= 2**62))
-
     live = _live_nodes(ep.graph, attention, positions, folded, products)
     outputs = []
     for node in ep.graph.nodes:
@@ -245,7 +241,7 @@ def lower_exported_program(
                 weights[name] = folded[node.name].contiguous().clone()
                 refs[node.name] = ("weight", name)
                 continue
-            if target == "aten.slice.Tensor" and noop_slice(node):
+            if _noop_slice(node):
                 refs[node.name] = refs[node.args[0].name]
                 continue
             if node.name in positions:
@@ -480,11 +476,21 @@ def _window(allowed):
     return ("chunk", c) if c and torch.equal(allowed, full & (at[None] == at[:, None])) else None
 
 
+def _noop_slice(node) -> bool:
+    """A slice that takes everything; the graph is written without it."""
+    if node.op != "call_function" or str(node.target) != "aten.slice.Tensor":
+        return False
+    start, end, step = [*node.args[2:], *(None, None, None)][:3]
+    return start in (None, 0) and step in (None, 1) and (end is None or (isinstance(end, int) and end >= 2**62))
+
+
 def _kv_heads(key) -> int:
     """Heads of the keys before they were repeated for the queries (the chain
     `unsqueeze(2), expand, [clone], view`, which the runtime leaves out)."""
     n = key
     for want in ("view", "clone", "expand", "unsqueeze"):
+        while _noop_slice(n):
+            n = n.args[0]
         if n.op != "call_function" or f"aten.{want}." not in str(n.target).replace("_unsafe_view", "view"):
             if want == "clone":
                 continue

@@ -121,6 +121,10 @@ impl CandleBackend {
         };
 
         let traced = meta.traced_attention.get(layer_idx);
+        // The KV pools were sized by it. (A tensor-parallel rank has a share of the heads.)
+        if let Some(t) = traced.filter(|t| self.tp_plan.is_none() && t.n_kv_heads != n_kv_heads) {
+            return Err(anyhow!("layer {layer_idx} has {n_kv_heads} key heads, its traced graph says {}", t.n_kv_heads));
+        }
         let la = LayerAttn {
             layer_idx,
             src_layer: if is_shared { meta.get_kv_source_layer(layer_idx) } else { layer_idx },
