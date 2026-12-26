@@ -304,7 +304,7 @@ impl LLM {
                     role: "user".to_string(),
                     content: prompt.clone(),
                 }];
-                render_prompt(&messages, &self.meta).and_then(|p| encode_prompt(&p, tokenizer, &self.meta))
+                render_prompt(&messages, &self.meta).and_then(|p| encode_prompt(&p, &tokenizer, &self.meta))
             } else {
                 tokenizer.encode(prompt, true)
             }
