@@ -74,6 +74,13 @@ def at_most(seconds):
         signal.alarm(0)
 
 
+def attribute(config, name):
+    try:
+        return getattr(config, name, None)
+    except Exception:  # it differs between layers
+        return None
+
+
 def small_config(kind, variant):
     """The family's own default config with small sizes: made anew from them,
     so that everything it derives from them fits."""
@@ -81,12 +88,12 @@ def small_config(kind, variant):
 
     default = AutoConfig.for_model(kind)
     text = default.get_text_config()
-    layers = next((getattr(text, k) for k in ("num_hidden_layers", "n_layer", "n_layers", "num_layers") if isinstance(getattr(text, k, None), int)), None)
+    layers = next((attribute(text, k) for k in ("num_hidden_layers", "n_layer", "n_layers", "num_layers") if isinstance(attribute(text, k), int)), None)
     sizes = {}
     for k, v in {**SIZES, **variant}.items():
-        old = getattr(text, k, None)
+        old = attribute(text, k)
         number = isinstance(old, (int, float)) and not isinstance(old, bool)
-        optional = k in ("pad_token_id", "bos_token_id", "eos_token_id", "head_dim", "num_key_value_heads") and hasattr(text, k)
+        optional = k in ("pad_token_id", "bos_token_id", "eos_token_id", "head_dim", "num_key_value_heads") and k in text.to_dict()
         if v is not None and (number or optional):
             sizes[k] = v
     # Lists with one entry per layer: every kind of layer once.

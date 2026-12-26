@@ -125,7 +125,7 @@ const ARCHS: &[Arch] = &[
         hidden_scaled_layers: Some(62),
         ..LLAMA
     },
-    Arch { hf: &["gemma4"], gguf: &["gemma4"], act: HiddenAct::GeLU, sliding_theta: Some(10_000.0), sliding_unscaled: true, hf_theta: 1e6, ..LLAMA },
+    Arch { hf: &["gemma4", "gemma4_unified"], gguf: &["gemma4"], act: HiddenAct::GeLU, sliding_theta: Some(10_000.0), sliding_unscaled: true, hf_theta: 1e6, ..LLAMA },
 ];
 
 /// Architectures whose tensor names may look like a supported one's, and what

@@ -896,9 +896,15 @@ def resolved_config(config) -> dict:
     use, whatever the names in this one's (`n_embd`, `d_model`, ...)."""
     c = config.get_text_config()
 
+    def value(n):
+        try:
+            return getattr(c, n, None)
+        except Exception:  # differs between layers: the largest
+            return [v for v in (getattr(layer, n, None) for layer in c.per_layer_config) if v is not None]
+
     def number(*names):
         for n in names:
-            v = getattr(c, n, None)
+            v = value(n)
             if isinstance(v, (list, tuple)) and v and all(isinstance(x, (int, float)) for x in v):
                 v = max(v)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
@@ -1096,6 +1102,12 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         max_diff = (exp_logits.float() - ref_logits.float()).abs().max().item()
         _fail(f"exported CausalLM diverges from eager HF model (max_diff={max_diff:.6f})")
 
+    # The engine runs these tokens after loading and refuses the graph when it
+    # computes something else (a mask, scale or position it does not carry over).
+    check_last = check_logits[0, -1].float()
+    k = min(16, check_last.shape[0])
+    picked = sorted({*check_last.topk(k).indices.tolist(), *(-check_last).topk(k).indices.tolist()})
+
     out_dir.mkdir(parents=True, exist_ok=True)
     sdpa_count = sum(1 for o in ops if "scaled_dot_product" in o.get("target", ""))
     ir = {
@@ -1110,6 +1122,11 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             "vocab_size": config.get("vocab_size", 0),
             "config": config,
             "checkpoint": checkpoint_fingerprint(model_dir),
+            "check": {
+                "tokens": check_ids[0].tolist(),
+                "ids": picked,
+                "logits": [float(check_last[i]) for i in picked],
+            },
         },
         "graph": {"ops": ops},
     }
