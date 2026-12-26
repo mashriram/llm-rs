@@ -62,6 +62,19 @@ impl CandleBackend {
                 None => scores,
             };
 
+            let scores = match la.slopes {
+                [] => scores,
+                slopes => {
+                    // Places counted from the last token, which is the last query.
+                    let of = |n: usize| (0..n).map(move |i| i as f32 + 1.0 - n as f32).collect::<Vec<_>>();
+                    let keys = Tensor::from_vec(of(total_seq_len), (1, 1, total_seq_len), dev)?;
+                    let queries = Tensor::from_vec(of(this_seq_len), (1, this_seq_len, 1), dev)?;
+                    let slopes = Tensor::new(slopes, dev)?.reshape((la.n_heads, 1, 1))?;
+                    let bias = keys.broadcast_sub(&queries)?.broadcast_mul(&slopes)?;
+                    scores.broadcast_add(&bias.to_dtype(scores.dtype())?)?
+                }
+            };
+
             // Never underflows: narrowed branch guards `w >= this_seq_len`;
             // otherwise `total_seq_len - this_seq_len = offset`.
             let seq_len_before = total_seq_len - this_seq_len;

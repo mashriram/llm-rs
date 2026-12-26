@@ -263,6 +263,10 @@ pub struct TracedAttention {
     /// One more score for each head, whose value is zero; empty for none.
     #[serde(default)]
     pub sinks: Vec<f32>,
+    /// For each head, what a score gains per token that its key is later than
+    /// the query (ALiBi); empty for none.
+    #[serde(default)]
+    pub slopes: Vec<f32>,
 }
 
 impl ModelMeta {
@@ -290,7 +294,7 @@ impl ModelMeta {
     /// An attention that is more than a softmax of scaled scores, which only
     /// the formulation in tensor operations computes.
     pub fn has_special_scores(&self) -> bool {
-        self.traced_attention.iter().any(|a| a.softcap.is_some() || !a.sinks.is_empty())
+        self.traced_attention.iter().any(|a| a.softcap.is_some() || !a.sinks.is_empty() || !a.slopes.is_empty())
     }
 
     pub fn is_kv_shared(&self, l_idx: usize) -> bool {

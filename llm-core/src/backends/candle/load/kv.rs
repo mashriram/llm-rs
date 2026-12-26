@@ -47,8 +47,7 @@ impl CandleBackend {
         let kv_dtype = agreed_dtype(tp, chosen, auto)?;
         // Pages and the block store cut the context into blocks of different
         // sizes, and rank 0 hands out the blocks for all.
-        // The pool's kernels have no softcap and no sinks.
-        let pages = half_ok && self.attn_softcap.is_none() && !meta.has_special_scores();
+        let pages = half_ok && !self.has_special_scores(meta);
         self.use_paged_kv =
             on_every_rank(tp, pages && flash_paged::paged_eligible(kv_dtype, &self.device, head_dims.iter().copied()))?;
         if matches!(kv_dtype, KvDtype::Q8 | KvDtype::Q4) && !self.use_paged_kv && !self.device.is_cpu() {

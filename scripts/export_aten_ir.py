@@ -35,8 +35,11 @@ from pathlib import Path
 GRAPH_IR_VERSION = 1
 
 
+_WHY: list = []  # what an error should also say
+
+
 def _fail(msg: str) -> "NoReturn":  # type: ignore[name-defined]
-    print(f"error: {msg}", file=sys.stderr)
+    print("; ".join([f"error: {msg}", *_WHY]), file=sys.stderr)
     raise SystemExit(1)
 
 
@@ -55,6 +58,7 @@ def lower_exported_program(
     attention: dict | None = None,
     positions: dict | None = None,
     folded: dict | None = None,
+    products: dict | None = None,
 ):
     """Lower a decomposed `torch.export.ExportedProgram` to IR ops.
 
@@ -69,6 +73,7 @@ def lower_exported_program(
     import torch
 
     attention, positions, folded = attention or {}, positions or {}, folded or {}
+    products = products or {}
 
     sig = ep.graph_signature
     state = dict(ep.state_dict)
@@ -185,11 +190,13 @@ def lower_exported_program(
             return {"kind": "Str", "v": a}
         _fail(f"unsupported argument {a!r} ({type(a).__name__})")
 
+    val_shape = lambda node: node.meta["val"].shape
+
     def noop_slice(node):
         start, end, step = [*node.args[2:], *(None, None, None)][:3]
         return start in (None, 0) and step in (None, 1) and (end is None or (isinstance(end, int) and end >= 2**62))
 
-    live = _live_nodes(ep.graph, attention, positions, folded)
+    live = _live_nodes(ep.graph, attention, positions, folded, products)
     outputs = []
     for node in ep.graph.nodes:
         if node.op != "output" and node.name not in live:
@@ -231,6 +238,21 @@ def lower_exported_program(
                     view = {"op": "Aten", "target": "aten.add.Scalar", "kwargs": {}, "outputs": [node.name],
                             "args": [{"kind": "Act", "v": node.name + ".at"}, {"kind": "Int", "v": offset}]}
                 ops.append(view)
+                refs[node.name] = ("act", node.name)
+                continue
+            if node.name in products:
+                # q, k^T and v are `[..., tokens, dim]`; attention is `[1, heads, tokens, dim]`.
+                emit = lambda t, args, out, **kw: ops.append({"op": "Aten", "target": t, "args": args, "kwargs": kw, "outputs": [out]})
+                info, heads = attention[node.name], attention[node.name]["kv_heads"]
+                q, kt, v = products[node.name]
+                view = "aten.view.default"
+                emit(view, [conv(q), conv([1, heads, q.meta["val"].shape[-2], info["head_dim"]])], node.name + ".q")
+                emit(view, [conv(kt), conv([1, heads, info["head_dim"], kt.meta["val"].shape[-1]])], node.name + ".kt")
+                emit("aten.permute.default", [{"kind": "Act", "v": node.name + ".kt"}, conv([0, 1, 3, 2])], node.name + ".k")
+                emit(view, [conv(v), conv([1, heads, *v.meta["val"].shape[-2:]])], node.name + ".v")
+                emit("aten.scaled_dot_product_attention.default", [{"kind": "Act", "v": f"{node.name}.{x}"} for x in ("q", "k", "v")],
+                     node.name + ".y", **{k: conv(x) for k, x in info.items()})
+                emit(view, [{"kind": "Act", "v": node.name + ".y"}, conv(list(val_shape(node)))], node.name)
                 refs[node.name] = ("act", node.name)
                 continue
             if node.name in attention:
@@ -308,7 +330,7 @@ def _linear_in_seq(x, sym_seq_name, what):
     _fail(f"the model uses the size {expr} in {what}, which is not a multiple of the text's length")
 
 
-def _live_nodes(graph, attention, positions, folded=()) -> set:
+def _live_nodes(graph, attention, positions, folded=(), products=None) -> set:
     """Names of the nodes the outputs need, without what `attention`,
     `positions` and `folded` stand for."""
     import torch
@@ -323,7 +345,9 @@ def _live_nodes(graph, attention, positions, folded=()) -> set:
         live.add(n.name)
         if n.name in positions or n.name in folded:
             continue
-        if n.name in attention:
+        if n.name in (products or {}):
+            todo += products[n.name]
+        elif n.name in attention:
             todo += [a for a in n.args[:3] if isinstance(a, torch.fx.Node)]
         else:
             todo += n.all_input_nodes
@@ -444,44 +468,146 @@ def _kv_heads(key) -> int:
     return int(n.meta["val"].shape[1])
 
 
-def classify_attention(ep) -> dict:
+def _window_of(ep, node, longest, allowed, stop=lambda n: False):
+    """The window of the mask that `node` holds, as [`_window`] has it.
+    `allowed(evaluate, length)` gives the mask as a boolean matrix; what is
+    before the nodes to `stop` at has no part in it."""
+    import torch
+
+    evaluate = _Evaluate(ep, 1)
+    literals, stored = set(), []
+    for n in _ancestors(node, stop):
+        if stop(n):
+            continue
+        for a in torch.utils._pytree.tree_leaves((n.args, dict(n.kwargs))):
+            if type(a) is int:
+                literals.add(a)
+        t = evaluate.stored.get(n.name)
+        if t is not None and t.numel() == 1 and not t.is_floating_point():
+            literals.add(int(t))
+        elif t is not None and t.dim() >= 2 and min(t.shape[-2:]) > 40 and n.name not in ep.graph_signature.inputs_to_parameters:
+            stored.append(t)
+
+    def at_full_length():
+        if longest > min([4096, *(d for t in stored for d in t.shape[-2:])]):
+            return None
+        m = allowed(_Evaluate(ep, longest), longest)
+        return None if m is None else _window(m)
+
+    if stored:  # a window inside a stored mask shows at full length only
+        return at_full_length()
+    # Windows are literals of the mask's own computation. Small numbers in
+    # place of large ones show their effect in a small mask; two choices tell
+    # which literal it is.
+    large = sorted(x for x in literals if 40 < x < 2**40)
+    found = []
+    for first in (24, 27):
+        small = {x: first + 7 * i for i, x in enumerate(large)}
+        length = max([48, *small.values()]) + 9
+        try:
+            m = allowed(_Evaluate(ep, length, small), length)
+        except RuntimeError:  # sizes of the model take part
+            return at_full_length()
+        found.append((None if m is None else _window(m), small))
+    (w, small), (w2, small2) = found
+    if w is None or w2 is None:
+        return None
+    if w == w2:
+        return w
+    for x in large:
+        if w - small[x] == w2 - small2[x] and abs(w - small[x]) <= 1:
+            return x + w - small[x]
+    return None
+
+
+OTHER_MASK = "the model's attention uses a mask or bias other than causal or sliding-window attention, which is not supported"
+
+
+def written_out_attention(ep, sym_seq_name, longest) -> dict:
+    """Attention that a model computes in its own code, as
+    `softmax(c * (q @ k^T) + bias) @ v`: by the name of the last product, what
+    [`classify_attention`] says, `slopes` (a bias per head that is linear in
+    the distance of two tokens), and the nodes of q, k^T and v. Found by
+    running the code between the products on chosen numbers; code that
+    computes anything else is left alone, and refused later."""
+    import torch
+
+    def square(n):
+        v = n.meta.get("val")
+        return isinstance(v, torch.Tensor) and sum(str(d) == sym_seq_name for d in v.shape[-2:]) == 2
+
+    is_product = lambda n: n.op == "call_function" and str(n.target) in ("aten.bmm.default", "aten.matmul.default")
+    same_values = ("view", "_unsafe_view", "reshape", "clone", "alias", "expand", "_to_copy", "to", "type_as", "detach")
+    out = {}
+    for soft in ep.graph.nodes:
+        if soft.op != "call_function" or str(soft.target).split(".")[1:2] not in (["softmax"], ["_softmax"]) or not square(soft):
+            continue
+        rank = len(soft.meta["val"].shape)
+        if soft.args[1] not in (-1, rank - 1):
+            continue
+        before = [n for n in _ancestors(soft.args[0], stop=is_product) if is_product(n) and square(n)]
+        after, todo = [], [soft]
+        while todo:
+            for u in todo.pop().users:
+                if is_product(u):
+                    after.append(u)
+                elif u.op == "call_function" and str(u.target).split(".")[1] in same_values:
+                    todo.append(u)
+                elif u.users or u.op == "output":
+                    after.append(None)
+        if len(before) != 1 or len(after) != 1 or after[0] is None or not square(after[0].args[0]):
+            continue
+        product, last = before[0], after[0]
+        q, kt, v = product.args[0], product.args[1], last.args[1]
+        (*many, _, dim) = q.meta["val"].shape
+        if any(isinstance(d, torch.SymInt) for d in (*many, dim, *v.meta["val"].shape[:-2], v.meta["val"].shape[-1])):
+            continue
+        heads = math.prod(many)
+        if math.prod(kt.meta["val"].shape[:-2]) != heads or math.prod(v.meta["val"].shape[:-2]) != heads:
+            continue
+
+        def scores(evaluate, length, x):
+            """The softmax's input when `x` `[heads, T, T]` is the first product."""
+            evaluate.env = dict(evaluate.env)
+            evaluate.env[product.name] = x.reshape(*many, length, length)
+            return evaluate(soft.args[0]).float().reshape(heads, length, length)
+
+        def allowed(evaluate, length):
+            bias = scores(evaluate, length, torch.zeros(heads, length, length))
+            m = bias > bias.amax(-1, keepdim=True) - 5e3
+            return m[0] if bool((m == m[0]).all()) else None
+
+        window = _window_of(ep, soft.args[0], longest, allowed, is_product)
+        if window is None:
+            _fail(OTHER_MASK)
+        length = min(longest, 512)
+        x = torch.randn(heads, length, length, generator=torch.Generator().manual_seed(0)) * 5
+        bias = scores(_Evaluate(ep, length), length, torch.zeros_like(x))
+        change = scores(_Evaluate(ep, length), length, x) - bias
+        seen = torch.ones(length, length, dtype=torch.bool).tril()
+        seen = seen.triu(1 - window) if window else seen
+        scale = float((change * x)[:, seen].double().sum() / (x * x)[:, seen].double().sum())
+        distance = torch.arange(length)[None] - torch.arange(length)[:, None]
+        # Softmax ignores what a whole row has in common.
+        bias = bias - bias.diagonal(dim1=1, dim2=2)[..., None]
+        slopes = -bias[:, 1, 0]
+        fits = lambda got, want: float((got - want)[:, seen].abs().max()) < 1e-3
+        if scale <= 0 or not fits(change, scale * x) or not fits(bias, slopes[:, None, None] * distance):
+            _fail(OTHER_MASK)
+        info = {"is_causal": True, "head_dim": int(dim), "kv_heads": heads, "scale": scale}
+        if window:
+            info["window"] = window
+        if bool((slopes != 0).any()):
+            info["slopes"] = slopes.tolist()
+        out[last.name] = (info, (q, kt, v))
+    return out
+
+
+def classify_attention(ep, longest) -> dict:
     """For each attention of the graph, by node name, what the runtime needs
     instead of a mask of one fixed text: `is_causal`, `head_dim`, `scale` and
     the `window` of a sliding one. Fails for every other kind of mask."""
-    import torch
-
     masks, out = {}, {}
-
-    def window_of(mask):
-        # Windows are literals of the mask's own computation. Small numbers in
-        # place of large ones show their effect in a small mask; two choices
-        # tell which literal it is.
-        literals = set()
-        stored = _Evaluate(ep, 1).stored
-        for n in _ancestors(mask):
-            for a in torch.utils._pytree.tree_leaves((n.args, dict(n.kwargs))):
-                if type(a) is int:
-                    literals.add(a)
-            if n.name in stored and stored[n.name].numel() == 1 and not stored[n.name].is_floating_point():
-                literals.add(int(stored[n.name]))
-        large = sorted(x for x in literals if 40 < x < 2**40)
-        found = []
-        for first in (24, 27):
-            small = {x: first + 7 * i for i, x in enumerate(large)}
-            try:
-                allowed = _allowed(_Evaluate(ep, max([48, *small.values()]) + 9, small)(mask))
-            except RuntimeError:  # sizes of the model take part: no plain mask
-                return None
-            found.append((None if allowed is None else _window(allowed), small))
-        (w, small), (w2, small2) = found
-        if w is None or w2 is None:
-            return None
-        if w == w2:
-            return w
-        for x in large:
-            if w - small[x] == w2 - small2[x] and abs(w - small[x]) <= 1:
-                return x + w - small[x]
-        return None
 
     for n in ep.graph.nodes:
         if n.op != "call_function" or "scaled_dot_product" not in str(n.target):
@@ -498,10 +624,10 @@ def classify_attention(ep) -> dict:
             window = 0
         else:
             if mask.name not in masks:
-                masks[mask.name] = window_of(mask)
+                masks[mask.name] = _window_of(ep, mask, longest, lambda evaluate, _: _allowed(evaluate(mask)))
             window = masks[mask.name]
             if window is None:
-                _fail("the model's attention uses a mask or bias other than causal or sliding-window attention, which is not supported")
+                _fail(OTHER_MASK)
         info = {"is_causal": True, "head_dim": int(q[3]), "kv_heads": _kv_heads(a["key"])}
         if a.get("scale") is not None:
             info["scale"] = float(a["scale"])
@@ -541,15 +667,51 @@ def absolute_positions(ep, sym_seq_name) -> dict:
     return out
 
 
-def check_tokens_stay_apart(ep, attention, positions, sym_seq_name) -> None:
+def check_tokens_stay_apart(ep, attention, positions, sym_seq_name, products) -> None:
     """Fails when an op other than the known ones relates tokens to each other."""
     import torch
 
-    live = _live_nodes(ep.graph, attention, positions)
+    live = _live_nodes(ep.graph, attention, positions, products=products)
     for n in ep.graph.nodes:
         v = n.meta.get("val")
         if n.op == "call_function" and n.name in live and isinstance(v, torch.Tensor):
             if sum(sym_seq_name in str(d) for d in v.shape) > 1:
+                _fail(f"the model relates tokens to each other in its own code ({n.target}), not through a supported attention or recurrence")
+
+    # Shifts, sums, scans and convolutions show when one token is replaced:
+    # with the outputs of the known ops held, a value may change at that
+    # token's place only. Tokens and reach (24) are few to keep this quick.
+    length = 24
+    known = lambda n: n.name in attention or str(n.target).startswith(("llm.causal_conv1d", "llm.gated_delta_rule", "llm.linear_recurrence"))
+    ids, _ = ep.graph_signature.user_inputs
+    size = next(n for n in ep.graph.nodes if n.name == ids).meta["val"]
+    tokens = (torch.arange(length) * 7 + 3)[None].to(size.dtype)
+    nodes = [n for n in ep.graph.nodes if n.op == "call_function" and n.name in live]
+
+    def run(tokens, held):
+        evaluate = _Evaluate(ep, length)
+        evaluate.env.update({ids: tokens, **held})
+        for n in nodes:
+            evaluate(n)
+        return evaluate.env
+
+    before = run(tokens, {})
+    held = {n.name: before[n.name] for n in nodes if known(n) or n.name in positions}
+    for at in (0, 7, 16, length - 1):
+        changed = tokens.clone()
+        changed[0, at] += 1
+        after = run(changed, held)
+        for n in nodes:
+            v = n.meta.get("val")
+            dims = [i for i, d in enumerate(v.shape) if str(d) == sym_seq_name] if isinstance(v, torch.Tensor) else []
+            if len(dims) != 1 or n.name in held:
+                continue
+            x, y = before[n.name], after[n.name]
+            if not x.is_floating_point() and not x.is_complex():
+                x, y = x.double(), y.double()
+            others = [i for i in range(length) if i != at]
+            change = (x - y).abs().movedim(dims[0], 0)[others]
+            if change.numel() and float(change.max()) > 1e-4 * max(float(x.abs().max()), 1e-12):
                 _fail(f"the model relates tokens to each other in its own code ({n.target}), not through a supported attention or recurrence")
 
 
@@ -1003,6 +1165,10 @@ def _eager_logits(model, wrapper, ids, positions):
             c._attn_implementation = before[i]
 
 
+# How far two formulations of one model may be apart, in ranges of its logits.
+SAME_LOGITS = 1e-4
+
+
 def _attention(q, k, v, mask, scale, softcap=None, sinks=None):
     """Attention as the runtime computes it: scores go through
     `softcap * tanh(x / softcap)`, and each head's sink is one more score,
@@ -1022,10 +1188,10 @@ def _attention(q, k, v, mask, scale, softcap=None, sinks=None):
     return torch.matmul(scores.softmax(-1)[..., : k.shape[2]], v).transpose(1, 2).to(q.dtype)
 
 
-def _attention_form(fn, module, q, k, v, scaling, options) -> dict:
+def _attention_form(fn, module, q, k, v, scaling, options) -> dict | None:
     """The `softcap` and `sinks` with which [`_attention`] computes what the
     model's own attention function does, found by trying the numbers that the
-    function is given; empty when none fit (or none are needed)."""
+    function is given: `{}` when it needs neither, None when nothing fits."""
     import torch
 
     heads, tokens = q.shape[1], q.shape[2]
@@ -1039,11 +1205,11 @@ def _attention_form(fn, module, q, k, v, scaling, options) -> dict:
         a, b, c = (torch.randn(t.shape, generator=random) for t in (q, k, v))
         a = a * strength / (scaling * q.shape[3] ** 0.5)
         probes.append((a, b, c, fn(module, a, b, c, mask, scaling=scaling, **options)[0]))
-    for sinks in [None, *weights]:
+    for sinks in [None, *(w.detach() for w in weights)]:
         for cap in [None, *sorted(numbers)]:
             if all(float((_attention(a, b, c, mask, scaling, cap, sinks) - want).abs().max()) < 1e-4 for a, b, c, want in probes):
-                return {**({"softcap": cap} if cap else {}), **({} if sinks is None else {"sinks": sinks.detach().float().reshape(-1).tolist()})}
-    return {}
+                return {**({"softcap": cap} if cap else {}), **({} if sinks is None else {"sinks": sinks.float().reshape(-1).tolist()})}
+    return None
 
 
 class _AttentionForms:
@@ -1053,6 +1219,7 @@ class _AttentionForms:
 
     def __init__(self):
         self.of, self.calls, self.exact = {}, [], False
+        self.unknown = set()  # attention classes that compute something else
 
     def watch_eager(self):
         """Patches every modeling module's plain attention function."""
@@ -1064,10 +1231,13 @@ class _AttentionForms:
                 if id(module) not in self.of and isinstance(scaling, (int, float)):
                     options = {k: x for k, x in kwargs.items() if type(x) in (int, float)}
                     try:
-                        self.of[id(module)] = _attention_form(fn, module, query, key, value, float(scaling), options)
-                    except Exception as e:  # the comparison of the logits decides
-                        print(f"  note: {type(module).__name__} is not probed ({type(e).__name__}: {e})")
-                        self.of[id(module)] = {}
+                        form = _attention_form(fn, module, query, key, value, float(scaling), options)
+                    except Exception as e:
+                        print(f"  note: {type(module).__name__} cannot be probed ({type(e).__name__}: {e})")
+                        form = None
+                    if form is None:
+                        self.unknown.add(type(module).__name__)
+                    self.of[id(module)] = form or {}
                 return fn(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kwargs)
             return eager_attention_forward
 
@@ -1116,6 +1286,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     from torch._decomp import core_aten_decompositions
 
     torch.manual_seed(0)
+    _WHY.clear()
     reuse_keys = _safetensor_keys(model_dir)
     if not reuse_keys:
         _fail(f"no .safetensors weight files found in {model_dir}")
@@ -1172,14 +1343,34 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     patched = _install_opaque_primitives(model)
     if patched:
         print(f"  opaque primitives: {', '.join(patched)}")
-    with torch.no_grad(), _or_fail("the model's attention cannot run as scaled_dot_product_attention"):
+    why = check_logits = None
+    try:
         forms.exact = True
-        check_logits = wrapper(check_ids, check_pos)
-        forms.exact, calls = False, list(forms.calls)
-    if reference is not None:
+        with torch.no_grad():
+            check_logits = wrapper(check_ids, check_pos)
+    except Exception as e:
+        if reference is None:
+            raise
+        why = f"{type(e).__name__}: {e}"
+    forms.exact, calls = False, list(forms.calls)
+    if reference is not None and check_logits is not None:
         off = float((check_logits - reference).abs().max()) / max(float(reference.max() - reference.min()), 1e-6)
-        if not off < 0.01:
-            _fail(f"the model's attention does more than scaled_dot_product_attention can (logits differ by {off:.0%} of their range)")
+        print(f"  SDPA and the plain formulation differ by {off:.1e} of the logits' range")
+        if not off < SAME_LOGITS:
+            why = f"its logits differ by {off:.1e} of their range"
+    if forms.unknown:
+        why = f"{', '.join(sorted(forms.unknown))} computes something else"
+    if why is not None:
+        print(f"  note: not scaled_dot_product_attention ({why}); tracing the attention that the model writes out")
+        for m in model.modules():
+            if hasattr(getattr(m, "config", None), "_attn_implementation"):
+                m.config._attn_implementation = "eager"
+        with torch.no_grad():
+            check_logits, calls = wrapper(check_ids, check_pos), []
+        off = float((check_logits - reference).abs().max()) / max(float(reference.max() - reference.min()), 1e-6)
+        if not off < SAME_LOGITS:
+            _fail(f"the traced formulation of the model is not its own: the logits differ by {off:.1e} of their range")
+        _WHY.append(f"it is not scaled_dot_product_attention: {why}")
 
     probe_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
     probe_pos = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
@@ -1213,14 +1404,19 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         if str(sym) == sym_seq_name and (r.lower > 2 or r.upper < longest):
             _fail(f"the model computes differently for texts outside {r.lower}..{r.upper} tokens")
 
-    attention = classify_attention(ep)
+    attention = classify_attention(ep, longest)
     if any(calls):
         if len(calls) != len(attention):
             _fail(f"the trace has {len(attention)} attentions but the model ran {len(calls)}")
         for info, form in zip(attention.values(), calls):
             info.update(form)
+    written_out = written_out_attention(ep, sym_seq_name, longest)
+    if attention and written_out:
+        _fail("the model has attention of two kinds, which is not supported")
+    attention.update({name: info for name, (info, _) in written_out.items()})
+    products = {name: nodes for name, (_, nodes) in written_out.items()}
     positions = absolute_positions(ep, sym_seq_name)
-    check_tokens_stay_apart(ep, attention, positions, sym_seq_name)
+    check_tokens_stay_apart(ep, attention, positions, sym_seq_name, products)
 
     ops, outputs, extra_consts = lower_exported_program(
         ep,
@@ -1232,6 +1428,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         attention=attention,
         positions=positions,
         folded=constant_nodes(ep),
+        products=products,
     )
     if len(outputs) != 1:
         _fail(f"expected 1 logits output, got {outputs}")

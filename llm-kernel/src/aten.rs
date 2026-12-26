@@ -371,6 +371,9 @@ fn linear_index(x: &Tensor, used: &[(usize, Tensor)]) -> Result<(Tensor, Vec<usi
         }
         stride *= size;
     }
+    if stride > i64::from(u32::MAX) {
+        bail!("aten: {stride} rows to index are more than {}", u32::MAX);
+    }
     let places: Vec<u32> = places.into_iter().map(|p| p as u32).collect();
     Ok((Tensor::from_vec(places, n, x.device())?, shape, stride as usize))
 }
@@ -1454,6 +1457,16 @@ mod tests {
         assert_eq!(y.dims(), [2, 1, 2]);
         let y = y.flatten_all()?.to_vec1::<f32>()?;
         assert!((y[0] + 8.0).abs() < 1e-5 && (y[1] - 6.0).abs() < 1e-5, "{y:?}");
+        Ok(())
+    }
+
+    /// A view of one number as 2^32 + 2^16 rows: their places need 33 bits.
+    #[test]
+    fn too_many_rows_to_index_is_an_error() -> Result<()> {
+        let x = Tensor::zeros((1, 1), DType::U8, &Device::Cpu)?.broadcast_as((65536, 65537))?;
+        let at = Tensor::new(&[65535i64], &Device::Cpu)?;
+        let e = linear_index(&x, &[(0, at.clone()), (1, at)]).unwrap_err();
+        assert!(e.to_string().contains("rows to index"), "{e}");
         Ok(())
     }
 

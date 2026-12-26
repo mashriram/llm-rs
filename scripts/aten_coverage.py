@@ -15,6 +15,7 @@ the reason), untested (transformers itself cannot build or run the tiny one).
 """
 import argparse
 import contextlib
+import copy
 import io
 import json
 import os
@@ -147,8 +148,21 @@ def small_model(kind):
                     if p.dim() >= 2 and p.shape[-1] > 1:
                         p.normal_(0, (0.3 if p.shape[0] == SIZES["vocab_size"] else 3.0) * p.shape[-1] ** -0.5)
                 ids = torch.tensor([[(i * 7919 + 13) % 40000 + 20 for i in range(20)]])
-                if not model(input_ids=ids, use_cache=False).logits.isfinite().all():
-                    raise RuntimeError("its own logits are not finite")
+                # A comparison needs a model whose own rounding does not show:
+                # deep recurrent ones amplify it with large weights.
+                for _ in range(6):
+                    single = model(input_ids=ids, use_cache=False).logits
+                    if not single.isfinite().all():
+                        raise RuntimeError("its own logits are not finite")
+                    try:
+                        double = copy.deepcopy(model).double()(input_ids=ids, use_cache=False).logits
+                    except RuntimeError:  # some mix the two types
+                        break
+                    if float((single - double).abs().max()) < 1e-4 * float(double.max() - double.min()):
+                        break
+                    for p in model.parameters():
+                        if p.dim() >= 2:
+                            p.mul_(0.5)
             return model
         except Slow:
             raise
@@ -183,6 +197,12 @@ def test(kind, args):
         reason = [line[7:] for line in log.getvalue().splitlines() if line.startswith("error: ")]
         return dict(result="refused", by="exporter", clear=bool(reason), why=reason[-1][:300] if reason else said(e))
 
+    apart = re.search(r"plain formulation differ by (\S+)", log.getvalue())
+    graph = json.loads((d / "graph.ir.json").read_text())
+    attention = [o["kwargs"] for o in graph["graph"]["ops"] if "scaled_dot_product" in o.get("target", "")]
+    facts = dict(formulations_off=float(apart.group(1)) if apart else None,
+                 attention=sorted({k for a in attention for k in a} & {"window", "softcap", "sinks", "slopes"}))
+
     env = dict(os.environ, LLM_FORCE_CPU="1", LLM_USE_ATEN_IR="1", RAYON_NUM_THREADS="2", LLM_DUMP_ACTS=str(d / "acts.safetensors"), LLM_DUMP_MATCH="logits")
     cmd = [args.llm, "run", str(d), "--prompt", PROMPT, "--max-new-tokens", str(NEW_TOKENS), "--temperature", "0"]
     try:
@@ -200,7 +220,7 @@ def test(kind, args):
     # Each step from the whole text, without a cache. The dump is of the first
     # pass: the check that the engine runs at load, all but its last token.
     want, margins = [], []
-    check = json.loads((d / "graph.ir.json").read_text())["meta"]["check"]["tokens"]
+    check = graph["meta"]["check"]["tokens"]
     with torch.no_grad():
         first = model(input_ids=torch.tensor([check[:-1]]), use_cache=False).logits[0, -1].float()
         for _ in range(max(len(new), 1)):
@@ -215,7 +235,7 @@ def test(kind, args):
     same = next((i for i, (a, b) in enumerate(zip(new, want)) if a != b), len(new))
     tie = same < len(new) and margins[same] < 0.01 * spread
     ok = off < 0.02 and len(new) > 0 and (same == len(new) or tie)
-    return dict(result="ok" if ok else "wrong", tokens=f"{same}/{len(new)}", distinct=len(set(want)), logits_off=round(off, 5),
+    return dict(result="ok" if ok else "wrong", tokens=f"{same}/{len(new)}", distinct=len(set(want)), logits_off=round(off, 7), **facts,
                 **({} if ok else {"why": f"{same} of {len(new)} tokens as in transformers, logits off by {off:.1%} of their range"}))
 
 

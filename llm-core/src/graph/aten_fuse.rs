@@ -468,6 +468,16 @@ fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_d
         Some(AtenArg::Int(n)) if *n > 0 => Ok(Some(*n as usize)),
         Some(other) => Err(anyhow!("traced attention: {name} = {other:?}")),
     };
+    let per_head = |name: &str| match kwargs.get(name) {
+        None => Ok(Vec::new()),
+        Some(AtenArg::Floats(s)) => Ok(s.iter().map(|&x| x as f32).collect()),
+        Some(other) => Err(anyhow!("traced attention: {name} = {other:?}")),
+    };
+    const KNOWN: [&str; 11] =
+        ["is_causal", "head_dim", "kv_heads", "window", "scale", "softcap", "sinks", "slopes", "attn_mask", "dropout_p", "enable_gqa"];
+    if let Some(name) = kwargs.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        bail!("traced attention: this version does not know its option {name}");
+    }
     Ok(TracedAttention {
         head_dim: size("head_dim")?.unwrap_or(head_dim),
         n_kv_heads: size("kv_heads")?.unwrap_or(0),
@@ -482,11 +492,8 @@ fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_d
             Some(AtenArg::Float(c)) if *c > 0.0 => Some(*c as f32),
             Some(other) => bail!("traced attention: softcap = {other:?}"),
         },
-        sinks: match kwargs.get("sinks") {
-            None => Vec::new(),
-            Some(AtenArg::Floats(s)) => s.iter().map(|&x| x as f32).collect(),
-            Some(other) => bail!("traced attention: sinks = {other:?}"),
-        },
+        sinks: per_head("sinks")?,
+        slopes: per_head("slopes")?,
     })
 }
 
@@ -1080,6 +1087,7 @@ mod tests {
             (sdpa(qkv(), &[("attn_mask", AtenArg::Act("mask".into())), causal.clone()]), "mask"),
             (sdpa(qkv(), &[]), "attend to later ones"),
             (sdpa(qkv(), &[causal.clone(), ("window", AtenArg::Int(0))]), "window"),
+            (sdpa(qkv(), &[causal.clone(), ("twist", AtenArg::Int(1))]), "twist"),
             (sdpa(qkv(), &[causal.clone(), ("scale", AtenArg::Act("s".into()))]), "scale"),
         ] {
             let e = fuse_causal_lm_with_head_dim(&mut graph_of(vec![op], "attn"), |_| 64).unwrap_err();
@@ -1135,6 +1143,7 @@ mod tests {
                 ("scale", AtenArg::Float(0.5)),
                 ("softcap", AtenArg::Float(30.0)),
                 ("sinks", AtenArg::Floats(vec![0.25; 4])),
+                ("slopes", AtenArg::Floats(vec![0.5; 4])),
             ],
         ));
         // Linear lm_head via permute + mm
@@ -1162,7 +1171,7 @@ mod tests {
         assert_eq!(stats.embed_fused, 1);
         assert_eq!(stats.sdpa_fused, 1);
         // What the exporter says wins over the config's head size.
-        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4] }]);
+        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4], slopes: vec![0.5; 4] }]);
         assert_eq!(stats.matmul_fused, 1);
         // Causal mask op and repeat_kv ops and permute(lm_head) must be eliminated!
         assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.arange.start_step")));

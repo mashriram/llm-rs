@@ -254,6 +254,12 @@ impl Drop for CandleBackend {
 }
 
 impl CandleBackend {
+    /// Whether an attention has a softcap, sinks or slopes, which only the
+    /// formulation in tensor operations computes.
+    fn has_special_scores(&self, meta: &ModelMeta) -> bool {
+        self.attn_softcap.is_some() || meta.has_special_scores()
+    }
+
     pub fn new() -> Self {
         let explicit_dequantize = crate::profile::env_flag("LLM_EXPLICIT_DEQUANTIZE");
         let use_vram_embeddings = crate::profile::env_flag("LLM_USE_VRAM_EMBEDDINGS");
