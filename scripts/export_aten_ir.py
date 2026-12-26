@@ -1317,6 +1317,26 @@ class _AttentionForms:
         ALL_ATTENTION_FUNCTIONS["sdpa"] = forward
 
 
+def _half_drift(model, wrapper, ids, positions, exact, picked):
+    """How far the last logits move when the model runs in BF16, as devices
+    do: that is rounding, which the engine's check must allow. None where it
+    does not run in BF16. Turns the model's weights into BF16."""
+    import torch
+
+    keep = [n for names in (getattr(model, "_keep_in_fp32_modules", None), getattr(model, "_keep_in_fp32_modules_strict", None)) for n in names or ()]
+    for name, p in model.named_parameters():
+        if p.dtype == torch.float32 and not any(k in name for k in keep):
+            p.data = p.data.to(torch.bfloat16)
+    try:
+        with torch.no_grad():
+            half = wrapper(ids, positions)[0, -1].float()
+    except RuntimeError as e:
+        print(f"  note: the model does not run in BF16 ({str(e).splitlines()[0][:120]})")
+        return None
+    drift = float((half - exact)[picked].abs().max() / (exact.max() - exact.min()).clamp_min(1e-6))
+    return drift if math.isfinite(drift) else None
+
+
 def export_text(model_dir: Path, out_dir: Path) -> None:
     """Export ANY Hugging Face CausalLM to universal ATen Graph IR (`graph.ir.json`).
 
@@ -1527,7 +1547,6 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         },
         "graph": {"ops": ops},
     }
-    (out_dir / "graph.ir.json").write_text(json.dumps(ir, allow_nan=False))
     if extra_consts:
         # Parameters that the checkpoint has under other names or in pieces:
         # in its own precision, which is all they hold.
@@ -1536,6 +1555,12 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             if stored is not None and extra_consts[name].is_floating_point():
                 extra_consts[name] = extra_consts[name].to(stored)
         save_file(extra_consts, str(out_dir / "graph.ir.constants.safetensors"))
+    # Last, as it changes the model.
+    drift = _half_drift(model, wrapper, check_ids, check_pos, check_last, picked)
+    if drift is not None:
+        ir["meta"]["check"]["half_drift"] = drift
+        print(f"  in BF16 the model is {drift:.2%} of the logits' range off its own F32")
+    (out_dir / "graph.ir.json").write_text(json.dumps(ir, allow_nan=False))
 
     targets = sorted({o["target"] for o in ops})
     print(

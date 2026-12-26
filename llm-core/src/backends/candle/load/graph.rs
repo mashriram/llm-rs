@@ -4,6 +4,17 @@
 
 use super::super::*;
 
+/// What `LLM_USE_ATEN_IR` asks for: a traced graph (`1`), never one (`0`), or
+/// `None` for one where it is needed or already there.
+pub(super) fn traced_graph_choice() -> Result<Option<bool>> {
+    match std::env::var("LLM_USE_ATEN_IR").map(|v| v.to_ascii_lowercase()).as_deref() {
+        Err(_) | Ok("") => Ok(None),
+        Ok("1" | "true" | "yes") => Ok(Some(true)),
+        Ok("0" | "false" | "no") => Ok(Some(false)),
+        Ok(other) => bail!("LLM_USE_ATEN_IR is {other:?}: use 1 for a traced graph or 0 for a native one"),
+    }
+}
+
 /// Traces the model at `dir` with its own (transformers) code into
 /// `graph.ir.json` beside it.
 pub(super) fn export_aten_ir(dir: &Path) -> Result<()> {
@@ -61,10 +72,8 @@ impl CandleBackend {
         // `PagedAttention` + `MatMul` + `Embed` ops with zero per-model Rust code.
         let ir_dir = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
         let ir_path = ir_dir.join(crate::graph::GRAPH_IR_FILENAME);
-        let force_aten_ir = matches!(
-            std::env::var("LLM_USE_ATEN_IR").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
-        );
+        let choice = traced_graph_choice()?;
+        let force_aten_ir = choice == Some(true);
 
         if force_aten_ir && !ir_path.exists() && !is_gguf && path.is_dir() {
             export_aten_ir(path)?;
@@ -143,14 +152,14 @@ impl CandleBackend {
             Ok((ir.graph, check))
         };
 
-        if self.tp_plan.is_some() && (ir_path.exists() || force_aten_ir) {
+        if self.tp_plan.is_some() && choice != Some(false) && (ir_path.exists() || force_aten_ir) {
             return Err(anyhow!(
                 "tensor parallel needs the native graph; {} (or LLM_USE_ATEN_IR) selects a traced ATen graph, \
                  whose literal reshape sizes cannot run on a weight shard",
                 ir_path.display()
             ));
         }
-        let (mut graph, check) = if ir_path.exists() {
+        let (mut graph, check) = if choice != Some(false) && ir_path.exists() {
             load_and_fuse_ir(&ir_path, weights, &self.device, &meta)?
         } else {
             let group = scan_tensors(&names)?;
@@ -206,17 +215,36 @@ impl CandleBackend {
         }
         self.clear_sequence(SEQ);
         let (low, high) = check.logits.iter().fold((f32::MAX, f32::MIN), |(l, h), &x| (l.min(x), h.max(x)));
-        // Wider than f16 rounding, narrower than a wrong mask or position.
-        let allowed = 0.03 * (high - low);
+        let allowed = check.allowed(self.precision());
+        let mut worst = 0f32;
         for (&id, want) in check.ids.iter().zip(&check.logits) {
             let got = logits.get(id).copied().unwrap_or(f32::NAN);
-            if !((got - want).abs() <= allowed) {
+            let off = (got - want).abs() / (high - low);
+            if !(off <= allowed) {
                 bail!(
                     "this architecture runs through a graph traced from transformers, and the engine does not compute what \
-                     the traced model does (logit {got} instead of {want}): the model is not supported"
+                     the traced model does (logit {got} instead of {want}: {:.2}% of their range, at most {:.2}% is \
+                     rounding): the model is not supported",
+                    off * 100.0,
+                    allowed * 100.0
                 );
             }
+            worst = worst.max(off);
         }
+        println!("  [aten-ir] logits within {:.3}% of transformers' own (allowed: {:.2}%)", worst * 100.0, allowed * 100.0);
         Ok(())
+    }
+
+    /// The least exact number format that the loaded model computes with.
+    fn precision(&self) -> Precision {
+        let packed = !self.quantized_weights.is_empty() || self.qmatmul_cache.lock().values().any(|q| matches!(q, QMatMul::QTensor(_))) || !self.group_q4.is_empty();
+        let kv = self.kv_cache_config().dtype;
+        if packed || kv != KvDtype::F16 {
+            Precision::Quantized
+        } else if self.compute_dtype != DType::F32 || self.matmul_dtype != DType::F32 || self.vulkan.is_some() {
+            Precision::Half
+        } else {
+            Precision::Full
+        }
     }
 }

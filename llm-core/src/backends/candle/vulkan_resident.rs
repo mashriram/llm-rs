@@ -155,7 +155,8 @@ impl Compiler<'_> {
                 if meta.ple_dim.is_some() {
                     return Err(anyhow!("per-layer-embedding attention (normalized values)"));
                 }
-                if meta.has_special_scores() {
+                let traced = meta.traced_attention.get(l);
+                if traced.is_some_and(|a| !a.sinks.is_empty() || !a.slopes.is_empty() || a.chunk.is_some()) {
                     return Err(anyhow!("attention scores with sinks, slopes or chunks"));
                 }
                 let (q, k, v) = (self.get(q)?, self.get(k)?, self.get(v)?);
@@ -180,7 +181,7 @@ impl Compiler<'_> {
                     head_dim,
                     scale,
                     window: meta.get_sliding_window_len(l),
-                    softcap: self.be.attn_softcap,
+                    softcap: traced.map_or(self.be.attn_softcap, |a| a.softcap),
                 });
             }
             Operator::GatedActivation { gate, up, act, output } => {
