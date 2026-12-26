@@ -984,6 +984,122 @@ def classify_attention(ep, longest, sym_seq_name) -> dict:
     return out
 
 
+def _insert(ep, before, target, *args, **kwargs):
+    """A new call in front of the node `before`, with the value that the trace
+    would have noted for it."""
+    import torch
+
+    mode = next(n.meta["val"].fake_mode for n in ep.graph.nodes if hasattr(n.meta.get("val"), "fake_mode"))
+    with ep.graph.inserting_before(before):
+        node = ep.graph.call_function(target, args, kwargs)
+    given = torch.fx.map_arg((args, kwargs), lambda n: n.meta["val"])
+    with mode:
+        node.meta["val"] = target(*given[0], **given[1])
+    return node
+
+
+def drop_block_ends(ep, longest) -> None:
+    """`min(length, n)` is the length for the texts the trace is for, of up to
+    `longest <= n` tokens."""
+    import torch
+
+    ends = [n for n in ep.graph.nodes if n.op == "call_function" and getattr(n.target, "__name__", "") in ("sym_min", "min") and len(n.args) == 2]
+    for n in ends:
+        for size, bound in (n.args, n.args[::-1]):
+            if isinstance(size, torch.fx.Node) and isinstance(bound, int) and bound >= longest:
+                n.replace_all_uses_with(size)
+                break
+    if not ends:
+        return
+    mode = next(n.meta["val"].fake_mode for n in ep.graph.nodes if hasattr(n.meta.get("val"), "fake_mode"))
+    for n in ep.graph.nodes:
+        if n.op == "call_function":
+            args, kwargs = torch.fx.map_arg((n.args, dict(n.kwargs)), lambda i: i.meta["val"])
+            with mode:
+                n.meta["val"] = n.target(*args, **kwargs)
+
+
+def drop_zeros(ep) -> None:
+    """Removes sums with something that is always zero (the state that a model
+    starts from), and with them what is computed for that zero alone."""
+    keeps = ("view", "_unsafe_view", "reshape", "clone", "alias", "expand", "_to_copy", "permute", "transpose", "unsqueeze", "squeeze", "slice", "detach", "contiguous")
+    zero = {name for name, v in constant_nodes(ep).items() if v.numel() and not bool(v.any())}
+    for n in list(ep.graph.nodes):
+        if n.op != "call_function" or not str(n.target).startswith("aten."):
+            continue
+        op = str(n.target).split(".")[1]
+        if op in ("mul", "bmm", "matmul", "mm") and any(i.name in zero for i in n.args[:2] if hasattr(i, "name")):
+            zero.add(n.name)
+        elif op in keeps and n.args[0].name in zero:
+            zero.add(n.name)
+        elif op == "add" and not n.kwargs and all(hasattr(i, "name") for i in n.args[:2]):
+            for x, y in (n.args[:2], n.args[1::-1]):
+                same = str(tuple(x.meta["val"].shape)) == str(tuple(n.meta["val"].shape)) and x.meta["val"].dtype == n.meta["val"].dtype
+                if y.name in zero and x.name not in zero and same:
+                    n.replace_all_uses_with(x)
+                    break
+
+
+def decayed_sums(ep, sym_seq_name, length) -> int:
+    """Attention without a softmax, `(q @ k^T * r^(i - j)) @ v` over the tokens
+    `j <= i` with an `r` per head, is a linear recurrence: written as
+    `llm::linear_recurrence`, it holds for texts of every length. Found by
+    running the code between the two products on chosen numbers for a text of
+    `length` tokens. Returns how many there were."""
+    import torch
+
+    def square(n):
+        v = n.meta.get("val")
+        return isinstance(v, torch.Tensor) and sum(str(d) == sym_seq_name for d in v.shape[-2:]) == 2
+
+    aten = torch.ops.aten
+    is_product = lambda n: n.op == "call_function" and str(n.target) in ("aten.bmm.default", "aten.matmul.default")
+    found = 0
+    for last in [n for n in ep.graph.nodes if is_product(n)]:
+        weights, v = last.args[:2]
+        if not square(weights) or square(v):
+            continue
+        before = [n for n in _ancestors(weights, stop=is_product) if is_product(n) and square(n)]
+        if len(before) != 1:
+            continue
+        product = before[0]
+        q, kt = product.args[:2]
+        shapes = [n.meta["val"].shape for n in (q, kt, v)]
+        many = [math.prod(x[:-2]) if all(isinstance(d, int) for d in x[:-2]) else None for x in shapes]
+        if many[0] is None or many != many[:1] * 3 or len(shapes[0]) not in (3, 4) or (len(shapes[0]) == 4 and shapes[0][0] != 1):
+            continue
+        if any(len(x) != len(shapes[0]) for x in shapes):
+            continue
+        heads = many[0]
+
+        def weigh(x):
+            evaluate = _Evaluate(ep, length)
+            evaluate.env[product.name] = x.reshape(*shapes[0][:-2], length, length)
+            return evaluate(weights).double().reshape(heads, length, length)
+
+        rate = weigh(torch.ones(heads, length, length))[:, 1, 0]
+        back = (torch.arange(length)[:, None] - torch.arange(length)[None]).double()
+        want = torch.where(back >= 0, rate[:, None, None] ** back.clamp(min=0), 0.0)
+        x = torch.randn(heads, length, length, generator=torch.Generator().manual_seed(0))
+        if not bool(((rate > 0) & (rate <= 1)).all()) or float((weigh(x) - want * x).abs().max()) > 1e-4:
+            continue
+
+        new = lambda target, *args, **kwargs: _insert(ep, last, target, *args, **kwargs)
+        by_token = lambda n: new(aten.permute.default, n, [0, 2, 1, 3]) if len(shapes[0]) == 4 else new(aten.unsqueeze.default, new(aten.permute.default, n, [1, 0, 2]), 0)
+        k = new(aten.permute.default, kt, [*range(len(shapes[0]) - 2), len(shapes[0]) - 1, len(shapes[0]) - 2])
+        a, b, c = by_token(v), by_token(k), by_token(q)
+        rates = new(aten.cat.default, [new(aten.full.default, [1], float(x), dtype=torch.float32) for x in rate])
+        ones = new(aten.ones_like.default, new(aten.select.int, a, 3, 0))
+        y = new(torch.ops.llm.linear_recurrence.default, a, b, new(aten.mul.Tensor, ones, rates), c)
+        y = new(aten.permute.default, y, [0, 2, 1, 3])
+        last.replace_all_uses_with(y if len(shapes[0]) == 4 else new(aten.squeeze.dims, y, [0]))
+        found += 1
+    if found:
+        ep.graph.eliminate_dead_code()
+        ep.graph_module.recompile()
+    return found
+
+
 def absolute_positions(ep, sym_seq_name) -> dict:
     """Nodes that count the text's tokens themselves (`arange(seq_len) + c`),
     by name with their shape and `c`. Texts are run in pieces and several at
@@ -1291,6 +1407,7 @@ PRIMITIVE_HOOKS = {
     "recurrent_kimi_delta_attention": "channel_delta_rule",
     "mamba2_chunk_scan": "mamba2_scan",
     "mamba_selective_scan": "selective_scan",
+    "rwkv_linear_attention": "exponential_average",
 }
 
 _REFERENCE: dict = {}  # primitive -> transformers' own function
@@ -1305,6 +1422,9 @@ def _define_primitives() -> None:
     @torch.library.custom_op("llm::causal_conv1d", mutates_args=(), schema="(Tensor x, Tensor weight, Tensor? bias, str activation) -> Tensor")
     def causal_conv1d(x, weight, bias, activation):
         """x [B, C, T], weight [C, K]: causal depthwise conv (+ activation)."""
+        if "causal_conv1d" not in _REFERENCE:  # used by a rewrite alone
+            y = torch.nn.functional.conv1d(torch.nn.functional.pad(x, (weight.shape[1] - 1, 0)), weight[:, None], bias, groups=x.shape[1])
+            return torch.nn.functional.silu(y) if activation else y
         return _REFERENCE["causal_conv1d"](x, weight, bias, activation=activation or None).clone()
 
     @causal_conv1d.register_fake
@@ -1405,7 +1525,31 @@ def _install_opaque_primitives(model) -> list[str]:
         y = y if D is None else y + hidden_states * D[None, :, None]
         return (y if z is None else y * F.silu(z)).to(hidden_states.dtype)
 
-    hooks = {"causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook, "channel_delta_rule": gdr_hook, "mamba2_scan": mamba2_hook, "selective_scan": selective_hook}
+    def previous(x):
+        """x [B, T, C] of the token before, zero for the first."""
+        weight = torch.tensor([1.0, 0.0], dtype=x.dtype).expand(x.shape[-1], 2)
+        return torch.ops.llm.causal_conv1d(x.transpose(1, 2), weight, None, "").transpose(1, 2)
+
+    def average_hook(time_decay, time_first, key, value, state=None, return_state=False):
+        """Mean of the values with weights exp(key), those of earlier tokens
+        fading by exp(-exp(time_decay)) each step after the first."""
+        if state is not None or return_state:
+            _fail("a weighted average over the text expects a stateless forward (use_cache=False)")
+        weight, value = torch.exp(key.float()), value.float()
+        sums = torch.stack([weight * value, weight], -1)  # [B, T, C, 2]
+        sums = previous(sums.flatten(2)).reshape(sums.shape)
+        one = torch.ones_like(sums[..., :1])
+        decay = torch.exp(-torch.exp(time_decay.float())) * torch.ones_like(weight)
+        past = torch.ops.llm.linear_recurrence(sums, one, decay, one)
+        own = weight * torch.exp(time_first.float())
+        return ((past[..., 0] + own * value) / (past[..., 1] + own)).to(key.dtype), None
+
+    # Padding by one row in front and minus one behind is a shift by a token.
+    if not hasattr(torch.nn.ZeroPad2d, "_llm_pad"):
+        torch.nn.ZeroPad2d._llm_pad = torch.nn.ZeroPad2d.forward
+        torch.nn.ZeroPad2d.forward = lambda self, x: previous(x) if tuple(self.padding) == (0, 0, 1, -1) and x.dim() == 3 else self._llm_pad(x)
+
+    hooks = {"exponential_average": average_hook, "causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook, "channel_delta_rule": gdr_hook, "mamba2_scan": mamba2_hook, "selective_scan": selective_hook}
     patched: list[str] = []
     for mod in [m for n, m in list(sys.modules.items()) if n.startswith("transformers.models.") and m is not None]:
         for name, key in PRIMITIVE_HOOKS.items():
@@ -1687,6 +1831,8 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
             if type(c) is type(text) and hasattr(c, "_attn_implementation"):
                 c._attn_implementation = "sdpa"
 
+    loaded = {name: p._version for name, p in model.named_parameters()}
+
     class CausalLmWrapper(torch.nn.Module):
         def __init__(self, inner):
             super().__init__()
@@ -1771,7 +1917,27 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
 
     # Branches the trace took hold for the lengths of this range only.
     for sym, r in ep.range_constraints.items():
-        if str(sym) == sym_seq_name and (r.lower > 2 or r.upper < longest):
+        if str(sym) != sym_seq_name or (r.lower <= 2 and r.upper >= longest):
+            continue
+        # A model that works in blocks was traced for its first one. What it
+        # computes may still be the same for all, once written without them.
+        lengths = [int(r.upper) + 1, 3 * int(r.upper) + 7] if r.lower <= 2 and 2 <= r.upper <= 1024 else []
+        same = False
+        if lengths:
+            drop_block_ends(ep, int(r.upper))
+            drop_zeros(ep)
+            same = decayed_sums(ep, sym_seq_name, int(r.upper)) > 0
+        for length in lengths if same else []:
+            ids = _other_tokens(ep, length)
+            with torch.no_grad(), contextlib.suppress(RuntimeError):
+                want, got = wrapper(ids, torch.arange(length)[None]), None
+                got = _Evaluate(ep, length, mixed=True)(next(n for n in ep.graph.nodes if n.op == "output").args[0][0])
+            off = float("inf") if got is None else float((got - want).abs().max()) / max(float(want.max() - want.min()), 1e-6)
+            print(f"  traced for up to {r.upper} tokens; with {length} its logits differ by {off:.1e} of their range")
+            # Rounding adds up over a long text: in F32 a model is 1e-4 from
+            # its own logits in F64, where a mistake shows as 1e-1.
+            same = same and off < 10 * SAME_LOGITS
+        if not same:
             _fail(f"the model computes differently for texts outside {r.lower}..{r.upper} tokens")
 
     attention = classify_attention(ep, longest, sym_seq_name)
@@ -1787,6 +1953,12 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     products = {name: nodes for name, (_, nodes) in written_out.items()}
     positions = absolute_positions(ep, sym_seq_name)
     check_tokens_stay_apart(ep, attention, positions, sym_seq_name, products)
+
+    # Weights that the model changed itself are not those of the checkpoint.
+    changed = {name for name, p in model.named_parameters() if p._version != loaded.get(name)}
+    if changed:
+        print(f"  {len(changed)} weights are kept as the model changes them after loading")
+        reuse_keys = reuse_keys - changed - {name.removeprefix("model.") for name in changed}
 
     token_masks = {}
     ops, outputs, extra_consts = lower_exported_program(
