@@ -217,6 +217,27 @@ def generate(d, args, **env):
     return json.loads(prompt.group(1)), json.loads(new.group(1)), logits, path
 
 
+def first_of_equals():
+    """Within it, `topk` takes the first of several equal values. PyTorch's
+    takes any, by the size of the tensor, and scores that a ReLU cut to zero
+    are equal: transformers' result would depend on how the text is fed."""
+    import torch
+    from torch._subclasses import FakeTensor
+
+    class First(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            real = args and isinstance(args[0], torch.Tensor) and not isinstance(args[0], FakeTensor)
+            if func not in (torch.topk, torch.Tensor.topk) or not real or torch.compiler.is_exporting():
+                return func(*args, **kwargs)
+            x, k, dim, largest = {**dict(zip("0123", (None, None, -1, True))), **dict(zip("0123", args)),
+                                  **{str(i): kwargs[n] for i, n in enumerate(("input", "k", "dim", "largest")) if n in kwargs}}.values()
+            values, at = torch.sort(x, dim=dim, descending=largest, stable=True)
+            return torch.return_types.topk((values.narrow(dim, 0, int(k)), at.narrow(dim, 0, int(k))))
+
+    return First()
+
+
 def test(kind, args, d):
     import torch
 
@@ -238,11 +259,11 @@ def test(kind, args, d):
     # traces it; done here, to keep the exporter's words.
     if isinstance(ran, str):
         why, by = ran, "traced"
-        if why and not any(said in why for said in ("is not supported", "is not implemented", "Failed to parse config.json")):
+        if why and "allows only a native graph, and this model has none" not in why:
             return dict(result="refused", by="native", clear="panick" not in why and why != "timeout", why=why)
         log = io.StringIO()
         try:
-            with at_most(args.seconds), contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            with at_most(args.seconds), contextlib.redirect_stdout(log), contextlib.redirect_stderr(log), first_of_equals():
                 export_aten_ir.export_text(d, d)
         except (Exception, SystemExit) as e:
             reason = [line[7:] for line in log.getvalue().splitlines() if line.startswith("error: ")]
@@ -264,7 +285,7 @@ def test(kind, args, d):
 
     # Each step from the whole text, without a cache.
     want, margins = [], []
-    with torch.no_grad():
+    with torch.no_grad(), first_of_equals():
         first = model(input_ids=torch.tensor([first_text or ids]), use_cache=False).logits[0, -1].float()
         for _ in range(max(len(new), 1)):
             logits = model(input_ids=torch.tensor([ids]), use_cache=False).logits[0, -1].float()
