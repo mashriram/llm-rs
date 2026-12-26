@@ -19,7 +19,10 @@ say() { printf '\n== %s\n' "$*"; }
 
 say "System"
 . /etc/os-release
-echo "$PRETTY_NAME, $(uname -m), $(getprop ro.soc.model 2>/dev/null || true)"
+prop() { /system/bin/getprop "$1" 2>/dev/null || true; }
+echo "$PRETTY_NAME, $(uname -m), Linux $(uname -r)"
+echo "Phone: $(prop ro.product.model), chip $(prop ro.soc.model), Android $(prop ro.build.version.release)"
+echo "GPU: $(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || echo 'name not readable')"
 [ "$(uname -m)" = aarch64 ] || { echo "This is for 64-bit ARM."; exit 1; }
 if [ ! -e /dev/kgsl-3d0 ]; then echo "/dev/kgsl-3d0 is missing: no Adreno GPU, or Android hides it."; exit 1; fi
 if ! (: <>/dev/kgsl-3d0) 2>/dev/null; then echo "/dev/kgsl-3d0 cannot be opened: Android does not let Termux use the GPU."; exit 1; fi
@@ -34,6 +37,7 @@ esac
 
 if [ ! -f "$OUT/$TAG" ]; then
   say "Driver"
+  export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends ca-certificates curl libvulkan1 libdrm2 libwayland-client0 libx11-xcb1 \
     libxcb-dri3-0 libxcb-present0 libxcb-xfixes0 libxcb-sync1 libxcb-randr0 libxcb-shm0 libxshmfence1 libexpat1 libzstd1 zlib1g $MORE >/dev/null
@@ -54,7 +58,15 @@ export RUST_LOG=error
 say "llm-rs sees"
 "$LLM" --version
 "$LLM" devices
-"$LLM" devices | grep -q '^Selected backend : Vulkan' || { echo "The GPU was not chosen. ldd of the driver:"; ldd "$OUT/libvulkan_freedreno.so" | grep 'not found' || echo "nothing missing"; exit 1; }
+if ! "$LLM" devices | grep -q '^Selected backend : Vulkan'; then
+  say "The GPU was not chosen. What the driver says"
+  ldd "$OUT/libvulkan_freedreno.so" | grep 'not found' || echo "Libraries: all there"
+  command -v vulkaninfo >/dev/null || { apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends vulkan-tools; } >/dev/null 2>&1 || true
+  TU_DEBUG=startup vulkaninfo --summary 2>&1 | grep -vE 'DISPLAY|XDG_RUNTIME|^$|^VK_|dma_heap' | head -n 40 || true
+  say "What llm-rs says"
+  TU_DEBUG=startup RUST_LOG=wgpu_hal=debug,wgpu_core=debug NO_COLOR=1 "$LLM" devices 2>&1 | grep -E 'TU:|wgpu' | grep -vE 'Unable to find extension|dma_heap' | head -n 30 || true
+  exit 1
+fi
 
 MODEL=${1:-$(find "$DIR/models" -name '*.gguf' ! -name '*mmproj*' 2>/dev/null | sort | head -n 1)}
 [ -f "$MODEL" ] || { echo "No model: give a .gguf file."; exit 1; }
