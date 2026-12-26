@@ -446,5 +446,8 @@ impl BatchInput {
 pub struct BatchOutput {
     pub seq_ids: Vec<SeqId>,
     pub next_tokens: Vec<TokenId>,     // one per sequence
-    pub logits: Option<Vec<Vec<f32>>>, // only populated if caller needs raw logits
+    /// Raw logits of the rows the caller asked for (the others are empty). A
+    /// row without a single number is always here: its `next_tokens` entry
+    /// means nothing, and sampling it reports the error.
+    pub logits: Option<Vec<Vec<f32>>>,
 }

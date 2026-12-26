@@ -24,7 +24,7 @@ fn source(n: usize, store_bf16: bool) -> String {
         (
             "unsigned short",
             "return __uint_as_float(((unsigned int)(x)) << 16);",
-            "unsigned int u = __float_as_uint(x); u += 0x7FFFu + ((u >> 16) & 1u); return (unsigned short)(u >> 16);",
+            crate::fused_elementwise::BF16_STORE,
         )
     } else {
         ("float", "return x;", "return x;")

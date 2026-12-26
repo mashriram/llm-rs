@@ -175,7 +175,7 @@ impl TryFrom<DType> for DTypeKey {
 
 pub fn kernel_source(s: Shape) -> String {
     const BF_LOAD: &str = "return __uint_as_float(((unsigned int)(x)) << 16);";
-    const BF_STORE: &str = "unsigned int u = __float_as_uint(x); u += 0x7FFFu + ((u >> 16) & 1u); return (unsigned short)(u >> 16);";
+    use crate::fused_elementwise::BF16_STORE as BF_STORE;
     let (ty, load, store) = match s.dtype {
         DTypeKey::BF16 => ("unsigned short", BF_LOAD, BF_STORE),
         DTypeKey::F16 => (

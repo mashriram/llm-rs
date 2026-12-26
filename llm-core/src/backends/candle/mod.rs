@@ -478,6 +478,7 @@ impl LlmBackend for CandleBackend {
         self.decode_graphs.lock().disable("device ran out of memory during a step".to_string());
         self.segment_graphs.lock().disable("device ran out of memory during a step".to_string());
         drop(self.ssm_pool.lock().take_retired());
+        self.causal_mask_cache.lock().clear();
         crate::backends::cuda_graph::trim_graph_memory(&self.device);
     }
 
@@ -546,6 +547,10 @@ impl LlmBackend for CandleBackend {
     }
 
     fn sample(&self, logits: &[f32], params: &SampleParams, token_history: &[TokenId]) -> Result<TokenId> {
+        // `forward_pass` hands such a row back for exactly this answer.
+        if logits.iter().all(|l| l.is_nan()) {
+            bail!("the model produced no usable output for this request (every logit is NaN)");
+        }
         sample_logits(logits, params, token_history)
     }
 

@@ -205,15 +205,21 @@ pub fn swap_heads(t: &Tensor) -> Result<Tensor> {
 }
 
 /// Index of the largest value of every row of `[rows, n]` (the first one on
-/// ties). NaNs never win.
-pub fn argmax_rows(x: &Tensor) -> Result<Vec<u32>> {
+/// ties). NaNs never win; a row of nothing but NaN has no answer (`None`).
+pub fn argmax_rows(x: &Tensor) -> Result<Vec<Option<u32>>> {
     let (rows, n) = x.dims2()?;
     #[cfg(feature = "cuda")]
     if has_kernels(x.device()) && matches!(x.dtype(), DType::F32 | DType::BF16 | DType::F16) && rows * n > 0 {
         return cuda::argmax_rows(&x.contiguous()?, rows, n);
     }
     let _ = (rows, n);
-    Ok(x.to_dtype(DType::F32)?.argmax(D::Minus1)?.to_dtype(DType::U32)?.to_vec1()?)
+    // The plain argmax never leaves a NaN it meets first.
+    let x = x.to_dtype(DType::F32)?;
+    let real = x.eq(&x)?;
+    let any = real.to_dtype(DType::F32)?.max(D::Minus1)?.to_vec1::<f32>()?;
+    let best = real.where_cond(&x, &x.ones_like()?.affine(0.0, f64::NEG_INFINITY)?)?.argmax(D::Minus1)?;
+    let best = best.to_dtype(DType::U32)?.to_vec1::<u32>()?;
+    Ok(best.into_iter().zip(any).map(|(i, any)| (any > 0.0).then_some(i)).collect())
 }
 
 #[cfg(feature = "cuda")]
@@ -231,12 +237,7 @@ mod cuda {
             _ => ("float", "return x;"),
         };
         let store = match dt {
-            // Round to nearest even; NaN keeps its payload's top bits set.
-            DType::BF16 => {
-                "unsigned int b = __float_as_uint(x);
-                 if (x != x) return (unsigned short)((b >> 16) | 0x40u);
-                 return (unsigned short)((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);"
-            }
+            DType::BF16 => crate::fused_elementwise::BF16_STORE,
             DType::F16 => crate::fused_elementwise::F16_STORE,
             _ => "return x;",
         };
@@ -556,7 +557,7 @@ extern "C" __global__ void argmax_rows(const T* __restrict__ x, unsigned long lo
         Ok(o)
     }
 
-    pub(super) fn argmax_rows(x: &Tensor, rows: usize, n: usize) -> Result<Vec<u32>> {
+    pub(super) fn argmax_rows(x: &Tensor, rows: usize, n: usize) -> Result<Vec<Option<u32>>> {
         const CHUNK: usize = 16384;
         let f = func!(x, "argmax_rows", x.dtype());
         let per_row = n.div_ceil(CHUNK);
@@ -581,8 +582,8 @@ extern "C" __global__ void argmax_rows(const T* __restrict__ x, unsigned long lo
                 _ => go!(f32),
             }
         }
-        // An all-NaN row keeps the zero key: report token 0.
-        Ok(o.to_vec1::<i64>()?.into_iter().map(|e| if e == 0 { 0 } else { !(e as u32) }).collect())
+        // Every number has a key above zero: only an all-NaN row keeps the zero.
+        Ok(o.to_vec1::<i64>()?.into_iter().map(|e| (e != 0).then_some(!(e as u32))).collect())
     }
 }
 
@@ -612,7 +613,20 @@ mod tests {
         for dev in devices() {
             for dt in [DType::F32, DType::BF16] {
                 let t = Tensor::from_slice(&data, (4, n), &dev)?.to_dtype(dt)?;
-                assert_eq!(argmax_rows(&t)?, vec![17, (n - 1) as u32, 16_384, 0], "{dev:?} {dt:?}");
+                assert_eq!(argmax_rows(&t)?, [17, (n - 1) as u32, 16_384, 0].map(Some), "{dev:?} {dt:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn argmax_of_an_all_nan_row_is_no_token() -> Result<()> {
+        let nan = f32::NAN;
+        let rows = [[nan, nan, nan], [nan, -2.0, -1.0], [f32::NEG_INFINITY; 3], [1.0, nan, 0.0]];
+        for dev in devices() {
+            for dt in [DType::F32, DType::BF16] {
+                let t = Tensor::new(&rows, &dev)?.to_dtype(dt)?;
+                assert_eq!(argmax_rows(&t)?, vec![None, Some(2), Some(0), Some(0)], "{dev:?} {dt:?}");
             }
         }
         Ok(())
