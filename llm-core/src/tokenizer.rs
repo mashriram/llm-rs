@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tokenizers::Tokenizer;
@@ -63,7 +65,7 @@ impl LlmTokenizer {
     }
 
     /// Ids of the special tokens, those `decode` can skip, except `keep`.
-    pub fn special_ids(&self, keep: &[&str]) -> std::collections::HashSet<u32> {
+    pub fn special_ids(&self, keep: &[&str]) -> HashSet<u32> {
         let added = self.tokenizer.get_added_tokens_decoder();
         added.iter().filter(|(_, t)| t.special && !keep.contains(&t.content.as_str())).map(|(id, _)| *id).collect()
     }
@@ -79,3 +81,64 @@ impl LlmTokenizer {
     }
 }
 
+/// Turns the tokens of one answer into text as they come. Decoding them one by
+/// one would lose what depends on their neighbours: spaces between words and
+/// characters that take several tokens.
+pub struct Detokenizer<T: Deref<Target = LlmTokenizer>> {
+    tokenizer: T,
+    skip: HashSet<u32>,
+    ids: Vec<u32>,
+    /// `ids[start..shown]` is decoded again with each new token: how a token
+    /// reads can depend on the ones before it.
+    start: usize,
+    shown: usize,
+}
+
+impl<T: Deref<Target = LlmTokenizer>> Detokenizer<T> {
+    /// `skip`: tokens that leave no text (see [`LlmTokenizer::special_ids`]).
+    pub fn new(tokenizer: T, skip: HashSet<u32>) -> Self {
+        Self { tokenizer, skip, ids: Vec::new(), start: 0, shown: 0 }
+    }
+
+    /// The text that `id` completes; with `last`, also what is incomplete.
+    pub fn push(&mut self, id: u32, last: bool) -> String {
+        if !self.skip.contains(&id) {
+            self.ids.push(id);
+        }
+        let before = self.tokenizer.decode(&self.ids[self.start..self.shown], false).unwrap_or_default();
+        let now = self.tokenizer.decode(&self.ids[self.start..], false).unwrap_or_default();
+        // A character can take several tokens; wait for all of them.
+        if (now.ends_with('\u{FFFD}') && !last) || now.len() <= before.len() || !now.is_char_boundary(before.len()) {
+            return String::new();
+        }
+        (self.start, self.shown) = (self.shown, self.ids.len());
+        now[before.len()..].to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Llama's kind: a word's token carries its space, which `decode` drops at
+    /// the start of a text, and bytes without a token of their own.
+    #[test]
+    fn streamed_tokens_read_like_the_whole_text() -> Result<()> {
+        let tokenizer = LlmTokenizer::from_str(
+            r#"{"version":"1.0","truncation":null,"padding":null,
+                "added_tokens":[{"id":6,"content":"</s>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+                "normalizer":null,"pre_tokenizer":null,"post_processor":null,
+                "decoder":{"type":"Sequence","decoders":[
+                    {"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"},{"type":"Fuse"},
+                    {"type":"Strip","content":" ","start":1,"stop":0}]},
+                "model":{"type":"BPE","unk_token":null,"byte_fallback":true,"merges":[],
+                    "vocab":{"▁Hello":0,"▁world":1,"<0xF0>":2,"<0x9F>":3,"<0x98>":4,"<0x80>":5,"</s>":6}}}"#,
+        )?;
+        let ids = [0, 1, 2, 3, 4, 5, 1, 6];
+        let mut d = Detokenizer::new(&tokenizer, tokenizer.special_ids(&[]));
+        let parts: Vec<String> = ids.iter().enumerate().map(|(i, &id)| d.push(id, i + 1 == ids.len())).collect();
+        assert_eq!(parts, ["Hello", " world", "", "", "", "😀", " world", ""]);
+        assert_eq!(parts.concat(), tokenizer.decode(&ids, true)?);
+        Ok(())
+    }
+}

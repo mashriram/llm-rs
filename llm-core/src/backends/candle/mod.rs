@@ -245,8 +245,8 @@ impl Drop for CandleBackend {
 
 impl CandleBackend {
     pub fn new() -> Self {
-        let explicit_dequantize = std::env::var("LLM_EXPLICIT_DEQUANTIZE").is_ok();
-        let use_vram_embeddings = std::env::var("LLM_USE_VRAM_EMBEDDINGS").is_ok();
+        let explicit_dequantize = crate::profile::env_flag("LLM_EXPLICIT_DEQUANTIZE");
+        let use_vram_embeddings = crate::profile::env_flag("LLM_USE_VRAM_EMBEDDINGS");
         let cpu_cores = crate::profile::HardwareProfile::get().cpu_cores;
         if cpu_cores > 0 && std::env::var("RAYON_NUM_THREADS").is_err() {
             std::env::set_var("RAYON_NUM_THREADS", cpu_cores.to_string());

@@ -14,3 +14,6 @@ serde_json = { workspace = true }
 sysinfo = { workspace = true }
 clap = { workspace = true }
 candle-core = { workspace = true }
+rand = { workspace = true }
+sha2 = "0.10"
+socket2 = "0.6"

@@ -14,6 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use tracing::{error, warn};
 
+use llm_core::tokenizer::{Detokenizer, LlmTokenizer};
 use llm_core::types::{InferRequest, SampleParams};
 use llm_scheduler::engine::{ServingEngine, TokenEvent};
 
@@ -242,38 +243,6 @@ fn check_limits(p: &SampleParams, max_tokens: Option<usize>, limit: usize, stops
     Ok(())
 }
 
-/// Turns tokens into text as they come. Special tokens are left out except
-/// the markers of thinking and tool calls.
-struct Detokenizer<'a> {
-    tokenizer: &'a llm_core::tokenizer::LlmTokenizer,
-    skip: HashSet<u32>,
-    ids: Vec<u32>,
-    /// `ids[start..shown]` is decoded again with each new token: how a token
-    /// reads can depend on the ones before it.
-    start: usize,
-    shown: usize,
-}
-
-impl<'a> Detokenizer<'a> {
-    fn new(tokenizer: &'a llm_core::tokenizer::LlmTokenizer, skip: HashSet<u32>) -> Self {
-        Self { tokenizer, skip, ids: Vec::new(), start: 0, shown: 0 }
-    }
-
-    fn push(&mut self, id: u32, last: bool) -> String {
-        if !self.skip.contains(&id) {
-            self.ids.push(id);
-        }
-        let before = self.tokenizer.decode(&self.ids[self.start..self.shown], false).unwrap_or_default();
-        let now = self.tokenizer.decode(&self.ids[self.start..], false).unwrap_or_default();
-        // A character can take several tokens; wait for all of them.
-        if (now.ends_with('\u{FFFD}') && !last) || now.len() <= before.len() || !now.is_char_boundary(before.len()) {
-            return String::new();
-        }
-        (self.start, self.shown) = (self.shown, self.ids.len());
-        now[before.len()..].to_string()
-    }
-}
-
 /// Finds the first stop string in text that arrives in parts.
 struct StopStrings {
     stops: Vec<String>,
@@ -298,7 +267,8 @@ impl StopStrings {
 
 /// What the client gets for one generation, token by token.
 struct Output<'a> {
-    text: Detokenizer<'a>,
+    /// Special tokens are left out except the markers of thinking and tool calls.
+    text: Detokenizer<&'a LlmTokenizer>,
     stops: StopStrings,
     splitter: Splitter,
     tokens: usize,

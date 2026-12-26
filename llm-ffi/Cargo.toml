@@ -8,8 +8,13 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 llm-core = { path = "../llm-core" }
+llm-cli = { path = "../llm-cli" }
 llm-scheduler = { path = "../llm-scheduler" }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 libc = "0.2"
 rand = { workspace = true }
+
+[features]
+cuda = ["llm-core/cuda", "llm-cli/cuda"]
+metal = ["llm-core/metal", "llm-cli/metal"]

@@ -121,7 +121,6 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
     let engine = Arc::new(ServingEngine::new(backend, 1024));
     let adapters = llm_cli::models::load_adapters(&engine, &args.adapters).await?;
-    let mut rx = engine.subscribe();
 
     let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);
     let content = markers(IMAGE_MARKER, media.images.len()) + &markers(AUDIO_MARKER, media.audio.len()) + &user_prompt;
@@ -150,17 +149,13 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     };
 
     println!("Sending inference request...");
-    engine.add_request(req)?;
+    let mut rx = engine.add_request_stream(req)?;
 
     print!("Assistant: ");
     use std::io::Write;
     std::io::stdout().flush()?;
-    let result = consume_generation(&mut rx, 1, &tokenizer, &eos_token_ids, args.max_new_tokens, |token_id, text| {
-        if text.is_empty() {
-            print!("[ID:{}]", token_id);
-        } else {
-            print!("{}", text);
-        }
+    let result = consume_generation(&mut rx, &tokenizer, &eos_token_ids, args.max_new_tokens, |_, text| {
+        print!("{text}");
         let _ = std::io::stdout().flush();
     }).await;
     println!("\nGenerated token IDs: {:?}", result.tokens);
@@ -168,5 +163,5 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     print_gen_stats(prompt_len, &result);
 
-    Ok(())
+    result.error.map_or(Ok(()), |e| Err(anyhow::anyhow!("generation failed: {e}")))
 }

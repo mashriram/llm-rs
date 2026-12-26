@@ -1,10 +1,9 @@
 //! Draining one sequence's token stream and reporting throughput.
 
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
-use tracing::warn;
+use tokio::sync::mpsc::UnboundedReceiver;
 
-use llm_core::tokenizer::LlmTokenizer;
+use llm_core::tokenizer::{Detokenizer, LlmTokenizer};
 use llm_scheduler::engine::TokenEvent;
 
 /// Result of draining one sequence's generation to completion.
@@ -13,22 +12,16 @@ pub struct GenLoopResult {
     pub tokens: Vec<u32>,
     pub ttft: Option<Duration>,
     pub total_dur: Duration,
-    /// Set if the broadcast receiver fell behind (lagged) — the returned
-    /// `tokens` may be an incomplete/truncated view of what was generated.
-    pub lagged: bool,
-    /// Non-None if the engine reported a generation/prefill error for this sequence.
+    /// Why the generation did not end as it should.
     pub error: Option<String>,
 }
 
-/// Drain generation events for `seq_id` off `rx` until EOS, `max_new_tokens`
-/// is hit, or the channel closes/lags, invoking `on_token(token_id, decoded_text)`
-/// for each token as it arrives (e.g. to print it immediately). This is the
-/// one shared implementation of the token-receive loop duplicated (with
-/// behavioral drift, e.g. missing BOS handling) across `run_model.rs`,
-/// `benchmark_speed.rs`, and `chat.rs`.
+/// Drains the events of one request (`ServingEngine::add_request_stream`)
+/// until EOS, `max_new_tokens` or an error, and calls `on_token(token_id, text)`
+/// for each token as it arrives, e.g. to print it immediately. The text is
+/// empty while a character is incomplete.
 pub async fn consume_generation<F: FnMut(u32, &str)>(
-    rx: &mut broadcast::Receiver<TokenEvent>,
-    seq_id: u64,
+    rx: &mut UnboundedReceiver<TokenEvent>,
     tokenizer: &LlmTokenizer,
     eos_token_ids: &[u32],
     max_new_tokens: usize,
@@ -36,36 +29,25 @@ pub async fn consume_generation<F: FnMut(u32, &str)>(
 ) -> GenLoopResult {
     let start = Instant::now();
     let mut result = GenLoopResult::default();
+    let mut text = Detokenizer::new(tokenizer, tokenizer.special_ids(&[]));
 
     loop {
-        match rx.recv().await {
-            Ok(event) if event.seq_id == seq_id => {
-                if let Some(err) = event.error {
-                    eprintln!("\n[error] {err}");
-                    result.error = Some(err);
-                    break;
-                }
-                if result.ttft.is_none() {
-                    result.ttft = Some(start.elapsed());
-                }
-                let text = tokenizer.decode(&[event.token_id], true).unwrap_or_default();
-                on_token(event.token_id, &text);
-                result.tokens.push(event.token_id);
-
-                if event.is_eos || eos_token_ids.contains(&event.token_id) {
-                    break;
-                }
-                if result.tokens.len() >= max_new_tokens {
-                    break;
-                }
-            }
-            Ok(_) => continue, // a different sequence's token
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!("generation loop for seq_id {} lagged by {} events; output may be incomplete", seq_id, n);
-                result.lagged = true;
-                break;
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
+        let Some(event) = rx.recv().await else {
+            result.error = Some("the engine stopped before the answer was complete".to_string());
+            break;
+        };
+        if event.error.is_some() {
+            result.error = event.error;
+            break;
+        }
+        if result.ttft.is_none() {
+            result.ttft = Some(start.elapsed());
+        }
+        result.tokens.push(event.token_id);
+        let last = event.is_eos || eos_token_ids.contains(&event.token_id) || result.tokens.len() >= max_new_tokens;
+        on_token(event.token_id, &text.push(event.token_id, last));
+        if last {
+            break;
         }
     }
 
@@ -90,9 +72,6 @@ pub fn print_gen_stats(prompt_len: usize, result: &GenLoopResult) {
             println!("Decode Duration: {:.2?}", decode_dur);
             println!("Decode Speed: {:.2} tokens/sec", (n_gen - 1) as f64 / decode_dur.as_secs_f64());
         }
-    }
-    if result.lagged {
-        println!("WARNING: event stream lagged; token/timing counts above may be incomplete.");
     }
     println!("Total Generation Time: {:.2?}", result.total_dur);
     println!("Total Tokens Generated: {}", result.tokens.len());
