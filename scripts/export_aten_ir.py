@@ -1763,9 +1763,10 @@ class _AttentionForms:
 
 
 def _half_drift(model, wrapper, ids, positions, exact, picked):
-    """How far the last logits move when the model runs in BF16, as devices
-    do: that is rounding, which the engine's check must allow. None where it
-    does not run in BF16. Turns the model's weights into BF16."""
+    """How far the logits move when the model runs in BF16, as devices do: that
+    is rounding, which the engine's check must allow. One token may be lucky, so
+    it is the most of the last eight. None where the model does not run in BF16.
+    Turns its weights into BF16."""
     import torch
 
     keep = [n for names in (getattr(model, "_keep_in_fp32_modules", None), getattr(model, "_keep_in_fp32_modules_strict", None)) for n in names or ()]
@@ -1774,11 +1775,13 @@ def _half_drift(model, wrapper, ids, positions, exact, picked):
             p.data = p.data.to(torch.bfloat16)
     try:
         with torch.no_grad():
-            half = wrapper(ids, positions)[0, -1].float()
+            half = wrapper(ids, positions)[0, -8:].float()
     except RuntimeError as e:
         print(f"  note: the model does not run in BF16 ({str(e).splitlines()[0][:120]})")
         return None
-    drift = float((half - exact)[picked].abs().max() / (exact.max() - exact.min()).clamp_min(1e-6))
+    exact = exact[0, -8:].float()
+    spread = (exact.amax(-1) - exact.amin(-1)).clamp_min(1e-6)
+    drift = float(((half - exact)[:, picked].abs().amax(-1) / spread).max())
     return drift if math.isfinite(drift) else None
 
 
@@ -2032,7 +2035,7 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
                 extra_consts[name] = extra_consts[name].to(stored)
         save_file(extra_consts, str(out_dir / "graph.ir.constants.safetensors"))
     # Last, as it changes the model.
-    drift = _half_drift(model, wrapper, check_ids, check_pos, check_last, picked)
+    drift = _half_drift(model, wrapper, check_ids, check_pos, check_logits, picked)
     if drift is not None:
         ir["meta"]["check"]["half_drift"] = drift
         print(f"  in BF16 the model is {drift:.2%} of the logits' range off its own F32")

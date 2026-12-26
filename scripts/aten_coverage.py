@@ -23,6 +23,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -300,16 +301,26 @@ def test(kind, args, d):
     off = float((got.reshape(-1, first.shape[0])[-1].float() - first).abs().max()) if got is not None else float("nan")
     # Weights and the KV cache are F16 with Vulkan.
     limit = 4e-3 * float(first.abs().max()) if args.device == "vulkan" else 1e-3 * spread
-    if args.device == "vulkan" and off >= limit:
-        # Some models round more than others: allow twice what transformers
-        # itself is off in F16. Last, as it changes the model.
-        text = torch.tensor([first_text or ids[: len(ids) - len(want)]])
-        with torch.no_grad(), first_of_equals():
-            half = float((model.half()(input_ids=text, use_cache=False).logits[0, -1].float() - first).abs().max())
-        facts["off_in_f16"] = round(half / spread, 7)
-        limit = max(limit, 2 * half)
     same = next((i for i, (a, b) in enumerate(zip(new, want)) if a != b), len(new))
-    tie = same < len(new) and margins[same] < max(0.01 * spread, 2 * off if off < limit else 0)
+    may_flip = 0.01 * spread
+    if args.device == "vulkan" and (off >= limit or same < len(new)):
+        # Some models round more than others: allow twice what transformers
+        # itself is off in F16, or in BF16 where F16 overflows, for the first
+        # pass and for the token that differs. Last, as it changes the model.
+        start = len(ids) - len(want)
+        texts = [first_text or ids[:start], ids[: start + min(same, len(want) - 1)]]
+        with torch.no_grad(), first_of_equals():
+            last = lambda text: model(input_ids=torch.tensor([text]), use_cache=False).logits[0, -1].float()
+            exact = [last(text) for text in texts]
+            for dtype in (torch.float16, torch.bfloat16):
+                model.to(dtype)
+                moved = [float((last(text) - e).abs().max()) for text, e in zip(texts, exact)]
+                if all(map(math.isfinite, moved)):
+                    break
+        facts["off_in_half"] = [round(m / spread, 7) for m in moved]
+        limit = max(limit, 2 * moved[0])
+        may_flip = max(may_flip, 2 * moved[1])
+    tie = same < len(new) and margins[same] < may_flip
     ok = off < limit and len(new) > 0 and (same == len(new) or tie)
     return dict(result="ok" if ok else "wrong", by=by, device=path, tokens=f"{same}/{len(new)}", distinct=len(set(want)), logits_off=round(off / spread, 7), **facts,
                 **({} if ok else {"why": f"{same} of {len(new)} tokens as in transformers, logits off by {off / spread:.2%} of their range"}))
