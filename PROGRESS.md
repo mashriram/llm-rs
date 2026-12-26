@@ -21,6 +21,10 @@ Known limits: Metal, tensor parallelism on several GPUs, and RTX 50 cards were n
 tested. GGUF files hold no description of the math, so an unknown family runs only
 from its Hugging Face files.
 
+The site has documentation, built by `site/build.py` from `docs/*.md`; pages are
+published when `docs/index.md` links to them. `scripts/gen_cli_docs.py` writes
+the command reference from the program's help.
+
 Next: branch `aten-coverage` (more families through tracing), then traces
 shipped with the program so that GGUF files of those families run too.
 
