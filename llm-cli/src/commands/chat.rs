@@ -6,7 +6,7 @@ use llm_core::types::{InferRequest, MediaInputs, MediaSource, SampleParams};
 use llm_scheduler::engine::ServingEngine;
 use clap::Args;
 use llm_cli::{
-    load_candle_backend, log_compiled_backend_support, maybe_prepend_bos, render_prompt,
+    encode_prompt, load_candle_backend, log_compiled_backend_support, render_prompt,
     resolve_eos_token_ids, resolve_tokenizer_path, ChatMessage, AUDIO_MARKER, IMAGE_MARKER,
 };
 
@@ -16,7 +16,7 @@ pub struct ChatArgs {
     #[arg(value_name = "MODEL")]
     pub model_path: String,
 
-    /// Path to tokenizer.json (auto-discovered next to MODEL if omitted).
+    /// A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it.
     #[arg(long = "tokenizer", alias = "tokenizer-path")]
     pub tokenizer_path: Option<String>,
 
@@ -29,6 +29,11 @@ pub struct ChatArgs {
     /// Default: what the model's makers recommend.
     #[arg(long)]
     pub top_p: Option<f32>,
+
+    /// Draw from the K likeliest tokens only (0 = off).
+    /// Default: what the model's makers recommend.
+    #[arg(long)]
+    pub top_k: Option<usize>,
 
     /// Maximum new tokens per response.
     #[arg(short = 'n', long, default_value_t = 512)]
@@ -60,11 +65,6 @@ pub struct ChatArgs {
     #[arg(long)]
     pub system_prompt: Option<String>,
 }
-
-// Chat-template rendering (render_prompt/try_jinja_render/manual_format) and
-// Gemma BOS handling (maybe_prepend_bos) now live in llm_cli (lib.rs) as the
-// single shared implementation also used by the HTTP server's
-// chat_completions handler — see audit findings #7/#9/#10.
 
 /// The path at the start of `rest`, quoted or not, and what follows it. An
 /// unquoted path may hold spaces if it names something that exists.
@@ -104,6 +104,19 @@ fn parse_user_input(line: &str, media: &mut MediaInputs) -> Result<String, Strin
     }
 }
 
+/// Forgets the oldest turns beyond `turns`, with their images and clips: each
+/// one left must belong to a place in the text. A turn begins with a question,
+/// so what is left does too, after the system prompt.
+fn trim(conversation: &mut Vec<ChatMessage>, media: &mut MediaInputs, turns: usize) {
+    let questions: Vec<usize> = (0..conversation.len()).filter(|&i| conversation[i].role == "user").collect();
+    let Some(&first) = questions.len().checked_sub(turns).filter(|n| *n > 0).and_then(|n| questions.get(n)) else { return };
+    let start = questions[0];
+    for m in conversation.drain(start..first) {
+        media.images.drain(..m.content.matches(IMAGE_MARKER).count().min(media.images.len()));
+        media.audio.drain(..m.content.matches(AUDIO_MARKER).count().min(media.audio.len()));
+    }
+}
+
 fn print_help() {
     println!("\n  Commands:");
     println!("    /clear        - Clear conversation history");
@@ -121,6 +134,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
     let usual = llm_cli::models::Sampling::of(model_path);
     let temperature = args.temperature.unwrap_or(usual.temperature);
     let top_p = args.top_p.unwrap_or(usual.top_p);
+    let top_k = args.top_k.unwrap_or(usual.top_k);
     let repetition_penalty = args.repetition_penalty.unwrap_or(usual.repetition_penalty);
     if !model_path.exists() {
         anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
@@ -131,7 +145,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
     };
     if !tokenizer_path.exists() {
         anyhow::bail!(
-            "tokenizer.json not found at {}: pass --tokenizer explicitly with a valid path",
+            "no tokenizer at {}",
             tokenizer_path.display()
         );
     }
@@ -256,10 +270,9 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
         conversation.push(ChatMessage { role: "user".to_string(), content: msg_content });
 
         // Render the full conversation to tokens
-        let prompt_str = render_prompt(&conversation, &meta);
-        let prompt_str = match llm_cli::expand_media_placeholders(
-            &prompt_str, &tokenizer, &media_tokens,
-        ) {
+        let prompt_str = match render_prompt(&conversation, &meta)
+            .and_then(|p| llm_cli::expand_media_placeholders(&p, &tokenizer, &media_tokens))
+        {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[chat] {e:#}");
@@ -267,8 +280,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
                 continue;
             }
         };
-        let mut prompt_tokens = tokenizer.encode(&prompt_str, true)?;
-        maybe_prepend_bos(&mut prompt_tokens, &meta);
+        let prompt_tokens = encode_prompt(&prompt_str, &tokenizer, &meta)?;
         if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &media_tokens) {
             eprintln!("[chat] {e:#}");
             conversation.pop();
@@ -284,7 +296,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             sample_params: SampleParams {
                 temperature,
                 top_p,
-                top_k: 0,
+                top_k,
                 repetition_penalty,
                 max_new_tokens: args.max_new_tokens,
                 ignore_eos: false,
@@ -293,20 +305,16 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             adapters: adapters.clone(),
         };
 
-        // Subscribe to events BEFORE adding the request
-        let mut rx = engine.subscribe();
-        let this_seq_id = seq_id;
         seq_id += 1;
 
         print!("Assistant: ");
         io::stdout().flush()?;
 
-        engine.add_request(req)?;
+        let mut rx = engine.add_request_stream(req)?;
 
         let mut assistant_response = String::new();
         let gen_result = llm_cli::consume_generation(
             &mut rx,
-            this_seq_id,
             &tokenizer,
             &eos_token_ids,
             args.max_new_tokens,
@@ -332,8 +340,8 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
                 ttft_dur.as_millis(), prefill_tps, decode_tps, n_gen
             );
         }
-        if gen_result.lagged {
-            println!("  [warn] event stream lagged; response above may be truncated.");
+        if let Some(e) = &gen_result.error {
+            eprintln!("  [error] {e}");
         }
         println!();
 
@@ -343,24 +351,8 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             conversation.push(ChatMessage { role: "assistant".to_string(), content: assistant_response.clone() });
         }
 
-        // Trim conversation to avoid exceeding context length
-        // Keep system prompt + last N turns
-        let max_turns = 20;
-        let start_idx = if conversation.len() > max_turns * 2 + 1 {
-            let sys_offset = if conversation.first().map(|m| m.role == "system").unwrap_or(false) { 1 } else { 0 };
-            conversation.len() - max_turns * 2 - sys_offset
-        } else {
-            0
-        };
-        if start_idx > 0 {
-            let sys = if conversation[0].role == "system" { Some(conversation[0].clone()) } else { None };
-            conversation = conversation[start_idx..].to_vec();
-            if let Some(s) = sys {
-                if conversation.first().map(|m| m.role != "system").unwrap_or(true) {
-                    conversation.insert(0, s);
-                }
-            }
-        }
+        // Room for the next question.
+        trim(&mut conversation, &mut conv_media, 20);
     }
 
     Ok(())
@@ -369,6 +361,22 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_turns_go_with_their_files() {
+        let say = |role: &str, content: String| ChatMessage { role: role.into(), content };
+        let file = |name: &str| MediaSource::Path(name.into());
+        let mut c = vec![say("system", "s".into())];
+        for i in 0..4 {
+            c.extend([say("user", if i % 2 == 0 { format!("{IMAGE_MARKER}\n{i}") } else { i.to_string() }), say("assistant", "a".into())]);
+        }
+        let mut m = MediaInputs { images: vec![file("0"), file("2")], audio: vec![] };
+        trim(&mut c, &mut m, 4);
+        assert_eq!((c.len(), m.images.len()), (9, 2));
+        trim(&mut c, &mut m, 2);
+        assert_eq!(c.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["system", "user", "assistant", "user", "assistant"]);
+        assert!(c[1].content.ends_with('2') && matches!(&m.images[..], [MediaSource::Path(p)] if p.ends_with("2")));
+    }
 
     #[test]
     fn files_of_a_line_are_attached_in_order() -> std::io::Result<()> {

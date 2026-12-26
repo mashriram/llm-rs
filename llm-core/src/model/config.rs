@@ -384,9 +384,14 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         })
         .or_else(|| path.parent().and_then(|d| std::fs::read_to_string(d.join("chat_template.jinja")).ok()))
         .filter(|t| !t.trim().is_empty());
+    // Either the text itself or `{"content": text, ..}`.
+    let token_text = |key: &str| {
+        let token = tokenizer_config.as_ref()?.get(key)?;
+        token.as_str().or_else(|| token.get("content")?.as_str()).map(str::to_string)
+    };
     // Prepend BOS when the tokenizer says so, or - when it says nothing - when
-    // the model's own chat template opens with `bos_token` (HF renders it as
-    // text; our renderer leaves it empty and prepends the id instead).
+    // the model's own chat template opens with `bos_token`. A prompt that
+    // already starts with it does not get a second one.
     let add_bos_token = tokenizer_config.as_ref()
         .and_then(|v| v.get("add_bos_token").and_then(|b| b.as_bool()))
         .unwrap_or_else(|| chat_template.as_deref().map(|t| t.contains("bos_token")).unwrap_or(false));
@@ -479,7 +484,8 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         norm_topk_prob,
         arch: model_type.to_string(),
         chat_template,
-        eos_token_str: if is_gemma { Some("<end_of_turn>".to_string()) } else { None },
+        eos_token_str: token_text("eos_token"),
+        bos_token_str: token_text("bos_token"),
         add_bos_token,
         bos_token_id,
     })

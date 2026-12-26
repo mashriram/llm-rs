@@ -116,3 +116,73 @@ pub fn run_graph(
         })
         .collect()
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::graph::{ComputeGraph, GraphIr, Operator, GRAPH_IR_VERSION};
+    use candle_core::DType;
+    use llm_kernel::aten::AtenArg;
+
+    /// `y = x * w + x`, and `v`: a view of the input itself.
+    fn graph(dev: &Device) -> Result<AtenGraph> {
+        let act = |n: &str| AtenArg::Act(n.into());
+        let op = |target: &str, args: Vec<AtenArg>, out: &str| Operator::Aten {
+            target: target.into(),
+            args,
+            kwargs: Default::default(),
+            outputs: vec![out.into()],
+        };
+        let mut g = ComputeGraph::new();
+        g.add_op(op("aten.mul.Tensor", vec![act("x"), AtenArg::Weight("w".into())], "xw"));
+        g.add_op(op("aten.add.Tensor", vec![act("xw"), act("x")], "y"));
+        g.add_op(op("aten.view.default", vec![act("x"), AtenArg::Ints(vec![-1])], "v"));
+        Ok(AtenGraph {
+            ir: GraphIr {
+                version: GRAPH_IR_VERSION,
+                model_type: "tiny".into(),
+                task: "encoder".into(),
+                inputs: vec!["x".into()],
+                outputs: vec!["y".into(), "v".into()],
+                meta: Default::default(),
+                graph: g,
+            },
+            weights: HashMap::from([("w".to_string(), Tensor::new(&[2f32, 3.0, 4.0], dev)?)]),
+            device: dev.clone(),
+            graph_cache: Default::default(),
+        })
+    }
+
+    /// Several images of one prompt: all results are held at once, while the
+    /// captured graph runs again and again in the same memory.
+    #[test]
+    fn results_of_a_replayed_graph_outlive_the_next_run() -> Result<()> {
+        let Ok(dev) = crate::backends::cuda_graph::open_cuda(0) else { return Ok(()) };
+        if let Device::Cuda(cd) = &dev {
+            // SAFETY: as at model load: this test uses the device on one
+            // stream from one thread, so no cross-stream events are needed.
+            unsafe { cd.disable_event_tracking() };
+        }
+        let g = graph(&dev)?;
+        let input = |i: usize, rows: usize| Tensor::full(i as f32 + 1.0, (rows, 3), &dev);
+        let mut held = Vec::new();
+        for i in 0..4 {
+            held.push(g.run(HashMap::from([("x".to_string(), input(i, 2)?)]))?);
+        }
+        assert_eq!(g.graph_cache.lock().len(), 1, "the graph was not captured: nothing was tested");
+        for (i, outs) in held.iter().enumerate() {
+            let x = i as f32 + 1.0;
+            let y = outs[0].to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            assert_eq!(y, vec![vec![3.0 * x, 4.0 * x, 5.0 * x]; 2], "result {i}");
+            assert_eq!(outs[1].to_vec1::<f32>()?, vec![x; 6], "view {i}");
+        }
+        // Each input shape is a graph of its own: only the latest few stay,
+        // and one that was dropped is captured again.
+        for rows in (1..8).chain([1, 1]) {
+            let out = g.run(HashMap::from([("x".to_string(), input(0, rows)?)]))?;
+            assert_eq!(out[0].to_vec2::<f32>()?, vec![vec![3.0, 4.0, 5.0]; rows]);
+            assert!(g.graph_cache.lock().len() <= 4);
+        }
+        Ok(())
+    }
+}

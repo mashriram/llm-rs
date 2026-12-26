@@ -393,7 +393,7 @@ impl VisionEncoder {
                 // Only load vision/projector tensors (`v.*` and `mm.*`) from combined
                 // multimodal mmproj GGUF files — skipping `a.*` audio tensors avoids
                 // duplicating ~500 MB+ of audio weights inside VisionEncoder VRAM.
-                if !name.starts_with("v.") && !name.starts_with("mm.") {
+                if !name.starts_with("v.") && !name.starts_with("mm.") || name.starts_with("mm.a.") {
                     continue;
                 }
                 // Limits of a clipped linear layer: part of the forward pass.
@@ -526,7 +526,18 @@ impl VisionEncoder {
             _ => false,
         };
 
-        let mut weights = normalize_vision_tensors(raw_weights, num_layers, device)?;
+        let (mut weights, mut unused) = normalize_vision_tensors(raw_weights, num_layers, device)?;
+        unused.extend(weights.keys().filter(|k| !encoder_uses(k)).cloned());
+        if !unused.is_empty() {
+            unused.sort_unstable();
+            anyhow::bail!(
+                "this vision tower is not supported: the encoder has no use for {} of its tensors ({}{}), \
+                 and without them its picture features would be wrong",
+                unused.len(),
+                unused[..unused.len().min(4)].join(", "),
+                if unused.len() > 4 { ", ..." } else { "" }
+            );
+        }
 
         // Positions stored as one table per axis mark Gemma-4's tower: it also
         // rotates per axis, takes pixels in [-1, 1] and averages patch squares.
@@ -825,7 +836,7 @@ impl VisionEncoder {
                 let bias_reshaped = bias.reshape((1, out_c, 1, 1))?;
                 x = x.broadcast_add(&bias_reshaped)?;
             } else {
-                tracing::warn!("Skipping non-matching patch_embed bias: out_c={out_c}, bias elem_count={}", bias.elem_count());
+                anyhow::bail!("the vision patch embedding has {out_c} channels but its bias has {}", bias.elem_count());
             }
         }
 
@@ -859,14 +870,14 @@ impl VisionEncoder {
                 let resampled = if self.native.is_some() { resample_positions(pos_emb, h, w)? } else { pos_emb.clone() };
                 let pos_emb = &resampled;
                 let pos_len = pos_emb.dim(0)?;
-                let pos_to_add = if pos_len > num_patches {
-                    pos_emb.narrow(0, 0, num_patches)?
-                } else {
-                    pos_emb.clone()
-                };
-                if pos_to_add.dim(0)? == num_patches {
-                    x = x.broadcast_add(&pos_to_add.reshape((1, num_patches, c))?)?;
+                if pos_len != num_patches {
+                    // One more is CLIP's class token, which comes first: every
+                    // patch would get its neighbour's position.
+                    anyhow::bail!("this vision tower is not supported: it has {pos_len} positions for the {num_patches} patches ({h}x{w}) of an image");
                 }
+                x = x.broadcast_add(&pos_emb.reshape((1, num_patches, c))?)?;
+            } else {
+                anyhow::bail!("this vision tower is not supported: its position table is {:?}, for patches of {c} values", pos_shape.dims());
             }
         }
 
@@ -1216,12 +1227,49 @@ fn gguf_tower_name(rest: &str, deepstack_blocks: &[usize]) -> Option<String> {
     Some(format!("{base}.{param}"))
 }
 
+/// Whether [`VisionEncoder::encode`] computes with the tensor of this
+/// (normalized) name. One it would ignore, such as CLIP's `pre_ln` or a layer
+/// scale, belongs to a tower of another design.
+fn encoder_uses(name: &str) -> bool {
+    let layer_part = |rest: &str| rest.split_once('.').map(|(_, part)| part.to_string());
+    if let Some(rest) = name.strip_prefix("vision.layers.") {
+        let Some(part) = layer_part(rest) else { return false };
+        let Some((component, param)) = part.rsplit_once('.') else { return false };
+        return match component {
+            "ln1" | "ln2" | "attn_qkv" | "attn_q" | "attn_k" | "attn_v" | "attn_out" | "ffn_up" | "ffn_down" | "ffn_gate" => {
+                matches!(param, "weight" | "bias")
+            }
+            "attn_q_norm" | "attn_k_norm" | "attn_post_norm" | "ffn_post_norm" => param == "weight",
+            _ => false,
+        };
+    }
+    if let Some(rest) = name.strip_prefix("deepstack.") {
+        return layer_part(rest)
+            .is_some_and(|p| matches!(p.as_str(), "norm.weight" | "norm.bias" | "fc1.weight" | "fc1.bias" | "fc2.weight" | "fc2.bias"));
+    }
+    matches!(
+        name,
+        "vision.patch_embed.weight"
+            | "vision.patch_embed.bias"
+            | "vision.pos_embed.weight"
+            | "vision.post_ln.weight"
+            | "vision.post_ln.bias"
+            | "vision.std_bias"
+            | "vision.std_scale"
+            | "projector.0.weight"
+            | "projector.0.bias"
+            | "projector.2.weight"
+            | "projector.2.bias"
+    )
+}
+
 fn normalize_vision_tensors(
     raw: HashMap<String, Tensor>,
     num_layers: usize,
     _device: &Device,
-) -> Result<HashMap<String, Tensor>> {
+) -> Result<(HashMap<String, Tensor>, Vec<String>)> {
     let mut normalized = HashMap::new();
+    let mut unused = Vec::new();
 
     // 1. Identify format: check if keys follow GGUF mmproj naming conventions
     let is_gguf = raw.keys().any(|k| k.starts_with("v.") || k.starts_with("mm."));
@@ -1250,19 +1298,17 @@ fn normalize_vision_tensors(
                 normalized.insert("projector.2.bias".to_string(), v);
             } else if k.starts_with("v.blk.") {
                 // e.g. v.blk.0.ln1.weight  OR  v.blk.0.attn_post_norm.weight
-                let parts: Vec<&str> = k.split('.').collect();
-                if parts.len() >= 5 {
-                    let layer_opt = parts[2].parse::<usize>();
-                    if let Ok(layer) = layer_opt {
-                        let component = parts[3];
-                        let param = parts[4];
-                        // Skip relative position bias (not used in our forward pass)
-                        if component.ends_with("_rel") {
-                            continue;
-                        }
-                        let norm_key = format!("vision.layers.{}.{}.{}", layer, component, param);
-                        normalized.insert(norm_key, v);
+                let norm_key = match k.split('.').collect::<Vec<_>>()[..] {
+                    [_, _, layer, component, param] => {
+                        layer.parse::<usize>().ok().map(|l| format!("vision.layers.{l}.{component}.{param}"))
                     }
+                    _ => None,
+                };
+                match norm_key {
+                    Some(name) => {
+                        normalized.insert(name, v);
+                    }
+                    None => unused.push(k),
                 }
             } else if k.starts_with("v.deepstack.") {
                 // e.g. v.deepstack.5.norm.weight
@@ -1274,6 +1320,10 @@ fn normalize_vision_tensors(
                     let norm_key = format!("deepstack.{}.{}.{}", layer, component, param);
                     normalized.insert(norm_key, v);
                 }
+            } else if !k.starts_with("v.head.") {
+                // `v.head`: SigLIP's pooling head makes one vector of the
+                // whole picture; language models read the patches before it.
+                unused.push(k);
             }
         }
     } else {
@@ -1342,9 +1392,17 @@ fn normalize_vision_tensors(
                             k_biases.insert(layer_idx, v);
                         } else if k.contains("self_attn.v_proj.bias") {
                             v_biases.insert(layer_idx, v);
+                        } else {
+                            unused.push(k);
                         }
                     }
                 }
+            } else if ["vision", "visual", "multi_modal_projector"].iter().any(|part| k.contains(part))
+                && !["vision_model.head.", "position_ids", "inv_freq"].iter().any(|part| k.contains(part))
+            {
+                // (Not the pooling head, see above, nor buffers derived from
+                // the shape. The name filter also lets some text tensors in.)
+                unused.push(k);
             }
         }
 
@@ -1422,15 +1480,19 @@ fn normalize_vision_tensors(
         let q_b = q_biases.remove(&layer_idx);
         let k_b = k_biases.remove(&layer_idx);
         let v_b = v_biases.remove(&layer_idx);
-        if let (Some(q_b), Some(k_b), Some(v_b)) = (q_b, k_b, v_b) {
-            let qkv_b = Tensor::cat(&[&q_b, &k_b, &v_b], 0)?;
-            normalized.insert(format!("vision.layers.{}.attn_qkv.bias", layer_idx), qkv_b);
+        match (q_b, k_b, v_b) {
+            (Some(q_b), Some(k_b), Some(v_b)) => {
+                let qkv_b = Tensor::cat(&[&q_b, &k_b, &v_b], 0)?;
+                normalized.insert(format!("vision.layers.{}.attn_qkv.bias", layer_idx), qkv_b);
+            }
+            (None, None, None) => {}
+            _ => anyhow::bail!("vision block {layer_idx} has a bias on only some of its Q/K/V projections; this is not supported"),
         }
         // A missing bias is handled generically once the fused weight's real
         // shape is known - see `VisionEncoder::load`'s own merge step.
     }
 
-    Ok(normalized)
+    Ok((normalized, unused))
 }
 
 /// Decodes an image file; its format is read from the content.
@@ -1544,13 +1606,7 @@ fn add_bias_if_matching(x: Tensor, bias: Option<&Tensor>, what: &str) -> Result<
     let expected = x.dim(x.rank() - 1)?;
     let actual = bias.dim(bias.rank() - 1)?;
     if actual != expected {
-        tracing::warn!(
-            "{what}: bias shape {:?} doesn't match expected output dim {} \
-             (got {}) — this GGUF file's bias tensor appears inconsistent \
-             with its own weight; skipping this bias rather than guessing",
-            bias.dims(), expected, actual
-        );
-        return Ok(x);
+        anyhow::bail!("vision tower: {what} makes {expected} values but its bias {:?} has {actual}", bias.dims());
     }
     add_bias(&x, bias)
 }
@@ -1644,6 +1700,101 @@ mod tests {
         assert_eq!(out["v.patch_embd.weight.1"].flatten_all()?.to_vec1::<f32>()?[..4], [4., 5., 6., 7.]);
         assert_eq!(out["v.patch_embd.weight"].dims(), [1, 3, 2, 2]);
         assert!(out.contains_key("lm.x"));
+        Ok(())
+    }
+
+    /// A one-block GGUF tower for 8x8 images in 4x4 patches, written with the
+    /// given changes: a tensor to add, or to take out (`None`).
+    fn tower(name: &str, changes: &[(&str, Option<&[usize]>)]) -> Result<std::path::PathBuf> {
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        let mut shapes: std::collections::BTreeMap<&str, Vec<usize>> = [
+            ("v.patch_embd.weight", vec![8, 3, 4, 4]),
+            ("v.position_embd.weight", vec![4, 8]),
+            ("v.blk.0.ln1.weight", vec![8]),
+            ("v.blk.0.ln1.bias", vec![8]),
+            ("v.blk.0.ln2.weight", vec![8]),
+            ("v.blk.0.ln2.bias", vec![8]),
+            ("v.blk.0.attn_q.weight", vec![8, 8]),
+            ("v.blk.0.attn_k.weight", vec![8, 8]),
+            ("v.blk.0.attn_v.weight", vec![8, 8]),
+            ("v.blk.0.attn_out.weight", vec![8, 8]),
+            ("v.blk.0.ffn_up.weight", vec![16, 8]),
+            ("v.blk.0.ffn_down.weight", vec![8, 16]),
+            ("v.head.probe", vec![8]),
+            ("mm.0.weight", vec![6, 8]),
+            ("mm.a.input_projection.weight", vec![6, 6]),
+            ("a.blk.0.ln1.weight", vec![8]),
+        ]
+        .into();
+        for (k, shape) in changes {
+            match shape {
+                Some(s) => shapes.insert(k, s.to_vec()),
+                None => shapes.remove(k),
+            };
+        }
+        let tensors = shapes
+            .iter()
+            .map(|(k, s)| Ok((*k, QTensor::quantize(&Tensor::ones(s.as_slice(), DType::F32, &Device::Cpu)?, GgmlDType::F32)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let meta: Vec<(String, gguf_file::Value)> =
+            [("image_size", 8), ("patch_size", 4), ("embedding_length", 8), ("block_count", 1), ("attention.head_count", 2)]
+                .map(|(k, v)| (format!("clip.vision.{k}"), gguf_file::Value::U32(v)))
+                .into();
+        let path = std::env::temp_dir().join(format!("llm_vision_test_{name}_{}.gguf", std::process::id()));
+        let mut f = std::fs::File::create(&path)?;
+        gguf_file::write(&mut f, &meta.iter().map(|(k, v)| (k.as_str(), v)).collect::<Vec<_>>(), &tensors.iter().map(|(k, t)| (*k, t)).collect::<Vec<_>>())?;
+        Ok(path)
+    }
+
+    /// Loads and runs that tower: embeddings per image.
+    fn encode(name: &str, changes: &[(&str, Option<&[usize]>)]) -> Result<usize> {
+        let path = tower(name, changes)?;
+        let enc = VisionEncoder::load(&path, &Device::Cpu);
+        std::fs::remove_file(&path)?;
+        Ok(enc?.encode(&Tensor::ones((1, 3, 8, 8), DType::F32, &Device::Cpu)?)?.dim(1)?)
+    }
+
+    #[test]
+    fn a_tower_with_parts_the_encoder_ignores_is_refused() -> Result<()> {
+        // Audio tensors of a combined file and SigLIP's pooling head are fine.
+        assert_eq!(encode("plain", &[])?, 4);
+        for (case, changes, says) in [
+            ("pre_ln", vec![("v.pre_ln.weight", Some(&[8usize][..]))], "v.pre_ln.weight"),
+            ("class", vec![("v.class_embd", Some(&[8][..]))], "v.class_embd"),
+            ("scale", vec![("v.blk.0.ls1.weight", Some(&[8][..]))], "vision.layers.0.ls1.weight"),
+            ("gamma", vec![("v.blk.0.gamma_1", Some(&[8][..]))], "v.blk.0.gamma_1"),
+            ("projector", vec![("mm.model.fc.weight", Some(&[8, 8][..]))], "mm.model.fc.weight"),
+            // CLIP: a position for the class token too.
+            ("positions", vec![("v.position_embd.weight", Some(&[5, 8][..]))], "5 positions for the 4 patches"),
+            ("table", vec![("v.position_embd.weight", Some(&[4, 6][..]))], "position table"),
+            ("bias", vec![("v.patch_embd.bias", Some(&[7][..]))], "bias has 7"),
+            ("ffn_bias", vec![("v.blk.0.ffn_up.bias", Some(&[7][..]))], "ffn_up"),
+            ("some_bias", vec![("v.blk.0.attn_q.bias", Some(&[8][..]))], "only some"),
+        ] {
+            match encode(case, &changes) {
+                Ok(n) => panic!("{case}: accepted ({n} embeddings)"),
+                Err(e) => assert!(format!("{e:#}").contains(says), "{case}: {e:#}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hugging_face_tensors_without_a_use_are_listed() -> Result<()> {
+        let t = Tensor::zeros(2, DType::F32, &Device::Cpu)?;
+        let raw = |names: &[&str]| names.iter().map(|n| (n.to_string(), t.clone())).collect::<HashMap<_, _>>();
+        let known = [
+            "vision_tower.vision_model.embeddings.patch_embedding.weight",
+            "vision_tower.vision_model.embeddings.position_ids",
+            "vision_tower.vision_model.head.probe",
+            "vision_tower.vision_model.encoder.layers.0.layer_norm1.weight",
+            "multi_modal_projector.linear_1.weight",
+            "model.position_embeddings.weight", // the text model's
+        ];
+        assert_eq!(normalize_vision_tensors(raw(&known), 1, &Device::Cpu)?.1, Vec::<String>::new());
+        for clip in ["vision_tower.vision_model.embeddings.class_embedding", "vision_tower.vision_model.pre_layrnorm.weight"] {
+            assert_eq!(normalize_vision_tensors(raw(&[known[0], clip]), 1, &Device::Cpu)?.1, [clip]);
+        }
         Ok(())
     }
 }

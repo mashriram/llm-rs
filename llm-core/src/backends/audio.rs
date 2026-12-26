@@ -1175,7 +1175,7 @@ pub fn load_audio(
 ) -> Result<(Tensor, usize)> {
     let mut pcm = decode_pcm(source)?;
     if pcm.len() > MAX_CLIP_SAMPLES {
-        tracing::warn!("{}: only the first 30 s of {:.1} s are used", source.describe(), pcm.len() as f32 / 16000.0);
+        tracing::warn!("{}: only the first 30 s are used", source.describe());
     }
     match architecture {
         // Whisper takes a fixed 30 s buffer and treats every frame as audio.
@@ -1195,7 +1195,12 @@ pub fn load_audio(
     }
 }
 
-/// Decodes any supported container to mono 16 kHz samples.
+/// Sample rates that are decoded. A header may claim any; the memory needed
+/// for resampling grows with 1 / rate.
+const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 4_000..=768_000;
+
+/// Decodes any supported container to mono 16 kHz samples, a little more than
+/// [`MAX_CLIP_SAMPLES`] at most.
 pub(crate) fn decode_pcm(source: &crate::types::MediaSource) -> Result<Vec<f32>> {
     tracing::info!("Loading audio from {}", source.describe());
 
@@ -1250,7 +1255,10 @@ pub(crate) fn decode_pcm(source: &crate::types::MediaSource) -> Result<Vec<f32>>
         match decoder.decode(&packet) {
             Ok(audio_buf) => {
                 let spec = *audio_buf.spec();
-                source_rate.get_or_insert(spec.rate);
+                if !SAMPLE_RATES.contains(&spec.rate) || source_rate.is_some_and(|r| r != spec.rate) {
+                    anyhow::bail!("unsupported sample rate of {} Hz", spec.rate);
+                }
+                source_rate = Some(spec.rate);
                 let mut sample_buf = symphonia::core::audio::AudioBuffer::<f32>::new(audio_buf.capacity() as u64, spec);
                 audio_buf.convert(&mut sample_buf);
 
@@ -1266,6 +1274,10 @@ pub(crate) fn decode_pcm(source: &crate::types::MediaSource) -> Result<Vec<f32>>
                         }
                         pcm_data.push(sum / num_channels as f32);
                     }
+                }
+                // One second more than is used, so that a longer clip shows.
+                if pcm_data.len() / spec.rate as usize > MAX_CLIP_SAMPLES / 16_000 {
+                    break;
                 }
             }
             Err(symphonia::core::errors::Error::DecodeError(_)) => {
@@ -1655,6 +1667,37 @@ mod tests {
         assert_eq!(conformer_tokens(MAX_CLIP_SAMPLES), 750);
         // Anything past 30 s is cut off.
         assert_eq!(conformer_tokens(MAX_CLIP_SAMPLES * 2), 750);
+    }
+
+    /// 16-bit mono WAV.
+    fn wav(rate: u32, samples: usize) -> crate::types::MediaSource {
+        let data = (samples * 2) as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 1, 0]);
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&rate.wrapping_mul(2).to_le_bytes());
+        b.extend_from_slice(&[2, 0, 16, 0]);
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data.to_le_bytes());
+        b.resize(b.len() + data as usize, 1);
+        crate::types::MediaSource::Bytes(b.into())
+    }
+
+    #[test]
+    fn a_clip_cannot_ask_for_more_memory_than_it_needs() -> Result<()> {
+        // Few samples, so the test is small even where the check is missing.
+        for rate in [1, 100, 3_999] {
+            let refused = decode_pcm(&wav(rate, 8)).err().map(|e| e.to_string());
+            assert!(refused.as_deref().is_some_and(|e| e.contains("sample rate")), "{rate}: {refused:?}");
+        }
+        assert_eq!(decode_pcm(&wav(8_000, 8_000))?.len(), 16_000);
+        let long = decode_pcm(&wav(16_000, 16_000 * 40))?.len();
+        assert!((MAX_CLIP_SAMPLES..MAX_CLIP_SAMPLES + 32_000).contains(&long), "{long}");
+        Ok(())
     }
 }
 

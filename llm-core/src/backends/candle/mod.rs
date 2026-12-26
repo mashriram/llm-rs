@@ -255,8 +255,8 @@ impl Drop for CandleBackend {
 
 impl CandleBackend {
     pub fn new() -> Self {
-        let explicit_dequantize = std::env::var("LLM_EXPLICIT_DEQUANTIZE").is_ok();
-        let use_vram_embeddings = std::env::var("LLM_USE_VRAM_EMBEDDINGS").is_ok();
+        let explicit_dequantize = crate::profile::env_flag("LLM_EXPLICIT_DEQUANTIZE");
+        let use_vram_embeddings = crate::profile::env_flag("LLM_USE_VRAM_EMBEDDINGS");
         let cpu_cores = crate::profile::HardwareProfile::get().cpu_cores;
         if cpu_cores > 0 && std::env::var("RAYON_NUM_THREADS").is_err() {
             std::env::set_var("RAYON_NUM_THREADS", cpu_cores.to_string());
@@ -491,6 +491,7 @@ impl LlmBackend for CandleBackend {
         self.decode_graphs.lock().disable("device ran out of memory during a step".to_string());
         self.segment_graphs.lock().disable("device ran out of memory during a step".to_string());
         drop(self.ssm_pool.lock().take_retired());
+        self.causal_mask_cache.lock().clear();
         crate::backends::cuda_graph::trim_graph_memory(&self.device);
     }
 
@@ -559,6 +560,10 @@ impl LlmBackend for CandleBackend {
     }
 
     fn sample(&self, logits: &[f32], params: &SampleParams, token_history: &[TokenId]) -> Result<TokenId> {
+        // `forward_pass` hands such a row back for exactly this answer.
+        if logits.iter().all(|l| l.is_nan()) {
+            bail!("the model produced no usable output for this request (every logit is NaN)");
+        }
         sample_logits(logits, params, token_history)
     }
 

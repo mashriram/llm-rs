@@ -228,8 +228,10 @@ pub struct ModelMeta {
     pub arch: String,
     /// Raw Jinja2 chat template string from tokenizer.chat_template GGUF metadata
     pub chat_template: Option<String>,
-    /// EOS token string (e.g. "<|im_end|>", "<end_of_turn>")
+    /// The tokenizer's end and begin tokens as text; chat templates write them.
     pub eos_token_str: Option<String>,
+    #[serde(default)]
+    pub bos_token_str: Option<String>,
     /// Whether this tokenizer's own convention is to prepend a BOS token to
     /// every prompt (GGUF's real `tokenizer.ggml.add_bos_token` / HF's real
     /// `tokenizer_config.json`'s `add_bos_token`) - a real, generic signal,
@@ -452,5 +454,8 @@ impl BatchInput {
 pub struct BatchOutput {
     pub seq_ids: Vec<SeqId>,
     pub next_tokens: Vec<TokenId>,     // one per sequence
-    pub logits: Option<Vec<Vec<f32>>>, // only populated if caller needs raw logits
+    /// Raw logits of the rows the caller asked for (the others are empty). A
+    /// row without a single number is always here: its `next_tokens` entry
+    /// means nothing, and sampling it reports the error.
+    pub logits: Option<Vec<Vec<f32>>>,
 }

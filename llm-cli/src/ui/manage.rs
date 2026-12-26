@@ -68,11 +68,14 @@ pub fn chats(command: Chats, file: Option<PathBuf>) -> Result<()> {
 }
 
 pub fn tools(command: ToolsCommand) -> Result<()> {
-    let tools = Tools::new(data_dir()?.join("mcp.json"))?;
+    let tools = Tools::new(data_dir()?.join("mcp.json"));
     let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
     match command {
         ToolsCommand::List => {
             let v = tools.view()?;
+            if let Some(e) = v["error"].as_str() {
+                anyhow::bail!("{e}");
+            }
             for s in v["servers"].as_array().into_iter().flatten() {
                 println!("{:<10} {:<4} {}", text(s, "name"), if s["on"] == true { "on" } else { "off" }, text(s, "from"));
             }

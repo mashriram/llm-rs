@@ -7,23 +7,24 @@ use super::super::*;
 /// Traces the model at `dir` with its own (transformers) code into
 /// `graph.ir.json` beside it.
 pub(super) fn export_aten_ir(dir: &Path) -> Result<()> {
-    use std::io::Write;
-    const SCRIPT: &str = include_str!("../../../../../scripts/export_aten_ir.py");
-    let python = if Path::new(".venv/bin/python").exists() { ".venv/bin/python" } else { "python3" };
-    println!("  [aten-ir] {python} export_aten_ir.py text --model {}", dir.display());
-    // From standard input: an installed server has no script file.
+    // Part of this program, so that it runs from any folder and never
+    // executes a file that happens to lie in the current one.
+    const EXPORTER: &str = include_str!("../../../../../scripts/export_aten_ir.py");
+    const RUN: &str = "import sys; sys.path = [p for p in sys.path if p]; exec(sys.stdin.read())";
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    println!("  [aten-ir] exporting the graph of {} with {python}...", dir.display());
+    let needs = format!("needs `{python}` on the PATH with the packages torch, transformers and safetensors");
     let mut child = std::process::Command::new(python)
-        .args(["-", "text", "--model"])
+        .args(["-c", RUN, "text", "--model"])
         .arg(dir)
         .stdin(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow!("cannot start {python} to trace the model: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(SCRIPT.as_bytes())?;
-    }
+        .map_err(|e| anyhow!("exporting the graph of a Hugging Face model {needs}: {e}"))?;
+    // An error here means that it ended early; its status says so too.
+    let sent = child.stdin.take().map(|mut pipe| std::io::Write::write_all(&mut pipe, EXPORTER.as_bytes()));
     let status = child.wait()?;
-    if !status.success() {
-        bail!("tracing {} failed ({status}); it needs Python with torch and transformers", dir.display());
+    if !status.success() || !matches!(sent, Some(Ok(()))) {
+        return Err(anyhow!("exporting the graph of {} failed ({status}); it {needs}", dir.display()));
     }
     Ok(())
 }
@@ -54,7 +55,7 @@ impl CandleBackend {
             self.qmatmul_cache.lock().extend(packed_qmatmuls);
         }
         // Check for a declarative Graph IR sidecar (`graph.ir.json`) exported from
-        // HF/PyTorch/ONNX, or automatically export via `scripts/export_aten_ir.py text`
+        // HF/PyTorch/ONNX, or automatically export with Python and PyTorch
         // when `LLM_USE_ATEN_IR=1` or when the native graph does not cover an HF
         // architecture (`hf.rs`). Any ATen `causal_lm` graph is fused into our native
         // `PagedAttention` + `MatMul` + `Embed` ops with zero per-model Rust code.

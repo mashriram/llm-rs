@@ -218,10 +218,7 @@ impl Scheduler {
             }
             let prompt_len = req.prompt_tokens.len();
             if prompt_len == 0 {
-                let req = self
-                    .waiting_queue
-                    .pop_front()
-                    .expect("waiting_queue was just observed non-empty via front()");
+                let Some(req) = self.waiting_queue.pop_front() else { break };
                 admission_results.push(StepOutcome::Error {
                     seq_id: req.seq_id,
                     message: "prompt must contain at least 1 token".to_string(),
@@ -231,10 +228,7 @@ impl Scheduler {
             let needed_blocks = (prompt_len + self.block_size - 1) / self.block_size;
 
             if needed_blocks > self.block_allocator.capacity() {
-                let req = self
-                    .waiting_queue
-                    .pop_front()
-                    .expect("waiting_queue was just observed non-empty via front()");
+                let Some(req) = self.waiting_queue.pop_front() else { break };
                 let msg = format!(
                     "prompt requires {} KV blocks ({} tokens) but pool capacity is only {} blocks",
                     needed_blocks, prompt_len, self.block_allocator.capacity()
@@ -248,10 +242,7 @@ impl Scheduler {
             }
 
             if req.max_new_tokens == 0 {
-                let req = self
-                    .waiting_queue
-                    .pop_front()
-                    .expect("waiting_queue was just observed non-empty via front()");
+                let Some(req) = self.waiting_queue.pop_front() else { break };
                 // No token exists to report; a placeholder id would be decoded as text.
                 admission_results.push(StepOutcome::Error {
                     seq_id: req.seq_id,
@@ -285,13 +276,7 @@ impl Scheduler {
                 needed_blocks - hits.len(),
             )?;
             if room {
-                // `waiting_queue.front()` returned `Some` above and `&mut self` gives
-                // us exclusive access with no intervening mutation, so the queue is
-                // still non-empty here.
-                let req = self
-                    .waiting_queue
-                    .pop_front()
-                    .expect("waiting_queue was just observed non-empty via front()");
+                let Some(req) = self.waiting_queue.pop_front() else { break };
 
                 let cached_tokens = hits.len() * self.block_size;
                 let mut block_table = hits;
@@ -457,14 +442,11 @@ impl Scheduler {
             index.insert(seq.seq_id, idx);
         }
 
-        // This step's tokens now have KV; offer newly full blocks to the cache.
+        // This step's tokens now have KV.
         for (seq_id, &(len, _)) in &chunk_state {
             let Some(&pos) = index.get(seq_id) else { continue };
             let seq = &mut self.running_queue[pos];
             seq.kv_len += len;
-            if let Some(cache) = self.prefix_cache.as_mut() {
-                register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
-            }
         }
 
         for (i, seq_id) in batch_output.seq_ids.iter().enumerate() {
@@ -503,6 +485,11 @@ impl Scheduler {
             } else {
                 batch_output.next_tokens[i]
             };
+            // A token could be drawn, so the KV before it is sound: offer its
+            // newly full blocks to other requests.
+            if let Some(cache) = self.prefix_cache.as_mut() {
+                register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
+            }
             // Append next token to history
             seq.token_history.push(next_token);
             seq.tokens_generated += 1;
@@ -536,6 +523,7 @@ impl Scheduler {
                             finish_reason: None,
                         });
                     } else {
+                        tracing::warn!("sequence {seq_id} ends after {} tokens: all {} KV blocks are in use", seq.tokens_generated, self.block_allocator.capacity());
                         // Out of KV blocks: emit the last valid token with finish_reason="length"
                         step_results.push(StepOutcome::Token {
                             seq_id: *seq_id,
@@ -599,6 +587,11 @@ impl Scheduler {
             let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
             self.backend.clear_sequence(seq_id);
         }
+    }
+
+    /// Why the backend can never answer again, if so.
+    pub fn backend_failure(&self) -> Option<String> {
+        self.backend.failure()
     }
 
     /// Abort all currently running sequences, freeing their allocated blocks.

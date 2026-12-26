@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender, Receiver, TrySendError};
+use std::sync::mpsc::{self, SyncSender, Receiver, RecvTimeoutError, TrySendError};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -12,8 +12,27 @@ use llm_core::backend::LlmBackend;
 use llm_core::types::{InferRequest, TokenId, SeqId};
 use crate::scheduler::{Scheduler, StepOutcome};
 
-/// Bounded ingress queue depth for backpressure under traffic spikes.
+/// Commands the engine thread has not picked up yet.
 const MAX_PENDING_COMMANDS: usize = 1024;
+
+/// How often an idle engine asks its backend whether it still works.
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Requests that may wait for their turn, unless [`ServingEngine::set_max_waiting`]
+/// says otherwise.
+pub const DEFAULT_MAX_WAITING: usize = 1024;
+
+/// Too many requests wait already; a later try can succeed.
+#[derive(Debug)]
+pub struct QueueFull(pub usize);
+
+impl std::fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} requests are waiting already; try again later", self.0)
+    }
+}
+
+impl std::error::Error for QueueFull {}
 
 /// Event sent from the serving engine to subscribers when a token is generated
 /// or a sequence terminates/fails.
@@ -57,7 +76,10 @@ pub const FIRST_TOKEN_BOUNDS: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 
 #[derive(Default)]
 struct EngineMetrics {
     alive: AtomicBool,
+    /// Why the backend can never answer again.
+    failure: std::sync::OnceLock<String>,
     running_requests: AtomicUsize,
+    /// Accepted requests that do not run yet.
     waiting_requests: AtomicUsize,
     kv_blocks_used: AtomicUsize,
     kv_blocks_capacity: AtomicUsize,
@@ -70,9 +92,17 @@ struct EngineMetrics {
     device_memory: std::sync::Mutex<Option<(u64, u64)>>,
     first_token_counts: [AtomicU64; FIRST_TOKEN_BOUNDS.len() + 1],
     first_token_micros: AtomicU64,
+    /// Set while the engine shuts down; the command queue may be full.
+    stopping: AtomicBool,
+    /// Requests to give up. Not a command, which a full queue would lose.
+    cancelled: std::sync::Mutex<Vec<SeqId>>,
 }
 
 impl EngineMetrics {
+    fn cancelled(&self) -> std::sync::MutexGuard<'_, Vec<SeqId>> {
+        self.cancelled.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn first_token_after(&self, waited: std::time::Duration) {
         let secs = waited.as_secs_f64();
         for (count, bound) in self.first_token_counts.iter().zip(FIRST_TOKEN_BOUNDS.into_iter().chain([f64::INFINITY])) {
@@ -84,12 +114,20 @@ impl EngineMetrics {
     }
 }
 
+/// Marks the engine as stopped however its thread ends, by a panic too.
+struct Alive(Arc<EngineMetrics>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.alive.store(false, Ordering::SeqCst);
+    }
+}
+
 enum EngineCommand {
     Add {
         request: InferRequest,
         direct_tx: Option<tokio_mpsc::UnboundedSender<TokenEvent>>,
     },
-    Cancel(SeqId),
     /// Load (`Some(path)`) or unload (`None`) a fine-tuning adapter.
     Adapter {
         id: AdapterId,
@@ -101,7 +139,8 @@ enum EngineCommand {
         mix: AdapterMix,
         reply: std::sync::mpsc::Sender<Result<()>>,
     },
-    Shutdown,
+    /// Look at `stopping` and `cancelled`.
+    Wake,
 }
 
 /// Thread-safe orchestrator for the LLM inference engine.
@@ -111,11 +150,18 @@ enum EngineCommand {
 /// steps never starve HTTP accept, SSE flushing, or health checks.
 pub struct ServingEngine {
     request_tx: SyncSender<EngineCommand>,
-    event_tx: broadcast::Sender<TokenEvent>,
+    /// The engine thread holds the sender, so receivers close when it ends.
+    event_tx: broadcast::WeakSender<TokenEvent>,
     metrics: Arc<EngineMetrics>,
+    /// Tokens the KV pool holds.
+    pool_tokens: usize,
+    max_waiting: AtomicUsize,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     adapters: std::sync::Mutex<Adapters>,
     adapter_serving: std::sync::atomic::AtomicBool,
+    /// Held while adapters or blends change, so that no change sees half of
+    /// another. `adapters` itself is never locked while the engine works.
+    changing: std::sync::Mutex<()>,
 }
 
 /// What a request can name besides the base model.
@@ -127,9 +173,18 @@ struct Adapters {
     /// Ids are never reused, so prefix cache entries of an unloaded adapter
     /// can never match another one.
     last_id: AdapterId,
+    /// The base model's name.
+    base: Option<String>,
 }
 
 impl Adapters {
+    fn check_free(&self, name: &str) -> Result<()> {
+        if self.base.as_deref() == Some(name) {
+            return Err(anyhow!("{name:?} is the name of the served model"));
+        }
+        Ok(())
+    }
+
     fn mix(&self, parts: &[(String, f32)]) -> Result<AdapterMix> {
         let id = |name: &String| self.loaded.get(name).copied().ok_or_else(|| anyhow!("adapter {name:?} is not loaded"));
         AdapterMix::new(parts.iter().map(|(name, w)| Ok((id(name)?, *w))).collect::<Result<Vec<_>>>()?)
@@ -152,7 +207,7 @@ impl Drop for ServingEngine {
         // Signal the dedicated engine thread to exit and wait for it to finish
         // dropping the backend (including CUDA graphs/contexts) BEFORE `main()`
         // returns and the CUDA driver tears down process state.
-        let _ = self.request_tx.try_send(EngineCommand::Shutdown);
+        self.shutdown();
         if let Ok(mut guard) = self.worker.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
@@ -169,21 +224,22 @@ impl ServingEngine {
         metrics.alive.store(true, Ordering::SeqCst);
         metrics.kv_blocks_capacity.store(block_pool_size, Ordering::Relaxed);
 
-        let event_tx_clone = event_tx.clone();
+        let pool_tokens = block_pool_size.saturating_mul(backend.kv_cache_config().block_size);
+        let weak_tx = event_tx.downgrade();
         let metrics_clone = Arc::clone(&metrics);
         let spawn_res = std::thread::Builder::new()
             .name("llm-engine".to_string())
             .spawn(move || {
+                let _alive = Alive(Arc::clone(&metrics_clone));
                 if let Err(e) = Self::run_engine_loop(
                     backend,
                     block_pool_size,
                     request_rx,
-                    event_tx_clone,
-                    Arc::clone(&metrics_clone),
+                    event_tx,
+                    metrics_clone,
                 ) {
                     error!("ServingEngine background thread failed: {:?}", e);
                 }
-                metrics_clone.alive.store(false, Ordering::SeqCst);
             });
         let worker = match spawn_res {
             Ok(h) => Some(h),
@@ -196,12 +252,25 @@ impl ServingEngine {
 
         Self {
             request_tx,
-            event_tx,
+            event_tx: weak_tx,
             metrics,
+            pool_tokens,
+            max_waiting: AtomicUsize::new(DEFAULT_MAX_WAITING),
             worker: std::sync::Mutex::new(worker),
             adapters: Default::default(),
             adapter_serving: std::sync::atomic::AtomicBool::new(false),
+            changing: Default::default(),
         }
+    }
+
+    /// Requests beyond this many waiting ones are refused with [`QueueFull`].
+    pub fn set_max_waiting(&self, n: usize) {
+        self.max_waiting.store(n.max(1), Ordering::Relaxed);
+    }
+
+    /// Tokens that fit in the KV pool, prompt and answer together.
+    pub fn pool_tokens(&self) -> usize {
+        self.pool_tokens
     }
 
     /// Add a request to the serving engine (broadcast-based delivery).
@@ -227,32 +296,59 @@ impl ServingEngine {
 
     fn enqueue(&self, cmd: EngineCommand) -> Result<()> {
         if !self.is_alive() {
-            return Err(anyhow!("ServingEngine background thread is not running"));
+            return Err(match self.failure() {
+                Some(why) => anyhow!("the engine has stopped: {why}"),
+                None => anyhow!("ServingEngine background thread is not running"),
+            });
         }
         self.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
-        match self.request_tx.try_send(cmd) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                Err(anyhow!("ServingEngine queue is full (backpressure: try again later)"))
+        let limit = self.max_waiting.load(Ordering::Relaxed);
+        let place = |n: usize| (n < limit).then_some(n + 1);
+        let full = || {
+            self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+            anyhow!(QueueFull(limit.min(MAX_PENDING_COMMANDS)))
+        };
+        let waiting = &self.metrics.waiting_requests;
+        waiting.try_update(Ordering::Relaxed, Ordering::Relaxed, place).map_err(|_| full())?;
+        self.request_tx.try_send(cmd).map_err(|e| {
+            waiting.fetch_sub(1, Ordering::Relaxed);
+            match e {
+                TrySendError::Full(_) => full(),
+                TrySendError::Disconnected(_) => {
+                    self.metrics.alive.store(false, Ordering::SeqCst);
+                    anyhow!("ServingEngine background thread disconnected")
+                }
             }
-            Err(TrySendError::Disconnected(_)) => {
-                self.metrics.alive.store(false, Ordering::SeqCst);
-                Err(anyhow!("ServingEngine background thread disconnected"))
-            }
-        }
+        })
     }
 
     fn registry(&self) -> Result<std::sync::MutexGuard<'_, Adapters>> {
         self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))
     }
 
+    fn change(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps `name`, the base model's, from being given to an adapter or blend.
+    pub fn reserve_name(&self, name: &str) -> Result<()> {
+        let _changing = self.change();
+        let mut g = self.registry()?;
+        if g.loaded.contains_key(name) || g.blends.contains_key(name) {
+            return Err(anyhow!("an adapter or blend has the name of the served model, {name:?}"));
+        }
+        g.base = Some(name.to_string());
+        Ok(())
+    }
+
     /// Loads the adapter at `path` under `name` (letters, digits, `._-`,
     /// at most 64). Blocks until loaded; call from a blocking context.
     pub fn load_named_adapter(&self, name: &str, path: std::path::PathBuf) -> Result<AdapterId> {
         valid_name(name)?;
+        let _changing = self.change();
         let id = {
             let mut g = self.registry()?;
+            g.check_free(name)?;
             if g.loaded.contains_key(name) || g.blends.contains_key(name) {
                 return Err(anyhow!("adapter {name:?} is already loaded"));
             }
@@ -267,6 +363,7 @@ impl ServingEngine {
 
     /// Unloads adapter `name`; fails while a request or a named blend uses it.
     pub fn unload_named_adapter(&self, name: &str) -> Result<()> {
+        let _changing = self.change();
         let id = {
             let g = self.registry()?;
             let id = *g.loaded.get(name).ok_or_else(|| anyhow!("adapter {name:?} is not loaded"))?;
@@ -285,8 +382,10 @@ impl ServingEngine {
     /// [`Self::load_named_adapter`].
     pub fn define_blend(&self, name: &str, parts: &[(String, f32)]) -> Result<()> {
         valid_name(name)?;
+        let _changing = self.change();
         let mix = {
             let g = self.registry()?;
+            g.check_free(name)?;
             if g.loaded.contains_key(name) {
                 return Err(anyhow!("{name:?} is the name of a loaded adapter"));
             }
@@ -301,6 +400,7 @@ impl ServingEngine {
     }
 
     pub fn remove_blend(&self, name: &str) -> Result<()> {
+        let _changing = self.change();
         self.registry()?.blends.remove(name).map(|_| ()).ok_or_else(|| anyhow!("there is no blend {name:?}"))
     }
 
@@ -375,17 +475,25 @@ impl ServingEngine {
     /// Cancel an in-flight request (e.g. on HTTP/SSE client disconnect or timeout)
     /// so its KV blocks and GPU compute are freed immediately.
     pub fn cancel_request(&self, seq_id: SeqId) {
-        let _ = self.request_tx.try_send(EngineCommand::Cancel(seq_id));
+        self.metrics.cancelled().push(seq_id);
+        // Fails when the queue is full, and then the engine is awake.
+        let _ = self.request_tx.try_send(EngineCommand::Wake);
     }
 
-    /// Signal the engine thread to drain and exit cleanly (for SIGTERM shutdown).
+    /// Makes the engine thread exit after its current step (for SIGTERM shutdown).
     pub fn shutdown(&self) {
-        let _ = self.request_tx.try_send(EngineCommand::Shutdown);
+        self.metrics.stopping.store(true, Ordering::SeqCst);
+        let _ = self.request_tx.try_send(EngineCommand::Wake);
     }
 
     /// Returns `true` while the dedicated `llm-engine` thread is alive and healthy.
     pub fn is_alive(&self) -> bool {
         self.metrics.alive.load(Ordering::SeqCst)
+    }
+
+    /// Why the backend gave up for good, if it did.
+    pub fn failure(&self) -> Option<&str> {
+        self.metrics.failure.get().map(String::as_str)
     }
 
     /// Live snapshot of queue depth, KV cache usage, and cumulative counters.
@@ -410,7 +518,8 @@ impl ServingEngine {
 
     /// Subscribe to the broadcast token generation events (legacy/CLI compatibility).
     pub fn subscribe(&self) -> broadcast::Receiver<TokenEvent> {
-        self.event_tx.subscribe()
+        // Once the engine has ended, a channel that is closed already.
+        self.event_tx.upgrade().map_or_else(|| broadcast::channel(1).1, |tx| tx.subscribe())
     }
 
     fn run_engine_loop(
@@ -438,69 +547,59 @@ impl ServingEngine {
                     bcast: &broadcast::Sender<TokenEvent>| {
             let seq_id = ev.seq_id;
             let terminal = ev.is_eos || ev.error.is_some();
-            if let Some(tx) = senders.get(&seq_id) {
-                let _ = tx.send(ev.clone());
-            }
+            let gone = senders.get(&seq_id).is_some_and(|tx| tx.send(ev.clone()).is_err());
             if terminal {
                 senders.remove(&seq_id);
             }
             let _ = bcast.send(ev);
+            // Nobody reads this request's tokens any more.
+            gone && !terminal
         };
 
         loop {
-            // 1. Handle incoming commands (blocking when idle, non-blocking drain when busy)
+            // 1. Handle incoming commands: wait for one when idle, then take
+            // all there are. The cancellations are read before the commands and
+            // applied after them, so none can miss its own request.
+            let mut next = None;
             if scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0 {
-                match request_rx.recv() {
-                    Ok(EngineCommand::Add { request, direct_tx }) => {
+                // Looks at the backend now and then: a machine of its group
+                // may go away between requests.
+                match request_rx.recv_timeout(IDLE_CHECK) {
+                    Ok(cmd) => next = Some(cmd),
+                    Err(RecvTimeoutError::Timeout) if scheduler.backend_failure().is_none() => continue,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let cancelled = std::mem::take(&mut *metrics.cancelled());
+            let mut accepted = 0;
+            let already_waiting = scheduler.waiting_tasks();
+            while let Some(cmd) = next.take().or_else(|| request_rx.try_recv().ok()) {
+                match cmd {
+                    EngineCommand::Add { request, direct_tx } => {
                         if let Some(tx) = direct_tx {
                             direct_senders.insert(request.seq_id, tx);
                         }
                         arrived.insert(request.seq_id, std::time::Instant::now());
                         scheduler.add_request(request);
+                        accepted += 1;
                     }
-                    Ok(EngineCommand::Cancel(seq_id)) => {
-                        direct_senders.remove(&seq_id);
-                        arrived.remove(&seq_id);
-                        scheduler.cancel_sequence(seq_id);
-                    }
-                    Ok(EngineCommand::Adapter { id, path, reply }) => {
+                    EngineCommand::Adapter { id, path, reply } => {
                         let _ = reply.send(scheduler.adapter_command(id, path.as_deref()));
                     }
-                    Ok(EngineCommand::CheckAdapters { mix, reply }) => {
+                    EngineCommand::CheckAdapters { mix, reply } => {
                         let _ = reply.send(scheduler.check_adapters(&mix));
                     }
-                    Ok(EngineCommand::Shutdown) | Err(_) => break,
+                    EngineCommand::Wake => {}
                 }
-            } else {
-                let mut shutdown_requested = false;
-                while let Ok(cmd) = request_rx.try_recv() {
-                    match cmd {
-                        EngineCommand::Add { request, direct_tx } => {
-                            if let Some(tx) = direct_tx {
-                                direct_senders.insert(request.seq_id, tx);
-                            }
-                            arrived.insert(request.seq_id, std::time::Instant::now());
-                            scheduler.add_request(request);
-                        }
-                        EngineCommand::Cancel(seq_id) => {
-                            direct_senders.remove(&seq_id);
-                            arrived.remove(&seq_id);
-                            scheduler.cancel_sequence(seq_id);
-                        }
-                        EngineCommand::Adapter { id, path, reply } => {
-                            let _ = reply.send(scheduler.adapter_command(id, path.as_deref()));
-                        }
-                        EngineCommand::CheckAdapters { mix, reply } => {
-                            let _ = reply.send(scheduler.check_adapters(&mix));
-                        }
-                        EngineCommand::Shutdown => {
-                            shutdown_requested = true;
-                        }
-                    }
-                }
-                if shutdown_requested {
-                    break;
-                }
+            }
+            if metrics.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            for seq_id in cancelled {
+                direct_senders.remove(&seq_id);
+                arrived.remove(&seq_id);
+                scheduler.cancel_sequence(seq_id);
             }
 
             // 2. Step the scheduler
@@ -517,7 +616,11 @@ impl ServingEngine {
                             } else {
                                 metrics.total_tokens_generated.fetch_add(1, Ordering::Relaxed);
                             }
-                            emit(ev, &mut direct_senders, &event_tx);
+                            let seq_id = ev.seq_id;
+                            if emit(ev, &mut direct_senders, &event_tx) {
+                                direct_senders.remove(&seq_id);
+                                scheduler.cancel_sequence(seq_id);
+                            }
                         }
                     }
                     Err(e) => {
@@ -544,14 +647,27 @@ impl ServingEngine {
                             );
                         }
                         scheduler.abort_all_running();
-                        arrived.clear();
+                        // Requests that wait keep their arrival time.
+                        arrived.retain(|id, _| direct_senders.contains_key(id));
                     }
                 }
             }
 
+            if let Some(why) = scheduler.backend_failure() {
+                error!("the engine stops: {why}");
+                let _ = metrics.failure.set(why.clone());
+                metrics.alive.store(false, Ordering::SeqCst);
+                for (seq_id, tx) in direct_senders.drain() {
+                    let _ = tx.send(outcome_event(StepOutcome::Error { seq_id, message: why.clone() }));
+                }
+                break;
+            }
+
             // Update live gauges
             metrics.running_requests.store(scheduler.running_tasks(), Ordering::Relaxed);
-            metrics.waiting_requests.store(scheduler.waiting_tasks(), Ordering::Relaxed);
+            // Others add to this one at the same time: take off those that left.
+            let left = already_waiting + accepted - scheduler.waiting_tasks();
+            metrics.waiting_requests.fetch_sub(left, Ordering::Relaxed);
             metrics.kv_blocks_used.store(scheduler.kv_blocks_used(), Ordering::Relaxed);
             let (seen, cached, blocks) = scheduler.prefix_cache_stats();
             metrics.prompt_tokens_total.store(seen, Ordering::Relaxed);

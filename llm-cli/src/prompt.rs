@@ -1,16 +1,16 @@
 //! Chat prompt rendering: the model's Jinja template, or a per-architecture
 //! fallback format, plus BOS handling.
 
-use tracing::warn;
-
+use anyhow::Context;
+use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::ModelMeta;
 use crate::api::ChatMessage;
 use crate::tools::{Format, ANSWER, NAME, THOUGHT};
 
-/// Detect the chat format from `ModelMeta` and try to render via Jinja, with
-/// a robust per-architecture fallback if there's no template or it fails to
-/// render.
-pub fn render_prompt(messages: &[ChatMessage], meta: &ModelMeta) -> String {
+/// The conversation as the model's own chat template writes it. A model without
+/// one gets the usual format of its architecture; a template that refuses the
+/// conversation is an error, as another format would be answered badly.
+pub fn render_prompt(messages: &[ChatMessage], meta: &ModelMeta) -> anyhow::Result<String> {
     render_prompt_with_tools(messages, None, meta)
 }
 
@@ -20,7 +20,7 @@ pub fn render_prompt_with_tools(
     messages: &[ChatMessage],
     tools: Option<&[serde_json::Value]>,
     meta: &ModelMeta,
-) -> String {
+) -> anyhow::Result<String> {
     render_chat(messages, tools, &ChatExtras::default(), meta)
 }
 
@@ -68,10 +68,15 @@ impl ChatExtras {
 /// How the model's template marks thoughts and tool calls, found by letting it
 /// render one of each.
 pub(crate) fn output_format(meta: &ModelMeta) -> Format {
-    meta.chat_template.as_deref().map_or_else(|| Format::of(None), output_format_of)
+    meta.chat_template.as_deref().map_or_else(|| Format::of(None), |t| output_format_of(t, begin_and_end(meta)))
 }
 
-fn output_format_of(template: &str) -> Format {
+/// What `bos_token` and `eos_token` stand for in the model's template.
+fn begin_and_end(meta: &ModelMeta) -> [&str; 2] {
+    [&meta.bos_token_str, &meta.eos_token_str].map(|t| t.as_deref().unwrap_or(""))
+}
+
+fn output_format_of(template: &str, begin_and_end: [&str; 2]) -> Format {
     use serde_json::json;
     let say = |role: &str, content: &str| ChatMessage { role: role.to_string(), content: content.to_string() };
     let messages = [say("user", "q"), say("assistant", ANSWER)];
@@ -79,7 +84,7 @@ fn output_format_of(template: &str) -> Format {
     let raw = json!({ "messages": [{}, { "reasoning_content": THOUGHT, "tool_calls": [call] }], "chat_template_kwargs": { "enable_thinking": true } });
     let tool = json!({ "type": "function", "function": { "name": NAME, "description": "d", "parameters": { "type": "object", "properties": { "k": { "type": "string", "description": "d" } }, "required": ["k"] } } });
     // A template that cannot render this leaves the known markers.
-    let shown = try_jinja_render(template, &messages, Some(&[tool]), &ChatExtras::of(&raw)).ok();
+    let shown = try_jinja_render(template, &messages, Some(&[tool]), &ChatExtras::of(&raw), begin_and_end).ok();
     // The tool list in front also names the tool.
     let shown = shown.as_deref().map(|s| s.find(THOUGHT).or_else(|| s.find(ANSWER)).map_or(s, |at| {
         let from = s[..at].char_indices().rev().nth(80).map_or(0, |(i, _)| i);
@@ -93,14 +98,9 @@ pub(crate) fn render_chat(
     tools: Option<&[serde_json::Value]>,
     extras: &ChatExtras,
     meta: &ModelMeta,
-) -> String {
-    if let Some(template_str) = &meta.chat_template {
-        match try_jinja_render(template_str, messages, tools, extras) {
-            Ok(rendered) => return rendered,
-            Err(e) => {
-                warn!("Jinja chat-template render failed ({}), falling back to manual format", e);
-            }
-        }
+) -> anyhow::Result<String> {
+    if let Some(template) = &meta.chat_template {
+        return try_jinja_render(template, messages, tools, extras, begin_and_end(meta)).context("the model's chat template refused the conversation");
     }
     if let Some(tools_slice) = tools.filter(|t| !t.is_empty()) {
         let tools_json = serde_json::to_string(tools_slice).unwrap_or_default();
@@ -113,9 +113,9 @@ pub(crate) fn render_chat(
             ),
         });
         augmented.extend_from_slice(messages);
-        return manual_format(&augmented, meta);
+        return Ok(manual_format(&augmented, meta));
     }
-    manual_format(messages, meta)
+    Ok(manual_format(messages, meta))
 }
 
 fn try_jinja_render(
@@ -123,6 +123,7 @@ fn try_jinja_render(
     messages: &[ChatMessage],
     tools: Option<&[serde_json::Value]>,
     extras: &ChatExtras,
+    begin_and_end: [&str; 2],
 ) -> anyhow::Result<String> {
     let mut env = minijinja::Environment::new();
     // Add Python-compat builtins (tojson, etc.)
@@ -190,6 +191,7 @@ fn try_jinja_render(
         ("add_generation_prompt".to_string(), true.into()),
         ("enable_thinking".to_string(), false.into()),
     ]);
+    ctx.extend(["bos_token", "eos_token"].into_iter().zip(begin_and_end).map(|(key, text)| (key.to_string(), text.into())));
     if let Some(t) = tools.filter(|t| !t.is_empty()) {
         ctx.insert("tools".to_string(), minijinja::Value::from(minijinja::value::Serde(t)));
     }
@@ -213,7 +215,7 @@ pub fn manual_format(messages: &[ChatMessage], meta: &ModelMeta) -> String {
             result.push_str(&format!("<|turn>{}\n{}<turn|>\n", role, msg.content));
         }
         result.push_str("<|turn>model\n");
-    } else if meta.eos_token_str.as_deref() == Some("<end_of_turn>") {
+    } else if meta.is_gemma {
         // Gemma 1/2 format: <start_of_turn>role\ncontent<end_of_turn>\n
         for msg in messages {
             let role = if msg.role == "assistant" { "model" } else { &msg.role };
@@ -260,6 +262,15 @@ pub fn maybe_prepend_bos(tokens: &mut Vec<u32>, meta: &ModelMeta) {
     }
 }
 
+/// Tokens of a rendered prompt. A template that wrote the BOS token itself does
+/// not get the tokenizer's own on top.
+pub fn encode_prompt(prompt: &str, tokenizer: &LlmTokenizer, meta: &ModelMeta) -> anyhow::Result<Vec<u32>> {
+    let has_bos = meta.bos_token_str.as_deref().is_some_and(|bos| !bos.is_empty() && prompt.starts_with(bos));
+    let mut tokens = tokenizer.encode(prompt, !has_bos)?;
+    maybe_prepend_bos(&mut tokens, meta);
+    Ok(tokens)
+}
+
 // ---------------------------------------------------------------------------
 // Shared model-load / generation-loop helpers (audit finding #9): factors out
 // the near-identical backend-load -> EOS-resolution -> generate-loop pattern
@@ -297,14 +308,24 @@ mod tests {
         });
         let messages: Vec<ChatMessage> = serde_json::from_value(raw["messages"].clone())?;
         let tool = json!({"type": "function", "function": {"name": "f"}});
-        let shown = try_jinja_render(TEMPLATE, &messages, Some(&[tool]), &ChatExtras::of(&raw))?;
+        let shown = try_jinja_render(TEMPLATE, &messages, Some(&[tool]), &ChatExtras::of(&raw), ["", ""])?;
         assert_eq!(
             shown.replace(": ", ":").replace(", ", ","),
             "TOOL f {\"type\":\"function\",\"function\":{\"name\":\"f\"}}\n[user]q;\n[assistant]<do_call>\n{\"name\":\"f\",\"arguments\":{\"b\":1,\"a\":[2]}}\n</do_call>;\n[tool]42 for c1;\n<reason>\n"
         );
-        let format = output_format_of(TEMPLATE);
+        let format = output_format_of(TEMPLATE, ["", ""]);
         assert!(format.opens_thinking(&shown) && !format.opens_thinking("[user]q;"));
         assert!(["<reason>", "</reason>", "<do_call>", "</do_call>"].iter().all(|m| format.markers().contains(m)), "{format:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn templates_get_the_begin_and_end_tokens() -> anyhow::Result<()> {
+        let template = "{% if messages[0].role == 'system' %}{{ raise_exception('no system role') }}{% endif %}{{ bos_token + '[INST]' }}{{ messages[0].content }}[/INST]{{ '' + eos_token }}";
+        let say = |role: &str| [ChatMessage { role: role.to_string(), content: "q".to_string() }];
+        let render = |role| try_jinja_render(template, &say(role), None, &ChatExtras::default(), ["<s>", "</s>"]);
+        assert_eq!(render("user")?, "<s>[INST]q[/INST]</s>");
+        assert!(render("system").is_err_and(|e| format!("{e:#}").contains("no system role")));
         Ok(())
     }
 }

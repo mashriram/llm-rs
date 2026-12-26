@@ -14,14 +14,15 @@
 //! fails with a clear, actionable error rather than silently mis-loading
 //! them — see `llm-core/src/loader` for what actually loads today.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
+use llm_cli::models::{is_gguf, is_weights, whole_of, ORIGIN};
 use llm_core::profile::{BackendChoice, HardwareProfile};
 
 const HF_BASE: &str = "https://huggingface.co";
@@ -45,6 +46,10 @@ pub struct PullArgs {
     /// Directory to download into. Default: a folder named after the repo, in `models` here if that exists, else in the user's data folder.
     #[arg(short, long)]
     pub output_dir: Option<PathBuf>,
+
+    /// Folder with models to make the model's own folder in, instead of the default one.
+    #[arg(long, conflicts_with = "output_dir")]
+    pub models_dir: Option<PathBuf>,
 
     /// Re-download even if the target file already exists with the right size.
     #[arg(long)]
@@ -70,6 +75,15 @@ struct TreeEntry {
     size: Option<u64>,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    lfs: Option<Lfs>,
+}
+
+/// What the hub knows of a large file.
+#[derive(Debug, Deserialize)]
+struct Lfs {
+    /// Its SHA-256.
+    oid: String,
 }
 
 #[derive(Debug, Clone)]
@@ -78,10 +92,19 @@ struct QuantVariant {
     size_bytes: Option<u64>,
     quant_label: String,
     is_mmproj: bool,
+    /// The files it is made of: several if the model was split.
+    files: Vec<String>,
 }
 
 pub async fn execute(args: PullArgs) -> Result<()> {
+    // Dropping the download is what removes its unfinished file.
+    tokio::select! {
+        r = download(args) => r,
+        _ = llm_cli::ui::asked_to_end() => bail!("cancelled"),
+    }
+}
 
+async fn download(args: PullArgs) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("llm-rs/pull")
         .build()
@@ -130,7 +153,8 @@ pub async fn execute(args: PullArgs) -> Result<()> {
             } else {
                 ""
             };
-            println!("  {:<12} {:>10}  {}{}", v.quant_label, size_str, v.filename, marker);
+            let split = if v.files.len() > 1 { format!("  ({} files)", v.files.len()) } else { String::new() };
+            println!("  {:<12} {:>10}  {}{split}{}", v.quant_label, size_str, v.filename, marker);
         }
         let mmprojs: Vec<&QuantVariant> = gguf_variants.iter().filter(|v| v.is_mmproj).collect();
         if !mmprojs.is_empty() {
@@ -151,7 +175,7 @@ pub async fn execute(args: PullArgs) -> Result<()> {
         let chosen = if let Some(ref want) = args.quant {
             gguf_variants
                 .iter()
-                .find(|v| v.filename == *want || v.quant_label.eq_ignore_ascii_case(want))
+                .find(|v| v.filename == *want || v.files.contains(want) || v.quant_label.eq_ignore_ascii_case(want))
                 .ok_or_else(|| {
                     anyhow!(
                         "'{want}' does not match any file/quant-label in {repo} — run with --list \
@@ -160,19 +184,27 @@ pub async fn execute(args: PullArgs) -> Result<()> {
                 })?
         } else {
             recommended.ok_or_else(|| {
-                anyhow!(
-                    "could not determine a recommended quant automatically (no size metadata \
-                     available for any variant) — pass --quant <filename> explicitly, see --list"
-                )
+                anyhow!("no version in {repo} fits this machine's free memory — pass --quant <filename> to take one anyway, see --list")
             })?
         };
+        if let Some((_, count)) = chosen.files.first().and_then(|f| whole_of(f).1).filter(|(_, n)| *n != chosen.files.len()) {
+            bail!("{repo} has only {} of the {count} files of {}", chosen.files.len(), chosen.filename);
+        }
 
-        let output_dir = args.output_dir.map_or_else(|| default_output_dir(&repo), Ok)?;
-        std::fs::create_dir_all(&output_dir)
-            .with_context(|| format!("failed to create output directory {:?}", output_dir))?;
+        let entry = |path: &String| entries.iter().find(|e| e.path == *path).context("the file is not in the repository");
+        let text = chosen.files.iter().map(entry).collect::<Result<Vec<_>>>()?;
+        let output_dir = output_dir(args.output_dir, args.models_dir, &repo, &entries, &text).await?;
+        // Next to the tokenizer, where models are looked for.
+        let flat = |path: &str| {
+            let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+            let alone = entries.iter().filter(|e| name(&e.path) == name(path)).count() == 1;
+            if alone { name(path) } else { path.replace('/', "-") }
+        };
 
         println!("\nDownloading {} -> {:?}", chosen.filename, output_dir);
-        download_file(&client, &repo, &chosen.filename, &output_dir, args.force).await?;
+        for file in &text {
+            download_file(&client, &files_of(&repo), file, &flat(&file.path), &output_dir, args.force).await?;
+        }
 
         // Also grab the matching mmproj file (if the recommended text quant
         // has one, download that too, since a model without its mmproj file
@@ -181,10 +213,15 @@ pub async fn execute(args: PullArgs) -> Result<()> {
         // sidecars, skipping anything already present unless --force.
         if let Some(mmproj) = find_matching_mmproj(&chosen.filename, &gguf_variants) {
             println!("Downloading matching multimodal projector: {}", mmproj.filename);
-            download_file(&client, &repo, &mmproj.filename, &output_dir, args.force).await?;
+            download_file(&client, &files_of(&repo), entry(&mmproj.filename)?, &flat(&mmproj.filename), &output_dir, args.force).await?;
         }
-        download_sidecars(&client, &repo, &entries, &output_dir, args.force).await?;
-        output_dir.join(&chosen.filename)
+        let model = output_dir.join(flat(&text.first().context("no files")?.path));
+        if let Err(e) = download_sidecars(&client, &repo, &entries, &output_dir, args.force).await {
+            // The file holds a tokenizer itself.
+            llm_core::tokenizer::LlmTokenizer::from_file(&model).map_err(|inside| e.context(inside))?;
+            println!("\nUsing the tokenizer inside the model file.");
+        }
+        model
     } else {
         // Native HF safetensors repo.
         println!("\nNative HF safetensors repo ({} weight shard(s)):", safetensors_files.len());
@@ -213,12 +250,9 @@ pub async fn execute(args: PullArgs) -> Result<()> {
             );
         }
 
-        let output_dir = args.output_dir.map_or_else(|| default_output_dir(&repo), Ok)?;
-        std::fs::create_dir_all(&output_dir)
-            .with_context(|| format!("failed to create output directory {:?}", output_dir))?;
-
+        let output_dir = output_dir(args.output_dir, args.models_dir, &repo, &entries, &safetensors_files).await?;
         for f in &safetensors_files {
-            download_file(&client, &repo, &f.path, &output_dir, args.force).await?;
+            download_file(&client, &files_of(&repo), f, &f.path, &output_dir, args.force).await?;
         }
         download_sidecars(&client, &repo, &entries, &output_dir, args.force).await?;
         output_dir
@@ -328,25 +362,20 @@ fn extract_quant_label(filename: &str) -> String {
 }
 
 fn classify_gguf_variants(entries: &[TreeEntry]) -> Vec<QuantVariant> {
-    entries
-        .iter()
-        .filter(|e| e.path.ends_with(".gguf"))
-        .map(|e| {
-            let filename = e.path.clone();
-            let is_mmproj = filename.to_lowercase().contains("mmproj");
-            let quant_label = if is_mmproj {
-                "mmproj".to_string()
-            } else {
-                extract_quant_label(&filename)
-            };
-            QuantVariant {
-                filename,
-                size_bytes: e.size,
-                quant_label,
-                is_mmproj,
-            }
-        })
-        .collect()
+    let mut out: Vec<QuantVariant> = Vec::new();
+    for e in entries.iter().filter(|e| e.path.ends_with(".gguf")) {
+        let (filename, part) = whole_of(&e.path);
+        if let Some(v) = out.iter_mut().find(|v| part.is_some() && v.filename == filename && v.files.iter().all(|f| whole_of(f).1.map(|p| p.1) == part.map(|p| p.1))) {
+            v.files.push(e.path.clone());
+            v.files.sort();
+            v.size_bytes = v.size_bytes.zip(e.size).map(|(a, b)| a + b);
+            continue;
+        }
+        let is_mmproj = filename.to_lowercase().contains("mmproj");
+        let quant_label = if is_mmproj { "mmproj".to_string() } else { extract_quant_label(&filename) };
+        out.push(QuantVariant { files: vec![e.path.clone()], filename, size_bytes: e.size, quant_label, is_mmproj });
+    }
+    out
 }
 
 /// Recommend the largest (best-quality) GGUF variant whose size fits this
@@ -425,11 +454,50 @@ async fn check_quantization_method(client: &reqwest::Client, repo: &str) -> Resu
     Ok(())
 }
 
-/// Where `llm list` and `llm ui` look too.
-fn default_output_dir(repo: &str) -> Result<PathBuf> {
-    let name = repo.rsplit('/').next().unwrap_or(repo);
-    let folder = llm_cli::models::folders(Vec::new())?.swap_remove(0);
-    Ok(folder.join(sanitize_dirname(name)))
+/// The folder to download into: `given`, or the repository's own in the models
+/// folder, where `llm list` and `llm ui` look too.
+async fn output_dir(given: Option<PathBuf>, models: Option<PathBuf>, repo: &str, entries: &[TreeEntry], wanted: &[&TreeEntry]) -> Result<PathBuf> {
+    let made = |dir: PathBuf| std::fs::create_dir_all(&dir).with_context(|| format!("failed to create output directory {dir:?}")).map(|()| dir);
+    if let Some(dir) = given {
+        return made(dir);
+    }
+    let models = models.map_or_else(|| llm_cli::models::folders(Vec::new()).map(|mut f| f.swap_remove(0)), Ok)?;
+    let mut dir = models.join(sanitize_dirname(repo.rsplit('/').next().unwrap_or(repo)));
+    if !belongs(&dir, repo, entries, wanted).await {
+        dir = models.join(sanitize_dirname(&repo.replace('/', "--")));
+        println!("Another repository's files are in the folder of that name; using {}", dir.display());
+    }
+    let dir = made(dir)?;
+    std::fs::write(dir.join(ORIGIN), repo).with_context(|| format!("cannot write to {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Whether what is in `dir` came from `repo`. Files of two repositories in one
+/// folder would be loaded as one model. Folders from before the note of their
+/// origin belong if all their weights are the repository's; only the `wanted`
+/// ones are read whole to find out.
+async fn belongs(dir: &Path, repo: &str, entries: &[TreeEntry], wanted: &[&TreeEntry]) -> bool {
+    if let Ok(origin) = std::fs::read_to_string(dir.join(ORIGIN)) {
+        return origin.trim() == repo;
+    }
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().to_string();
+        if !is_gguf(&name) && !is_weights(&name) {
+            continue;
+        }
+        let bytes = file.path().metadata().ok().map(|m| m.len());
+        let like = |e: &&TreeEntry| e.path.rsplit('/').next() == Some(name.as_str()) && e.size == bytes;
+        if !entries.iter().any(|e| like(&e)) {
+            return false;
+        }
+        if let Some(e) = wanted.iter().find(|e| like(e)) {
+            println!("Checking {name}, which is already there");
+            if !is_there(&file.path(), e).await {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn sanitize_dirname(name: &str) -> String {
@@ -459,20 +527,75 @@ fn stays_inside(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\\', ':']) && std::path::Path::new(name).components().all(plain)
 }
 
-async fn download_file(
-    client: &reqwest::Client,
-    repo: &str,
-    filename: &str,
-    output_dir: &std::path::Path,
-    force: bool,
-) -> Result<()> {
-    ensure!(stays_inside(filename), "{filename:?} would be saved outside the download folder");
-    let dest = output_dir.join(filename);
+/// The SHA-256 of a file, as the hub writes it.
+async fn sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let (mut file, mut hash, mut buf) = (std::fs::File::open(path)?, Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(format!("{:x}", hash.finalize())),
+            n => hash.update(&buf[..n]),
+        }
+        // Gigabytes take a while; a cancelled download must end meanwhile.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Whether `path` already holds what the hub lists as `entry`.
+async fn is_there(path: &Path, entry: &TreeEntry) -> bool {
+    if entry.size.is_none() || std::fs::metadata(path).ok().map(|m| m.len()) != entry.size {
+        return false;
+    }
+    match &entry.lfs {
+        Some(want) => sha256(path).await.is_ok_and(|got| got == want.oid),
+        None => true,
+    }
+}
+
+/// An unfinished file. It goes unless it was finished, however the download
+/// ends: nothing lists it, and it can be most of the disk.
+struct Part {
+    path: PathBuf,
+    done: bool,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if !self.done {
+            std::fs::remove_file(&self.path).ok();
+        }
+    }
+}
+
+/// Where the files of `repo` are.
+fn files_of(repo: &str) -> String {
+    format!("{HF_BASE}/{repo}/resolve/main")
+}
+
+/// Downloads `entry`, a file at `from`, as `name` in `output_dir`.
+async fn download_file(client: &reqwest::Client, from: &str, entry: &TreeEntry, name: &str, output_dir: &Path, force: bool) -> Result<()> {
+    let filename = &entry.path;
+    ensure!(stays_inside(filename) && stays_inside(name), "{filename:?} would be saved outside the download folder");
+    let dest = output_dir.join(name);
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    if !force && is_there(&dest, entry).await {
+        println!("  {filename}: already present, skipping (--force to re-download)");
+        return Ok(());
     }
 
-    let url = format!("{HF_BASE}/{repo}/resolve/main/{filename}");
+    // Under another name until complete, so an interrupted download is never
+    // taken for a model; and locked, so no second one writes into it.
+    let path = output_dir.join(format!("{name}.part"));
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path).with_context(|| format!("failed to create {path:?}"))?;
+    if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) || !path.exists() {
+        bail!("{filename} is already being downloaded by another llm");
+    }
+    let mut part = Part { path, done: false };
+    file.set_len(0).with_context(|| format!("failed to empty {:?}", part.path))?;
+
+    let url = format!("{from}/{filename}");
     let resp = client
         .get(&url)
         .send()
@@ -480,24 +603,8 @@ async fn download_file(
         .with_context(|| format!("failed to start download of {filename}"))?
         .error_for_status()
         .with_context(|| format!("huggingface.co returned an error downloading {filename}"))?;
-
     let total = resp.content_length();
-
-    if !force && dest.exists() {
-        if let (Ok(meta), Some(total)) = (std::fs::metadata(&dest), total) {
-            if meta.len() == total {
-                println!("  {filename}: already present ({:.2} GB), skipping (--force to re-download)", total as f64 / 1e9);
-                return Ok(());
-            }
-        }
-    }
-
-    // Under another name until complete, so an interrupted download is never
-    // taken for a model.
-    let part = output_dir.join(format!("{filename}.part"));
-    let mut file = std::fs::File::create(&part)
-        .with_context(|| format!("failed to create {:?}", part))?;
-    let mut stream = resp.bytes_stream();
+    let (mut stream, mut hash) = (resp.bytes_stream(), Sha256::new());
     let mut downloaded: u64 = 0;
     let mut last_pct_printed = -1i64;
 
@@ -505,36 +612,27 @@ async fn download_file(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("download interrupted (network error mid-transfer)")?;
         file.write_all(&chunk).context("failed writing downloaded data to disk")?;
+        hash.update(&chunk);
         downloaded += chunk.len() as u64;
         if let Some(total) = total {
             let pct = (downloaded as f64 / total as f64 * 100.0) as i64;
             if pct != last_pct_printed && pct % 5 == 0 {
                 print!("\r  {filename}: {:.1}%  ({:.2}/{:.2} GB)   ", pct as f64, downloaded as f64 / 1e9, total as f64 / 1e9);
-                use std::io::Write as _;
                 std::io::stdout().flush().ok();
                 last_pct_printed = pct;
             }
         }
     }
-    // Verify completeness before declaring success: an interrupted transfer
-    // (network drop, timeout, killed process) can leave a truncated file on
-    // disk that still "exists" - loading it later fails with a confusing
-    // low-level parser error (e.g. candle's GGUF reader reporting "failed to
-    // read tensor X") that looks like a model-compatibility bug but is
-    // actually just an incomplete download. Catch it here instead, where the
-    // real cause is obvious, and remove the truncated file so a subsequent
-    // run doesn't mistake it for a valid cached copy.
-    if let Some(total) = total {
-        if downloaded != total {
-            let _ = std::fs::remove_file(&part);
-            bail!(
-                "{filename}: download incomplete ({downloaded} of {total} bytes received) - the \
-                 transfer was interrupted. Removed the partial file; re-run to retry."
-            );
-        }
+    // A truncated or damaged file would fail much later, with an error of the
+    // model reader that looks like an unsupported model.
+    if let Some(total) = total.filter(|t| *t != downloaded) {
+        bail!("{filename}: download incomplete ({downloaded} of {total} bytes received); run it again");
     }
-    drop(file);
-    std::fs::rename(&part, &dest).with_context(|| format!("failed to save {:?}", dest))?;
+    if entry.lfs.as_ref().is_some_and(|want| want.oid != format!("{:x}", hash.finalize())) {
+        bail!("{filename}: the download is damaged (wrong checksum); run it again");
+    }
+    std::fs::rename(&part.path, &dest).with_context(|| format!("failed to save {dest:?}"))?;
+    part.done = true;
     println!("\r  {filename}: done ({:.2} GB)                    ", downloaded as f64 / 1e9);
     Ok(())
 }
@@ -547,7 +645,7 @@ async fn download_sidecars(
     client: &reqwest::Client,
     repo: &str,
     entries: &[TreeEntry],
-    output_dir: &std::path::Path,
+    output_dir: &Path,
     force: bool,
 ) -> Result<()> {
     const SIDECARS: &[&str] = &[
@@ -559,21 +657,14 @@ async fn download_sidecars(
         "preprocessor_config.json",
         "chat_template.jinja",
     ];
-    let present: HashMap<&str, &str> = entries
-        .iter()
-        .filter_map(|e| SIDECARS.iter().find(|&&s| e.path == s).map(|&s| (s, e.path.as_str())))
-        .collect();
-
-    for name in SIDECARS {
-        if present.contains_key(name) {
-            download_file(client, repo, name, output_dir, force).await.ok();
-        }
+    for entry in entries.iter().filter(|e| SIDECARS.contains(&e.path.as_str())) {
+        download_file(client, &files_of(repo), entry, &entry.path, output_dir, force).await?;
     }
 
     // Most GGUF repos ship no tokenizer.json. The model they were made from
     // has the exact one: the model card names it, and failing that the repo
     // name without "-GGUF" usually is it.
-    if present.contains_key("tokenizer.json") || (!force && output_dir.join("tokenizer.json").exists()) {
+    if entries.iter().any(|e| e.path == "tokenizer.json") || (!force && output_dir.join("tokenizer.json").exists()) {
         return Ok(());
     }
     let mut sources = base_models(client, repo).await;
@@ -582,7 +673,8 @@ async fn download_sidecars(
         println!("\nNo tokenizer.json in {repo}; trying {base}");
         let url = format!("{HF_BASE}/{base}/resolve/main/tokenizer.json");
         if client.get(&url).send().await.is_ok_and(|r| r.status().is_success()) {
-            return download_file(client, base, "tokenizer.json", output_dir, force).await;
+            let entry = TreeEntry { path: "tokenizer.json".into(), size: None, kind: "file".into(), lfs: None };
+            return download_file(client, &files_of(base), &entry, &entry.path, output_dir, force).await;
         }
     }
     bail!(
@@ -654,5 +746,101 @@ mod tests {
         for bad in ["", "/etc/x", "../x", "a/../../x", "..\\x", "C:\\x", "C:x"] {
             assert!(!stays_inside(bad), "{bad}");
         }
+    }
+
+    fn entry(path: &str, content: &[u8]) -> TreeEntry {
+        TreeEntry { path: path.into(), size: Some(content.len() as u64), kind: "file".into(), lfs: Some(Lfs { oid: format!("{:x}", Sha256::digest(content)) }) }
+    }
+
+    #[test]
+    fn a_split_model_is_one_version() {
+        let files = [entry("q8/x-q8_0-00002-of-00002.gguf", b"123456"), entry("x-q4_k_m.gguf", b"1234"), entry("q8/x-q8_0-00001-of-00002.gguf", b"123")];
+        let all = classify_gguf_variants(&files);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].filename.as_str(), all[0].quant_label.as_str(), all[0].size_bytes), ("q8/x-q8_0.gguf", "Q8_0", Some(9)));
+        assert_eq!(all[0].files, ["q8/x-q8_0-00001-of-00002.gguf", "q8/x-q8_0-00002-of-00002.gguf"]);
+        assert_eq!(recommend_variant(&all, HardwareProfile::get()).map(|v| v.filename.as_str()), Some("q8/x-q8_0.gguf"));
+    }
+
+    #[tokio::test]
+    async fn owners_do_not_share_a_folder() -> Result<()> {
+        let models = std::env::temp_dir().join(format!("llm_pull_{}", std::process::id()));
+        let to = |repo: &'static str, content: &'static [u8]| {
+            let models = models.clone();
+            async move {
+                let files = [entry("model.safetensors", content), entry("other.safetensors", b"o")];
+                output_dir(None, Some(models), repo, &files, &[&files[0]]).await
+            }
+        };
+        // A folder from before the note of its origin.
+        let foo = models.join("Foo");
+        std::fs::create_dir_all(&foo)?;
+        std::fs::write(foo.join("model.safetensors"), "aaaa")?;
+        // A finetune: the same names and sizes.
+        assert_eq!(to("two/Foo", b"bbbb").await?, models.join("two--Foo"));
+        assert_eq!(to("one/Foo", b"aaaa").await?, foo);
+        assert_eq!(std::fs::read_to_string(foo.join(ORIGIN))?, "one/Foo");
+        assert_eq!(to("one/Foo", b"newer").await?, foo, "a new version of the same repository");
+        assert_eq!(to("three/Foo", b"aaaa").await?, models.join("three--Foo"));
+        // Shards the repository does not have.
+        std::fs::remove_file(foo.join(ORIGIN))?;
+        std::fs::write(foo.join("model-00001-of-00002.safetensors"), "x")?;
+        assert_eq!(to("one/Foo", b"aaaa").await?, models.join("one--Foo"));
+        std::fs::remove_dir_all(&models)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_is_kept_only_if_it_is_the_same() -> Result<()> {
+        let file = std::env::temp_dir().join(format!("llm_pull_same_{}", std::process::id()));
+        std::fs::write(&file, "abc")?;
+        assert!(is_there(&file, &entry("f", b"abc")).await);
+        assert!(!is_there(&file, &entry("f", b"abd")).await && !is_there(&file, &entry("f", b"abcd")).await);
+        std::fs::remove_file(&file)?;
+        assert!(!is_there(&file, &entry("f", b"abc")).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_whole_and_right_files_are_saved() -> Result<()> {
+        use axum::{body::Body, routing::get, Router};
+        let slow = || async {
+            let first = futures_util::stream::iter([Ok::<_, std::io::Error>("half")]);
+            Body::from_stream(first.chain(futures_util::stream::pending()))
+        };
+        let app = Router::new()
+            .route("/good", get(|| async { "whole" }))
+            .route("/damaged", get(|| async { "whale" }))
+            .route("/slow", get(slow));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let from = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let dir = std::env::temp_dir().join(format!("llm_pull_files_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let left = || std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>();
+
+        let (damaged, missing, slow) = (entry("damaged", b"whole"), entry("missing", b"whole"), entry("slow", b"whole"));
+        let e = download_file(&client, &from, &damaged, "x.gguf", &dir, false).await;
+        assert!(e.is_err_and(|e| e.to_string().contains("checksum")));
+        assert!(download_file(&client, &from, &missing, "x.gguf", &dir, false).await.is_err());
+        assert_eq!(left(), [""; 0]);
+        // While one runs, a second one keeps out; cancelled, it leaves nothing.
+        {
+            let running = download_file(&client, &from, &slow, "x.gguf", &dir, false);
+            tokio::pin!(running);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(500), &mut running).await.is_err());
+            assert_eq!(left(), ["x.gguf.part"]);
+            let second = download_file(&client, &from, &slow, "x.gguf", &dir, false).await;
+            assert!(second.is_err_and(|e| e.to_string().contains("already being downloaded")));
+            assert_eq!(left(), ["x.gguf.part"]);
+        }
+        assert_eq!(left(), [""; 0]);
+        // An abandoned part, longer than the file, as from a killed program.
+        std::fs::write(dir.join("x.gguf.part"), "something longer")?;
+        download_file(&client, &from, &entry("good", b"whole"), "x.gguf", &dir, false).await?;
+        assert_eq!((left(), std::fs::read_to_string(dir.join("x.gguf"))?), (vec!["x.gguf".to_string()], "whole".to_string()));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

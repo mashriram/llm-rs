@@ -10,6 +10,7 @@ fn deserialize_message_content<'de, D>(deserializer: D) -> Result<String, D::Err
 where
     D: serde::Deserializer<'de>,
 {
+    use serde::de::Error;
     let val = serde_json::Value::deserialize(deserializer)?;
     match val {
         serde_json::Value::Null => Ok(String::new()),
@@ -18,13 +19,13 @@ where
             let mut out = String::new();
             for part in parts {
                 match part.get("type").and_then(|t| t.as_str()) {
-                    Some("text") => {
-                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                            if !out.is_empty() && !out.ends_with('\n') {
-                                out.push('\n');
-                            }
-                            out.push_str(t);
+                    Some(kind @ ("text" | "refusal")) => {
+                        let t = part.get(kind).and_then(|v| v.as_str());
+                        let t = t.ok_or_else(|| D::Error::custom(format!("a content part of type {kind:?} needs the string {kind:?}")))?;
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
                         }
+                        out.push_str(t);
                     }
                     Some("image_url") | Some("image") => {
                         if !out.is_empty() && !out.ends_with('\n') {
@@ -38,12 +39,15 @@ where
                         }
                         out.push_str(crate::media::AUDIO_MARKER);
                     }
-                    _ => {}
+                    other => {
+                        let kind = other.unwrap_or("(none)");
+                        return Err(D::Error::custom(format!("content parts of type {kind} are not supported; use text, image_url or input_audio")));
+                    }
                 }
             }
             Ok(out)
         }
-        other => Ok(other.to_string()),
+        _ => Err(D::Error::custom("message content must be a string or a list of parts")),
     }
 }
 
@@ -105,6 +109,9 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub max_tokens: Option<usize>,
+    /// OpenAI's newer name for `max_tokens`; counts if both are sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<usize>,
     /// 0 disables top-k (vLLM / llama.cpp extension, like the next two).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<usize>,
@@ -124,6 +131,41 @@ pub struct ChatCompletionRequest {
     /// Not in OpenAI's API. `model` then names the base model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapters: Option<std::collections::BTreeMap<String, f32>>,
+}
+
+/// Names what `raw` asks for that this server does not do. Values that ask for
+/// nothing, which many clients send, pass.
+pub(crate) fn unsupported(raw: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let not = |key: &str, idle: &[f64]| raw[key].as_f64().is_some_and(|v| !idle.contains(&v));
+    let number = [("n", 1.0), ("best_of", 1.0), ("frequency_penalty", 0.0), ("presence_penalty", 0.0), ("min_p", 0.0), ("top_logprobs", 0.0)];
+    if let Some((key, _)) = number.iter().find(|(key, idle)| not(key, &[*idle])) {
+        return Some(format!("{key}={}", raw[key]));
+    }
+    let empty = |v: &Value| match v {
+        Value::Null | Value::Bool(false) => true,
+        Value::Object(o) => o.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    let absent = [
+        "logit_bias", "logprobs", "functions", "function_call", "guided_json", "guided_regex", "guided_choice", "guided_grammar",
+        "structured_outputs", "json_schema", "grammar", "audio",
+    ];
+    if let Some(key) = absent.iter().find(|key| !empty(&raw[**key])) {
+        return Some(key.to_string());
+    }
+    if raw["response_format"]["type"].as_str().is_some_and(|t| t != "text") {
+        return Some(format!("response_format {}", raw["response_format"]["type"]));
+    }
+    if raw["modalities"].as_array().is_some_and(|m| m.iter().any(|m| m != "text")) {
+        return Some("output other than text".to_string());
+    }
+    match &raw["tool_choice"] {
+        Value::Null => None,
+        Value::String(s) if s == "auto" || s == "none" => None,
+        other => Some(format!("tool_choice {other} (the model decides whether to call a tool; use \"auto\" or \"none\")")),
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -10,11 +10,12 @@ Quickstart::
         SamplingParams(temperature=0.7, max_tokens=64),
     )
     for out in outputs:
-        print(out.text)
+        print(out.error or out.text)
 
 The hardware backend (CUDA / Metal / CPU) is chosen automatically at load
 time by the same runtime `HardwareProfile` dispatch `llm-cli` uses — there is
-no device argument here, and none is needed.
+no device argument here, and none is needed. It can only use a GPU that this
+package was built for, and warns if the machine has another.
 """
 
 from ._llm_rs_native import LLM, RequestOutput, SamplingParams

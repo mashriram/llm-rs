@@ -6,6 +6,8 @@ use super::*;
 impl CandleBackend {
     /// Model-agnostic and hardware-agnostic causal mask caching to eliminate
     /// per-layer host vector allocations and PCIe host-to-device transfers.
+    /// The cache lasts one step: its layers share the masks, and kept longer
+    /// every prompt length would leave a `tokens x history` matrix behind.
     /// `window`, when `Some(w)`, additionally excludes keys older than `w`
     /// tokens relative to each query (`seq_len_before + q_idx - k_idx >= w`)
     /// - needed whenever a sliding-window layer's un-narrowed, full K/V
