@@ -123,7 +123,7 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
     }
     let tokenizer = Arc::new(
         llm_core::tokenizer::LlmTokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {}", tokenizer_path.display(), e))?,
+            .map_err(|e| anyhow::anyhow!("failed to load tokenizer from {}: {:#}", tokenizer_path.display(), e))?,
     );
 
     let levels: Vec<usize> = args

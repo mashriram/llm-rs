@@ -184,6 +184,12 @@ impl CandleBackend {
         }
     }
 
+    /// A weight that is not in blocks: from safetensors, or an unquantized one
+    /// of a GGUF file.
+    fn dense_weight(&self, name: &str) -> Option<Tensor> {
+        self.weights.get(name).cloned().or_else(|| self.deq_cache.lock().get(name).cloned())
+    }
+
     /// `(out, in)` of a linear layer's weight as loaded on this rank.
     fn weight_out_in(&self, name: &str) -> Result<(usize, usize)> {
         if let Some(q) = self.quantized_weights.get(name) {
@@ -192,7 +198,7 @@ impl CandleBackend {
         if let Some(t) = self.host_tables.get(name) {
             return Ok(t.dims());
         }
-        if let Some(t) = self.weights.get(name) {
+        if let Some(t) = self.dense_weight(name) {
             let (a, b) = t.dims2()?;
             return Ok(if self.pretransposed_matmul_weights.contains(name) { (b, a) } else { (a, b) });
         }
@@ -217,8 +223,8 @@ impl CandleBackend {
             q.dequantize(&Device::Cpu)?
         } else if let Some(t) = self.host_tables.get(name) {
             t.to_qtensor()?.dequantize(&Device::Cpu)?
-        } else if let Some(t) = self.weights.get(name) {
-            if self.pretransposed_matmul_weights.contains(name) { t.t()?.contiguous()? } else { t.clone() }
+        } else if let Some(t) = self.dense_weight(name) {
+            if self.pretransposed_matmul_weights.contains(name) { t.t()?.contiguous()? } else { t }
         } else if let Some(w) = self.group_q4.get(name) {
             w.dequantize()?
         } else if let Some(q) = self.qmatmul_cache.lock().get(name) {

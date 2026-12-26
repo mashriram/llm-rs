@@ -1,0 +1,2 @@
+# Checksums cover these files: the same bytes on every system.
+llm-core/tests/reference/** -text

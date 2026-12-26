@@ -19,13 +19,15 @@ fine-tuning adapters, and the fixes of a full audit.
 
 ## Why `llm-rs`?
 
-- **True model-agnosticism (zero per-model Rust code for new HF architectures):**
-  Loads GGUF and Hugging Face safetensors directly via weight-driven graph
-  construction. For a Hugging Face architecture it does not recognize, it runs an
-  export through `torch.export` to ATen IR (this step needs Python with PyTorch
-  and Transformers, see [below](#models-the-engine-does-not-recognize)) and
-  fuses `SDPA → PagedAttention`, `Linear → MatMul`, `RMSNorm`, and `SiLU` into
-  the same fast serving runtime.
+- **Models run with their own math, or not at all:**
+  Loads GGUF and Hugging Face safetensors directly. For the families in
+  [Which models run](#which-models-run) the graph is built from the weights and
+  the settings in the file. For other Hugging Face models the engine traces the
+  model's own code with `torch.export` to ATen IR (this step needs Python with
+  PyTorch and Transformers, see [below](#models-the-engine-does-not-recognize)),
+  fuses attention, products and norms into the same fast kernels, and compares
+  the result with the model's own output before serving it. A model it cannot run
+  correctly is refused, with the reason.
 - **One hardware-aware codebase across CUDA, Metal, and CPU (x86 AVX2/AVX-512 & ARM64 NEON):**
   There is one build for each kind of hardware (CUDA, Metal, CPU).
   `HardwareProfile::get()` inspects live GPU VRAM / unified memory, system RAM,
@@ -135,7 +137,7 @@ Reproduce: start any engine's server, then
 | **Gemma-4-E2B** | **PLE + SWA + Shared KV + Vision + Audio** | GGUF `Q4_0` + `Q8_0` | Piecewise (719/720 ops) | **88 tok/s @1**, **1,152 @32**; images and audio verified |
 | **TimesFM** | 515-op Time-Series Transformer | Declarative `graph.ir.json` | ATen/IR CUDA graph | Finite forecast tensors, zero model-specific Rust |
 
-*Also covered structurally & unit-tested: Llama 2/3, Mistral, Mixtral (pure-GPU Top-K MoE), OLMo 2/3 (post-norm), Phi 3/4 (fused QKV/gate_up), SmolLM, Qwen2-VL (2D spatial RoPE), MLX / BitsAndBytes NF4 / FP8 checkpoints.*
+*Every other family listed under [Which models run](#which-models-run) is checked on small models with random weights, not on a released checkpoint, unless it says otherwise there.*
 
 ## Status at a glance
 
@@ -144,15 +146,8 @@ Reproduce: start any engine's server, then
 - **CUDA** (NVIDIA): verified (RTX 2000 Ada, 8GB VRAM) with 32-token paged KV
   cache, fused FlashAttention, chunked prefill, whole-graph & piecewise CUDA
   Graph decode capture (see the comparison above).
-- **Verified architectures on real checkpoints:** Llama 2/3, Qwen 2/2.5/3,
-  **Qwen 3.5 (GatedDeltaNet)**, **Nemotron-3-Nano (Mamba-2 SSM)**, **Gemma 3/4**
-  (GGUF & HF safetensors), **Granite & Granite Vision**, Mistral, OLMo 2/3,
-  Phi 3/4, SmolLM, and **TimesFM** (515-op Graph IR).
-- **Universal HF ATen IR (`scripts/export_aten_ir.py text` + `aten_fuse.rs`):**
-  Any Hugging Face CausalLM can be exported via `torch.export` and automatically
-  fused into `PagedAttention`, `MatMul`, `RMSNorm`, `SiLU`, and CUDA graphs
-  with zero per-model Rust code. See
-  [Models the engine does not recognize](#models-the-engine-does-not-recognize).
+- **Model families:** see [Which models run](#which-models-run) for what is
+  supported, how it was checked, and what is refused.
 - **Multimodal:** images on Granite Vision, Gemma-4 and Qwen3.5 (shapes,
   colours, positions, two images per prompt) and speech on Gemma-4 are
   verified on real checkpoints. Gemma-4 and Qwen3.5 see images at their own
@@ -189,8 +184,10 @@ for each operation cost more than its kernels saved (`CHANGELOG.md`, "part 13").
 
 ## Supported model formats
 
-- **GGUF** — the full GGML quant family (Q4_0, Q4_K_M, Q8_0, K-quants,
-  IQ-quants, F16/BF16) via `candle_core::quantized`. A model split over several
+- **GGUF** — F32, F16, BF16, Q4_0 to Q8_0 and the K-quants run as stored. The
+  IQ formats (IQ1 to IQ4), ternary (TQ), one- and two-bit, MXFP4, NVFP4 and FP8
+  blocks are read too, but converted at load to `Q5_K`, `Q6_K`, `Q8_0` or F16:
+  they take more memory than the file's size suggests. A model split over several
   files (`...-00001-of-00003.gguf`) works like one file: name any of its parts.
   Without a `tokenizer.json` next to the file, the tokenizer inside it is used.
 - **HF safetensors** — plain FP16/BF16/F32 checkpoints, plus ATen IR
@@ -199,6 +196,39 @@ for each operation cost more than its kernels saved (`CHANGELOG.md`, "part 13").
   in 4-bit groups (AWQ, GPTQ) run on their codes as stored. Everything else is
   converted at load to a compact GGML format such as `Q4_0` or `Q8_0`, or kept
   dense where memory allows.
+
+### Which models run
+
+These families run from GGUF and from Hugging Face files (safetensors), except
+where one is named:
+
+| Family | Notes |
+|---|---|
+| Llama 2, 3 and models built like it (InternLM 3, Mellum, IQuest Coder, CWM) | |
+| Mistral, Ministral, Mixtral | |
+| Qwen 2, 2.5, 3, and their mixture-of-experts models | |
+| Qwen 2-VL, 2.5-VL, 3-VL | text; images only where the vision part is recognized, otherwise images are refused |
+| Qwen 3.5 | with images |
+| Gemma 1, 2, 3, 4, VaultGemma | images and sound on Gemma 4; VaultGemma from Hugging Face files only |
+| Phi 3, 4 | |
+| OLMo 2, 3, OLMoE | |
+| Granite 3, Granite Vision | |
+| SmolLM 2, 3 | |
+| ERNIE 4.5, EXAONE 4, Seed-OSS, StableLM, Arcee, Nemotron | |
+| GLM 4, Helium | Hugging Face files only |
+| StarCoder 2, Nemotron-3 Nano (Mamba-2) | GGUF |
+
+How this is checked: tiny models of the families are compared, number by number,
+with the logits of transformers or llama.cpp in every test run. Released models
+of Qwen 2.5, 3 and 3.5, Gemma 3 and 4, SmolLM 3, OLMo 2, ERNIE 4.5, EXAONE 4,
+Granite and Nemotron-3 Nano were also run.
+
+**Refused, with the reason:** GPT-2, Falcon, Command R, Phi 2 and GPT-NeoX in
+GGUF; DeepSeek V2 and V3, GPT-OSS, Llama 4, Gemma 3n, GLM 4 MoE, MiniMax,
+Jamba, Falcon-H1, LFM 2, RWKV and plain Mamba; text diffusion and embedding
+models. Several of these work from Hugging Face files through tracing, for example
+Phi 2, OLMo 1, StarCoder 2, BitNet and Persimmon. GGUF files hold only weights and
+no description of the math, so a GGUF file of an unknown family cannot be traced.
 
 ### Models the engine does not recognize
 
