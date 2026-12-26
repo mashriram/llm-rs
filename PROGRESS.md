@@ -1,5 +1,30 @@
 # Progress
 
+## AMD and Intel GPUs in the downloads (v2026.12.27), 2026-12-26
+
+- The Linux and Windows builds contain Vulkan. NVIDIA's CUDA and Apple's Metal builds are as before.
+- A step is sent to the GPU in jobs of about 0.1 s and prompts in passes that fit them, from a
+  speed measured at load. As one job, 720 tokens of a 4B model took so long on a Radeon 780M
+  that the driver reset the GPU; Windows does that after 2 s.
+- A GPU that is reset gives an error. It used to end the engine thread, and requests waited forever.
+- On a GPU that shares the CPU's memory, a model that cannot run whole on it now runs on the CPU
+  and says so: with Qwen3-4B split between the two, 48/9.3 tok/s against 64/9.7 on the CPU
+  alone. On a separate card the split is faster than the CPU (83/19.7), so it stays.
+- Radeon 780M, Qwen3-4B Q4_K_M, 720 tokens: 118/14.9 tok/s, CPU 64/9.7, llama.cpp b7952 on the
+  same GPU 371/18.9. RTX 2000 Ada through Vulkan: 285/22.5, llama.cpp 1811/55.
+- Tried and dropped: choosing GPU or CPU by timing one matmul on each. It chose wrong for two of three models.
+- Long prompts: up to 16 successive tokens share each part of the history they read, where each
+  read all of it before. 3472 tokens of Qwen3-4B on the Radeon: 98.7 s before, 23.7 s now.
+- Open: the first server run with this change answered prompts of 2272 and 3472 tokens on the
+  Radeon with nonsense. Cause not found. Since then 97 fresh servers (80 with Qwen2.5-0.5B, 17 with
+  Qwen3-4B, three long prompts each) gave one and the same answer per prompt, and a full-size
+  stress test was the same bit for bit over 13 rounds on the Radeon and 30 on NVIDIA.
+- Checked: 525 CPU tests; kernel tests on llvmpipe, Radeon and NVIDIA; reference models on both
+  GPUs; five requests at once on the Radeon, each with the answer it gets alone.
+- Not tested: any Intel GPU, any separate Radeon card, Windows with a GPU.
+
+Next: faster Vulkan matmuls (F16 arithmetic, cooperative matrices), vision models on Vulkan, then NPUs.
+
 ## Chats side by side, first steps on NPUs and Adreno, 2026-12-26
 
 - Page: each chat has its own answer in progress. Checked in a phone-sized browser with
@@ -19,13 +44,17 @@
   rows, for any model, format and GPU; it was left on the CPU before. Same bits as in one
   piece in nine formats on llvmpipe, Radeon and NVIDIA. With the phone's limit set
   (`LLM_VULKAN_MAX_BINDING=134217728`), Qwen2.5-0.5B FP16 runs whole steps on Radeon and
-  NVIDIA with the same tokens and speed as without. Not yet measured on the phone.
+  NVIDIA with the same tokens and speed as without. On the phone Qwen3-0.6B BF16 now
+  reads at 142 tok/s against 77 on its CPU and writes at 9.8 against 8.9 (one run), with
+  the same answer; before the split the GPU had 61 and 2.2.
+- CI runs the Vulkan tests on ARM64 too. An emulated ARM system crashed once with
+  `double free or corruption`; three runs of that model on real ARM did not. Cause not found.
 - `llm update`, also on the page: runs the release's checked installer. Tried for real
   from this build to v2026.12.26 in a folder of its own.
 - NPU, not in the program yet: the first-generation AMD NPU of a Ryzen 9 PRO 7940HS runs
   a 512x512 multiply at 590 GFLOP/s in BF16 (its CPU: 1115) and 1196 in int8, without root.
 
-Next: the phone's speed with the split weights, then OpenVINO.
+Next: OpenVINO. Open: Vulkan in the ARM Linux release; a 4-bit model on the phone.
 
 ## Traced models: coverage and speed, 2026-12-26
 

@@ -257,28 +257,52 @@ fn assert_close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
-    matches_reference(u64::MAX);
+    matches_reference(u64::MAX, None);
+}
+
+/// Prompts over several tiles of rows and keys, two at once, continued in the
+/// middle of a tile and then decoded.
+#[test]
+fn resident_program_matches_cpu_reference_on_long_prompts() {
+    let tables = [(0..40u32).rev().collect::<Vec<_>>(), (40..80u32).collect()];
+    for speed in [None, Some(1.0)] {
+        run_steps(u64::MAX, speed, &tables, &[&[(0, 71), (1, 45)], &[(0, 1), (1, 37)], &[(0, 50), (1, 1)], &[(0, 1), (1, 1)]], None);
+    }
 }
 
 /// Every weight in pieces of 7 rows, as on a device that binds little at once.
 #[test]
 fn resident_program_with_weights_in_pieces_matches_cpu_reference() {
-    matches_reference((7 * D * 2 + 4) as u64);
+    matches_reference((7 * D * 2 + 4) as u64, None);
 }
 
-fn matches_reference(limit: u64) {
+/// A device so slow that each kernel is a job of its own and prompts run in
+/// passes of four tokens, one of which ends no sequence and one holds two.
+#[test]
+fn resident_program_in_short_jobs_matches_cpu_reference() {
+    matches_reference(u64::MAX, Some(1.0));
+}
+
+fn matches_reference(limit: u64, speed: Option<f64>) {
+    // Sequence lengths over three steps: prefill 6 + 3, decode both, decode B
+    // with larger KV buffers.
+    run_steps(limit, speed, &[vec![5u32, 0, 3], vec![1u32, 4, 2]], &[&[(0, 6), (1, 3)], &[(0, 1), (1, 1)], &[(1, 1)]], Some(2));
+}
+
+/// Runs `steps` of (sequence, new tokens) against the CPU reference. In step
+/// `far` a page lies far out.
+fn run_steps(limit: u64, speed: Option<f64>, tables: &[Vec<u32>; 2], steps: &[&[(usize, usize)]], far: Option<usize>) {
     let Some(vk) = context() else { return };
     eprintln!("adapter: {:?}", VulkanContext::detect_adapter());
     let vk = Arc::new(vk);
     let mut rng = Rng(0x5eed);
     let model = build_model(&vk, &mut rng, limit);
     let mut prog = DeviceProgram::new(&vk, spec(&model)).unwrap();
+    if let Some(speed) = speed {
+        prog.assume_speed(speed);
+    }
 
-    // Sequence lengths over three steps: prefill 6 + 3, decode both, decode B
-    // with larger KV buffers.
     let mut hist: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
-    let tables = [vec![5u32, 0, 3], vec![1u32, 4, 2]];
-    let steps: [&[(usize, usize)]; 3] = [&[(0, 6), (1, 3)], &[(0, 1), (1, 1)], &[(1, 1)]];
     for (si, step) in steps.iter().enumerate() {
         let (mut input, mut positions, mut token_seq, mut last, mut block_tables) = (vec![], vec![], vec![], vec![], vec![]);
         for (slot, &(seq, n)) in step.iter().enumerate() {
@@ -291,7 +315,7 @@ fn matches_reference(limit: u64) {
             }
             last.push(positions.len() as u32 - 1);
             block_tables.push(tables[seq].clone());
-            if si == 2 {
+            if far == Some(si) {
                 // A page far out: the KV buffers grow, and what the earlier
                 // steps wrote has to move along.
                 block_tables[slot][2] = 200;

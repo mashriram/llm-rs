@@ -53,6 +53,13 @@ impl CandleBackend {
         // LLM_ALLOW_CPU_FALLBACK=1 opts into the old silent-downgrade behavior,
         // loudly logged, for environments that would rather run slow than not run.
         let allow_cpu_fallback = crate::profile::env_flag("LLM_ALLOW_CPU_FALLBACK");
+        if crate::profile::env_flag("LLM_FORCE_VULKAN") {
+            self.vk_choice = VkChoice::Asked;
+        }
+        let target_backend = match target_backend {
+            crate::profile::BackendChoice::Vulkan if self.vk_choice == VkChoice::Declined => crate::profile::BackendChoice::Cpu,
+            other => other,
+        };
         let dev = match target_backend {
             crate::profile::BackendChoice::Cuda => {
                 match crate::backends::cuda_graph::open_cuda(self.cuda_device_id) {

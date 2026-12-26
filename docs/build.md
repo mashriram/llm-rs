@@ -8,7 +8,7 @@ git clone https://github.com/mashriram/llm-rs && cd llm-rs
 
 cargo build --release --features cuda  -p llm-cli --bin llm   # NVIDIA
 cargo build --release --features metal -p llm-cli --bin llm   # Apple Silicon
-cargo build --release                  -p llm-cli --bin llm   # processor only
+cargo build --release                  -p llm-cli --bin llm   # processor only (add --features vulkan for AMD and Intel GPUs)
 ```
 
 The program is `target/release/llm`. The first CUDA build takes a while because it

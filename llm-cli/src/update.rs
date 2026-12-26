@@ -96,7 +96,6 @@ fn by_hand(install: &Install, version: &str) -> String {
             format!("This copy came as a package. To update it:\n  curl -fLO {get}/{file}.{end}\n  {tool} ./{file}.{end}")
         }
         _ if cfg!(windows) => format!("Run the new installer; it replaces this version:\n  {get}/llm-rs-windows-x86_64-setup.exe"),
-        _ if cfg!(feature = "vulkan") => "This copy was built with Vulkan, which the releases do not have yet: an update would take the GPU away.".into(),
         _ => format!("This copy was not put here by the installer. To install the new version:\n  curl -fsSL {get}/install.sh | sh"),
     }
 }
@@ -152,7 +151,7 @@ pub async fn execute(args: UpdateArgs) -> Result<()> {
     }
     let program = std::env::current_exe()?.canonicalize()?;
     match install_of(&program) {
-        Install::Script(prefix) if !cfg!(windows) && !cfg!(feature = "vulkan") => run_installer(&prefix, &version).await?,
+        Install::Script(prefix) if !cfg!(windows) => run_installer(&prefix, &version).await?,
         other => bail!("{}", by_hand(&other, &version)),
     }
     println!("Updated to {version}. Programs still running, such as `llm ui`, use it once started again.");

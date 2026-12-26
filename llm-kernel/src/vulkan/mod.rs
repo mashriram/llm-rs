@@ -17,6 +17,8 @@ pub struct VulkanDeviceInfo {
     /// A driver that computes on the CPU (Mesa's lavapipe): for tests, and
     /// slower than the CPU backend.
     pub software: bool,
+    /// Shares the CPU's memory, as in laptop and phone chips.
+    pub integrated: bool,
 }
 
 #[cfg(feature = "vulkan")]
@@ -232,6 +234,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         pub info: VulkanDeviceInfo,
         device: wgpu::Device,
         queue: wgpu::Queue,
+        /// The driver gave the device up (reset after a hang, unplugged).
+        lost: std::sync::atomic::AtomicBool,
         /// Held while an error scope is open, see [`scoped`].
         error_scopes: parking_lot::Mutex<()>,
         matmul_pipeline: wgpu::ComputePipeline,
@@ -305,11 +309,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         })
     }
 
+    const GPU_LOST: &str = "the GPU stopped responding and its driver reset it; restart llm to use it again";
+
     impl VulkanContext {
         /// [`scoped`] on this context's device. Not to be nested.
         pub(crate) fn checked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
             let _one = self.error_scopes.lock();
+            if self.lost.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(anyhow!(GPU_LOST));
+            }
             scoped(&self.device, f)
+        }
+
+        /// Waits for the submitted work and maps `slice` for reading.
+        pub(crate) fn map_when_done(&self, slice: &wgpu::BufferSlice<'_>) -> Result<()> {
+            use std::sync::mpsc::TryRecvError;
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            loop {
+                // wgpu panics here when the driver has reset the device. That
+                // would end the engine thread and leave its callers waiting.
+                let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.device.poll(wgpu::PollType::Wait)));
+                match rx.try_recv() {
+                    Ok(res) => return res.map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}")),
+                    // A wait ends after a minute even if the device still works.
+                    Err(TryRecvError::Empty) if matches!(polled, Ok(Ok(_) | Err(wgpu::PollError::Timeout))) => {}
+                    _ => {
+                        self.lost.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(anyhow!(GPU_LOST));
+                    }
+                }
+            }
         }
 
         /// A device buffer, or why the device cannot provide it.
@@ -345,6 +377,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 vendor: info.vendor,
                 backend: format!("{:?}", info.backend),
                 software: info.device_type == wgpu::DeviceType::Cpu,
+                integrated: info.device_type == wgpu::DeviceType::IntegratedGpu,
             })
         }
 
@@ -417,9 +450,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     vendor: adapter_info.vendor,
                     backend: format!("{:?}", adapter_info.backend),
                     software: adapter_info.device_type == wgpu::DeviceType::Cpu,
+                    integrated: adapter_info.device_type == wgpu::DeviceType::IntegratedGpu,
                 },
                 device,
                 queue,
+                lost: std::sync::atomic::AtomicBool::new(false),
                 error_scopes: parking_lot::Mutex::new(()),
                 matmul_pipeline,
                 rmsnorm_pipeline,
@@ -598,6 +633,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if names.is_empty() || names.len() > MAX_BATCH {
                 return Err(anyhow!("vulkan matmul batch of {} weights (1..={MAX_BATCH})", names.len()));
             }
+            // Drivers reset a GPU that works on one job for seconds.
+            const MAX_ROWS: usize = 512;
+            if m > MAX_ROWS && x.len() % m == 0 {
+                let k = x.len() / m;
+                let mut out: Vec<Vec<f32>> = vec![Vec::new(); names.len()];
+                for rows in x.chunks(MAX_ROWS * k.max(1)) {
+                    for (all, part) in out.iter_mut().zip(self.matmul_weights(names, rows, rows.len() / k.max(1))?) {
+                        all.extend(part);
+                    }
+                }
+                return Ok(out);
+            }
             let ws = self.weights.read();
             let mut plan = Vec::with_capacity(names.len());
             let mut y_total = 0u64;
@@ -683,14 +730,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 enc.copy_buffer_to_buffer(&s.y, 0, &s.staging, 0, y_total);
                 self.queue.submit(Some(enc.finish()));
                 let slice = s.staging.slice(..y_total);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |res| {
-                    let _ = tx.send(res);
-                });
-                let _ = self.device.poll(wgpu::PollType::Wait);
-                rx.recv()
-                    .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
-                    .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
+                self.map_when_done(&slice)?;
                 let out = {
                     let view = slice.get_mapped_range();
                     plan.iter()
@@ -750,14 +790,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 self.queue.submit(Some(enc.finish()));
 
                 let slice = staging.slice(..);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |res| {
-                    let _ = tx.send(res);
-                });
-                let _ = self.device.poll(wgpu::PollType::Wait);
-                rx.recv()
-                    .map_err(|e| anyhow!("Vulkan readback channel error: {e}"))?
-                    .map_err(|e| anyhow!("Vulkan buffer map failed: {e:?}"))?;
+                self.map_when_done(&slice)?;
                 let data = slice.get_mapped_range();
                 let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
                 drop(data);
@@ -1163,6 +1196,18 @@ mod tests {
             }
         }
         assert_eq!(vk.matmul(&[2.0], &[3.0], 1, 1, 1).expect("still usable"), [6.0]);
+    }
+
+    /// Work on a device that is gone ends with an error, not a panic or a wait
+    /// without end.
+    #[test]
+    fn a_lost_device_is_an_error() {
+        let Ok(vk) = VulkanContext::try_new() else { return };
+        vk.device().destroy();
+        for _ in 0..2 {
+            let e = vk.matmul(&[2.0], &[3.0], 1, 1, 1).expect_err("the device is gone");
+            eprintln!("{e:#}");
+        }
     }
 
     /// Kernel-only timing (run with --ignored --nocapture): 200 dispatches

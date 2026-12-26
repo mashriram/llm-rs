@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use candle_core::{DType, Device, Tensor};
 use llm_kernel::vulkan::resident::{DeviceOp, DeviceProgram, GateKind, ProgramSpec, Rows, StepInput, Value};
 
-use super::CandleBackend;
+use super::{CandleBackend, QMatMul};
 use crate::graph::Operator;
 use crate::types::{BatchInput, HiddenAct};
 
@@ -100,7 +100,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn op(&mut self, op: &Operator, vk: &llm_kernel::VulkanContext) -> Result<()> {
+    fn op(&mut self, op: &Operator, rows_of: &dyn Fn(&str) -> Option<usize>) -> Result<()> {
         let meta = self.be.meta.as_ref().ok_or_else(|| anyhow!("model metadata not loaded"))?;
         match op {
             Operator::RMSNorm { input, weight, output, eps } => {
@@ -118,7 +118,7 @@ impl Compiler<'_> {
                 self.ops.push(DeviceOp::AddRmsNorm { a, b, weight: weight.clone(), eps: *eps, sum, out: o });
             }
             Operator::MatMul { input, weight, bias, output } => {
-                let (n, _) = vk.weight_shape(weight).ok_or_else(|| anyhow!("weight {weight} is not resident on the device"))?;
+                let n = rows_of(weight).ok_or_else(|| anyhow!("weight {weight} is not resident on the device"))?;
                 let mut x = self.get(input)?;
                 if (output == "logits" || output == "raw_logits") && self.values[x].rows == Rows::Tokens {
                     let last = self.new_value(&format!("{input}#last"), self.width(x), Rows::Seqs);
@@ -206,25 +206,56 @@ impl Compiler<'_> {
 
 impl CandleBackend {
     /// Compiles the graph into a device program when every op after the
-    /// embedding has a device kernel. Logs why not otherwise.
-    pub(super) fn plan_vulkan_resident(&mut self) -> Result<()> {
+    /// embedding has a device kernel. Logs and returns why not otherwise.
+    pub(super) fn plan_vulkan_resident(&mut self) -> Result<Option<String>> {
         self.vk_resident = None;
-        let Some(vk) = self.vulkan.clone() else { return Ok(()) };
+        let Some(vk) = self.vulkan.clone() else { return Ok(None) };
         if std::env::var("LLM_VULKAN_RESIDENT").as_deref() == Ok("0") {
             println!("  [vulkan] device-resident execution off (LLM_VULKAN_RESIDENT=0): per-op execution");
-            return Ok(());
+            return Ok(None);
         }
         match self.compile_resident(&vk) {
             Ok(res) => {
                 println!("  [vulkan] whole-step device execution: {} ops in one submit per step", res.0);
                 self.vk_resident = Some(parking_lot::Mutex::new(res.1));
             }
-            Err(e) => println!("  [vulkan] per-op execution (device program unavailable: {e:#})"),
+            Err(e) => {
+                println!("  [vulkan] per-op execution (device program unavailable: {e:#})");
+                return Ok(Some(format!("{e:#}")));
+            }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Whether every op has a device kernel, before any weight is uploaded.
+    pub(super) fn vulkan_can_run_whole_steps(&self) -> Result<()> {
+        self.resident_spec(&|name| self.host_matmul_rows(name)).map(|_| ())
+    }
+
+    /// Output features of a matmul weight as the upload will read it.
+    fn host_matmul_rows(&self, name: &str) -> Option<usize> {
+        let cached = self.qmatmul_cache.lock().get(name).cloned();
+        let rows = |t: &Tensor, dim| t.dim(dim).ok();
+        match cached {
+            Some(QMatMul::QTensor(qt)) => qt.shape().dims2().ok().map(|(n, _)| n),
+            Some(QMatMul::Tensor(t)) | Some(QMatMul::TensorF16(t)) => rows(&t, 0),
+            None => {
+                let t = self.get_weight(name, &mut HashMap::new()).ok()?;
+                rows(&t, usize::from(self.pretransposed_matmul_weights.contains(name)))
+            }
+        }
     }
 
     fn compile_resident(&self, vk: &std::sync::Arc<llm_kernel::VulkanContext>) -> Result<(usize, Resident)> {
+        let (spec, res) = self.resident_spec(&|name| vk.weight_shape(name).map(|(n, _)| n))?;
+        let n_ops = spec.ops.len();
+        let (embed_weight, hidden, vocab) = res;
+        Ok((n_ops, Resident { program: DeviceProgram::new(vk, spec)?, embed_weight, hidden, vocab }))
+    }
+
+    /// The device program and (embedding weight, width, vocabulary);
+    /// `rows_of` gives a matmul weight's output features.
+    fn resident_spec(&self, rows_of: &dyn Fn(&str) -> Option<usize>) -> Result<(ProgramSpec, (String, usize, usize))> {
         let graph = self.graph.as_ref().ok_or_else(|| anyhow!("compute graph not built"))?;
         let meta = self.meta.as_ref().ok_or_else(|| anyhow!("model metadata not loaded"))?;
         if meta.has_vision_encoder || meta.has_audio_encoder {
@@ -251,7 +282,7 @@ impl CandleBackend {
         drop(table);
         let input = c.new_value(output, hidden, Rows::Tokens);
         for (i, op) in rest.iter().enumerate() {
-            c.op(op, vk).map_err(|e| anyhow!("graph op {}: {e:#}", i + 1))?;
+            c.op(op, rows_of).map_err(|e| anyhow!("graph op {}: {e:#}", i + 1))?;
         }
         let out = c.get("logits")?;
         let vocab = c.width(out);
@@ -261,7 +292,6 @@ impl CandleBackend {
         if vocab == 0 || vocab_rows == 0 {
             return Err(anyhow!("empty vocabulary"));
         }
-        let n_ops = c.ops.len();
         let spec = ProgramSpec {
             values: c.values,
             input,
@@ -271,8 +301,7 @@ impl CandleBackend {
             rope_tables: c.rope_tables,
             block_size: self.kv_config.block_size,
         };
-        let program = DeviceProgram::new(vk, spec)?;
-        Ok((n_ops, Resident { program, embed_weight: embed_weight.clone(), hidden, vocab }))
+        Ok((spec, (embed_weight.clone(), hidden, vocab)))
     }
 
     /// One step on the device program: `(1, sequences, vocab)` logits.

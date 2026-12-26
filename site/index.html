@@ -102,10 +102,10 @@ footer.wrap{margin-top:72px;border-top:1px solid var(--line);padding:24px 0 40px
 </table></div>
 <div class="os" id="linux"><h3>Linux</h3><table>
 <tr><td>NVIDIA GPU<small>RTX 30 series or newer, driver 550 or newer</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64-cuda.tar.gz">.tar.gz</a></td></tr>
-<tr><td>Debian and Ubuntu<small>Runs on the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.deb">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.deb">aarch64</a></td></tr>
-<tr><td>Fedora, RHEL, AlmaLinux, openSUSE<small>Runs on the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.rpm">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.rpm">aarch64</a></td></tr>
-<tr><td>Arch Linux<small>Runs on the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.pkg.tar.zst">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.pkg.tar.zst">aarch64</a></td></tr>
-<tr><td>Any distribution<small>Runs on the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.tar.gz">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.tar.gz">aarch64</a></td></tr>
+<tr><td>Debian and Ubuntu<small>AMD, Intel and other GPUs, or the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.deb">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.deb">aarch64</a></td></tr>
+<tr><td>Fedora, RHEL, AlmaLinux, openSUSE<small>AMD, Intel and other GPUs, or the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.rpm">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.rpm">aarch64</a></td></tr>
+<tr><td>Arch Linux<small>AMD, Intel and other GPUs, or the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.pkg.tar.zst">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.pkg.tar.zst">aarch64</a></td></tr>
+<tr><td>Any distribution<small>AMD, Intel and other GPUs, or the processor</small></td><td><a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-x86_64.tar.gz">x86_64</a> &nbsp; <a href="https://github.com/mashriram/llm-rs/releases/latest/download/llm-rs-linux-aarch64.tar.gz">aarch64</a></td></tr>
 </table></div>
 </section>
 
@@ -113,7 +113,7 @@ footer.wrap{margin-top:72px;border-top:1px solid var(--line);padding:24px 0 40px
 <h2>Before you install</h2>
 <dl>
 <dt>Security warning</dt><dd>The files are not signed yet, so Windows and macOS ask before opening them. On Windows choose <b>More info</b>, then <b>Run anyway</b>. On macOS open <b>System Settings</b>, <b>Privacy &amp; Security</b>, then <b>Open Anyway</b>. You can check a file against the <a href="https://github.com/mashriram/llm-rs/releases/latest/download/SHA256SUMS">list of checksums</a>.</dd>
-<dt>GPU on Windows</dt><dd>The Windows version runs on the processor. NVIDIA GPUs are supported on Linux, or by building from source.</dd>
+<dt>Which GPU</dt><dd>NVIDIA through CUDA on Linux, Apple Silicon through Metal, and AMD, Intel and other GPUs through Vulkan on Linux and Windows. Without a suitable GPU it runs on the processor. <a href="docs/hardware.html">What is tested and how fast it is</a>.</dd>
 <dt>Which models</dt><dd>GGUF files and Hugging Face models. The engine is generic: it works out how a model computes from its files or its code. <a href="docs/models.html">How that works and which models are tested</a>. A model it cannot run correctly is refused with the reason.</dd>
 <dt>Memory</dt><dd>A model needs about as much free memory as its file size, plus room for the conversation.</dd>
 </dl>
@@ -157,7 +157,7 @@ function show(o){
 function suggest(s){
   if(s.os==="windows")show(s.arm?{title:"Windows on ARM",note:"There is no version for ARM processors yet. The x86_64 installer has not been tested on them."}:{title:"For Windows",button:"Download for Windows",file:"llm-rs-windows-x86_64-setup.exe",note:"Windows 10 and 11. Windows asks before opening it: choose More info, then Run anyway."});
   else if(s.os==="macos")show(s.intel?{title:"For Intel Mac",button:"Download for Intel Mac",file:"llm-rs-macos-x86_64.pkg",note:"If your Mac has an M1 or later chip, take the Apple Silicon file below."}:{title:"For Mac with Apple Silicon",button:"Download for Mac",file:"llm-rs-macos-aarch64.pkg",note:"For M1 and later. If your Mac has an Intel processor, take the Intel file below."});
-  else if(s.os==="linux")show({title:s.nvidia?"For Linux with an NVIDIA GPU":s.arm?"For Linux on ARM":"For Linux",cmd:script,note:(s.arm?"":"Installs the GPU version for NVIDIA RTX 30 series or newer. ")+"Goes into your home folder, without administrator rights. Packages for your distribution are below."});
+  else if(s.os==="linux")show({title:s.nvidia?"For Linux with an NVIDIA GPU":s.arm?"For Linux on ARM":"For Linux",cmd:script,note:(s.arm?"":"Takes the CUDA version for an NVIDIA RTX 30 series or newer. ")+"Goes into your home folder, without administrator rights. Packages for your distribution are below."});
   else if(s.os==="phone")show({title:"Get it on your computer",note:"llm-rs runs on Linux, macOS and Windows. Open this page there to get the right file."});
   $(s.os)?.classList.add("here");
 }

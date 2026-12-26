@@ -1,32 +1,21 @@
 Runs language models on this computer: command line, OpenAI-compatible server, and a local web page (`llm ui`) to download a model, load it, chat and watch it. Chats stay in an SQLite file on your machine.
 
-## New in v2026.12.26
+## New in v2026.12.27
+
+**GPUs**
+- AMD, Intel and other GPUs work in the Linux and Windows downloads, through Vulkan and their normal driver. Common text models run whole on the GPU. On chips that share the computer's memory, other models use the processor, and a message says so.
+- Tested on a Radeon 780M (Qwen3-4B Q4_K_M reads 118 tokens/s and writes 14.9, against 64 and 9.7 on its processor), on a phone's Adreno 735 and on NVIDIA. Not yet tested on an Intel GPU or a separate Radeon card: please [report](https://github.com/mashriram/llm-rs/issues) how it goes. If the GPU is slower than the processor, use `--cpu`.
+- Known issue: once in testing, the Radeon answered two long prompts with nonsense. We could not make it happen again in 97 further runs and have not found the cause. If you see it, use `--cpu` and please report it.
+- Weights larger than a GPU can bind at once are split, so phones and small GPUs run the whole model.
 
 **Models**
-- Models split over several GGUF files work like one file: `llm pull`, `list`, `rm`, loading and the page take all parts together. If one is missing, it is named.
-- A GGUF file works without a `tokenizer.json` next to it: the tokenizer inside the file is used.
-- Several fine-tuning adapters can be blended with weights, per request or as a named blend: `llm chat --adapter legal=0.7 --adapter french=0.3`, `llm serve --blend`, or on the page.
-- GGUF files with IQ, ternary, 1-bit, 2-bit, MXFP4, NVFP4 or FP8 blocks load, for example the Unsloth "UD" files. They are converted while loading, so the small ones take more memory than their file size.
-- A model whose family is not supported is refused with the reason. Before, some loaded and wrote nonsense, for example Falcon-H1. The engine is generic, and the README [explains how it works and what is tested](https://github.com/mashriram/llm-rs#any-model-one-engine).
-- Wrong or weaker answers fixed for several families, among them ERNIE 4.5, EXAONE 4, OLMo 2 and 3, SmolLM 3, Gemma 2 and 3, and long contexts of Phi 3, Llama 3 and Qwen 3 with context scaling. If one of these gave you odd answers, try it again.
-- Missing or cut-off weight files are an error that names them.
-- DoRA, VeRA, LoHa, LoKr and IA3 adapters work beside LoRA, on Hugging Face and GGUF models.
+- Many more model families run: a model without a hand-written definition is traced from its own code. Of the 158 text model families in the transformers library, 142 give matching results on the processor and with CUDA. This needs a Hugging Face model folder; GGUF files of such families are still refused.
+- Wrong answers fixed for some of these traced models: tokens could take each other's positions.
 
-**Fixed after a full audit**
-- Sampling on the GPU could pick a very unlikely word, and settings of one request could affect another in the same batch.
-- Two images of the same size could get each other's result on the GPU.
-- A request with a broken result ends alone, with an error. Its memory is never reused for another request.
-- Tensor parallelism: when a GPU or machine fails, every other one stops with the reason instead of hanging, and `/health` reports it.
-- A queue limit (`llm serve --max-waiting`, 1024): beyond it requests get status 429 instead of waiting without end. Clients that leave free their place at once.
-- Cut-off tool calls are not run. Long chats, large downloads and unsaved changes on the page are handled.
-- C and Python bindings report a stopped engine instead of ending quietly, and start from the model's own sampling settings.
-
-**Changed: check these if you use the API**
-- Request fields the server does not support get status 400. They used to be ignored.
-- Prompts longer than the reserved context are refused with the length and the limit. `top_p` must be above 0.
-- An answer cut by the length limit has `finish_reason` `length`, also when it holds tool calls.
-- `/dashboard` is on the model server's address only. The page's own API needs the `x-llm-ui` header, and tools set to "Always allow" ask once again.
-- Several GPUs: all ranks must run this version. `LLM_TP_KEY` sets a secret they share.
+**Program and page**
+- `llm update` gets the newest release, also from the page under Models. Versions up to 2026.12.26 do not have it: run the install script once more.
+- Several chats can answer at the same time, and you can switch between them while they write.
+- "Not saved" no longer appears after deleting the newest chat.
 
 ## Install
 
@@ -53,13 +42,14 @@ Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the addre
 
 ## GPUs
 
-- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU and driver that are new enough. It contains the CUDA 12.4 libraries and needs an RTX 30 series (Ampere) or newer GPU and driver 550 or newer. The .deb, .rpm and Arch packages run on the CPU.
+- **NVIDIA on Linux:** the install script picks `llm-rs-linux-x86_64-cuda.tar.gz` when it finds an NVIDIA GPU and driver that are new enough. It contains the CUDA 12.4 libraries and needs an RTX 30 series (Ampere) or newer GPU and driver 550 or newer. The .deb, .rpm and Arch packages use Vulkan instead, which is slower.
 - **Apple Silicon:** Metal is built in.
-- **Windows:** this release runs on the CPU. For an NVIDIA GPU, build from source with `--features cuda`.
+- **AMD, Intel and others, on Linux and Windows:** Vulkan is built in. On Linux it needs Mesa's Vulkan driver, which most desktops have.
+- **NVIDIA on Windows:** Vulkan too. For CUDA, build from source with `--features cuda`.
 
 ## Good to know
 
 - The packages are not signed. Windows SmartScreen and macOS Gatekeeper ask before opening them; `SHA256SUMS` lists the checksums.
-- Each package was installed and ran a small model on its system before this release was published. That test uses the CPU, as the build machines have no NVIDIA GPU.
+- Each package was installed and ran a small model on its system before this release was published. That test uses the CPU and, on Linux, a software Vulkan driver, as the build machines have no GPU.
 - `llm pull` saves to your user data folder unless there is a `models` folder where you run it.
 - With `--api-key`, `/metrics` and the dashboard need the key too. Prometheus sends it as a bearer token. Prefer the variable `LLM_API_KEY`: a key on the command line is visible to other users of the machine.
