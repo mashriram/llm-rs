@@ -169,7 +169,7 @@ pub async fn health(Extension(state): Extension<Arc<AppState>>) -> axum::respons
     } else {
         axum::response::IntoResponse::into_response((
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "engine thread not running",
+            state.engine.failure().map_or_else(|| "engine thread not running".to_string(), str::to_string),
         ))
     }
 }

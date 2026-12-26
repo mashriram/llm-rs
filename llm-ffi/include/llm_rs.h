@@ -15,7 +15,7 @@ extern "C" {
 /** Configuration passed to create_engine(). */
 typedef struct {
     const char *model_path;     /* GGUF file or Hugging Face folder. */
-    const char *tokenizer_path; /* tokenizer.json. NULL only with use_dummy. */
+    const char *tokenizer_path; /* tokenizer.json, or a GGUF file with one inside. NULL only with use_dummy. */
     size_t block_pool_size;     /* KV cache size in blocks, e.g. 1024. */
     bool use_dummy;             /* No model: made-up tokens, to test your code.
                                    Without a tokenizer_path it takes no

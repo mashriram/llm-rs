@@ -66,5 +66,27 @@ fn a_nan_sequence_fails_alone() -> Result<()> {
     assert_eq!(errors, [2, 3]);
     assert_eq!(tokens, [0, 5, 0, 0, 5]);
     assert_eq!(s.running_tasks() + s.waiting_tasks(), 0);
+
+    // A longer prompt fills whole KV blocks. Those of a broken sequence are
+    // not offered to later requests, those of a sound one are.
+    for (first, shared) in [(POISON, false), (5, true)] {
+        let mut prompt = vec![first];
+        prompt.extend((0..300).map(|i| 10 + i % 90));
+        for seq_id in [1, 2] {
+            let before = s.prefix_cache_stats().1;
+            s.add_request(InferRequest {
+                seq_id,
+                prompt_tokens: prompt.clone(),
+                sample_params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 1, repetition_penalty: 1.0, max_new_tokens: 2, ignore_eos: true },
+                max_new_tokens: 2,
+                media: Default::default(),
+                adapters: Default::default(),
+            });
+            while s.running_tasks() + s.waiting_tasks() > 0 {
+                s.step_events()?;
+            }
+            assert_eq!(s.prefix_cache_stats().1 > before, shared && seq_id == 2, "prompt with {first}, request {seq_id}");
+        }
+    }
     Ok(())
 }
