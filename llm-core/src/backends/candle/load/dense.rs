@@ -148,9 +148,10 @@ impl CandleBackend {
 
             // Tied embedding tables double as dense matmul weights: store them
             // once in the matmul dtype (same size for F16 <-> BF16) so neither
-            // the lookup nor the LM head converts them per step.
-            if !self.device.is_cpu() {
-                let mm_dt = self.matmul_dtype;
+            // the lookup nor the LM head converts them per step. Not when all
+            // numbers are to be F32, for comparisons.
+            let mm_dt = self.matmul_dtype;
+            if !self.device.is_cpu() && std::env::var("LLM_MATMUL_DTYPE").as_deref() != Ok("f32") {
                 for name in matmul_weight_names.intersection(&embed_weight_names) {
                     if let Some(w) = weights.get(name) {
                         if w.dtype() == DType::F32 {
