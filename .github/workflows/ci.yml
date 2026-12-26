@@ -45,6 +45,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Core, kernel and scheduler tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler -j 2
+      # A fixed Python: the runner's own can be newer than the pinned torch supports.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
       - name: Families of models, native and traced, against transformers
         run: |
           python3 -m venv ir && . ir/bin/activate
@@ -68,6 +72,10 @@ jobs:
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
       - name: Fused Metal kernels vs CPU reference
         run: cargo test -p llm-kernel --features metal --lib fused_ -j 2 -- --nocapture && cargo test -p llm-kernel --features metal --lib ssm_conv -j 2 -- --nocapture
+      # A fixed Python: the runner's own can be newer than the pinned torch supports.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
       - name: Families of models, native and traced, against transformers
         run: |
           python3 -m venv ir && . ir/bin/activate
