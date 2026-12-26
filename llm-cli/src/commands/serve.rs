@@ -19,7 +19,7 @@ pub struct ServeArgs {
     #[arg(value_name = "MODEL")]
     pub model_path: String,
 
-    /// Interface address to bind to.
+    /// Address or host name of the interface to listen on.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
 
@@ -80,8 +80,11 @@ pub struct ServeArgs {
 
     /// Comma-separated `host:port` ring addresses for all `tp_size` ranks
     /// (required when `--tp-size > 1`, e.g. `127.0.0.1:29500,127.0.0.1:29501`).
+    /// Give every rank the same model and options. Between machines, set the
+    /// same secret LLM_TP_KEY on each and use a network you trust: the traffic
+    /// is not encrypted.
     #[arg(long, value_delimiter = ',')]
-    pub tp_peers: Vec<SocketAddr>,
+    pub tp_peers: Vec<String>,
 
     /// Explicit CUDA GPU ordinal to bind this rank to (defaults to `--tp-rank`).
     #[arg(long)]
@@ -119,6 +122,18 @@ fn parse_blend(spec: &str) -> anyhow::Result<(String, Vec<(String, f32)>)> {
     spec.split_once('=')
         .and_then(|(name, parts)| Some((name.to_string(), parts.split(',').map(part).collect::<Option<Vec<_>>>()?)))
         .ok_or_else(|| anyhow::anyhow!("--blend expects NAME=ADAPTER:WEIGHT,ADAPTER:WEIGHT, got {spec:?}"))
+}
+
+/// Looks up `host` and `port`; an IPv4 address goes first, so that every rank
+/// picks the same one for a name that has both kinds.
+async fn address(host: &str, port: Option<u16>) -> anyhow::Result<SocketAddr> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let found: Result<Vec<_>, _> = match port {
+        Some(p) => tokio::net::lookup_host((bare, p)).await.map(Iterator::collect),
+        None => tokio::net::lookup_host(host).await.map(Iterator::collect),
+    };
+    let found: Vec<SocketAddr> = found.map_err(|e| anyhow::anyhow!("{host:?} is not an address: {e}"))?;
+    found.iter().find(|a| a.is_ipv4()).or(found.first()).copied().ok_or_else(|| anyhow::anyhow!("{host:?} has no address"))
 }
 
 pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
@@ -164,12 +179,19 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         );
     }
 
+    // Before the model loads, which can take minutes.
+    let addr = address(&args.host, Some(args.port)).await?;
+    let mut peers = Vec::with_capacity(args.tp_peers.len());
+    for p in &args.tp_peers {
+        peers.push(address(p, None).await?);
+    }
+
     let gpu_id = args.gpu_id.unwrap_or(args.tp_rank);
     let tp_cfg = TensorParallelConfig::new(
         args.tp_size,
         args.tp_rank,
         gpu_id,
-        args.tp_peers.clone(),
+        peers,
     )?;
     let (tp_group, control) = if tp_cfg.is_distributed() {
         info!(
@@ -177,9 +199,13 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             tp_cfg.tp_rank, tp_cfg.tp_size, tp_cfg.device_id, tp_cfg.peers
         );
         let (rank, peers) = (tp_cfg.tp_rank, tp_cfg.peers.clone());
-        let (g, c) = tokio::task::spawn_blocking(move || TcpGroup::connect(rank, &peers)).await??;
+        let key = std::env::var("LLM_TP_KEY").unwrap_or_default();
+        if key.is_empty() && peers.iter().any(|p| !p.ip().is_loopback()) {
+            tracing::warn!("LLM_TP_KEY is not set: anyone who reaches the --tp-peers ports while the ranks start can join them");
+        }
+        let (g, c) = tokio::task::spawn_blocking(move || TcpGroup::connect(rank, &peers, &key)).await??;
         info!("Tensor parallel: all {} ranks connected", tp_cfg.tp_size);
-        (Some(g as Arc<dyn llm_core::tp::Collective>), c)
+        (Some(g), c)
     } else {
         (None, Control::Single)
     };
@@ -212,22 +238,21 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         args.use_vram_embeddings,
         args.mmproj_path.map(std::path::PathBuf::from),
         gpu_id,
-        tp_group,
+        tp_group.clone().map(|g| g as Arc<dyn llm_core::tp::Collective>),
     );
-    let (backend, meta) = match control {
+    let (backend, meta) = match (control, tp_group) {
         // Worker ranks serve no HTTP: they run rank 0's commands until it exits.
-        Control::Worker(ctl) => {
-            let backend = loaded.map(|(b, _)| b);
-            tokio::task::spawn_blocking(move || run_worker(backend, ctl)).await??;
+        (Control::Worker(ctl), Some(group)) => {
+            tokio::task::spawn_blocking(move || run_worker(loaded, group, ctl)).await??;
             info!("Tensor parallel: rank 0 shut the group down");
             return Ok(());
         }
-        Control::Leader(workers) => {
+        (Control::Leader(workers), Some(group)) => {
             let (b, m) = loaded?;
-            let leader = tokio::task::spawn_blocking(move || TpLeader::new(b, workers)).await??;
-            (Box::new(leader) as Box<dyn llm_core::backend::LlmBackend>, m)
+            let leader = tokio::task::spawn_blocking(move || TpLeader::new(b, &m, group, workers).map(|l| (l, m))).await??;
+            (Box::new(leader.0) as Box<dyn llm_core::backend::LlmBackend>, leader.1)
         }
-        Control::Single => loaded?,
+        _ => loaded?,
     };
     info!(
         "Weights loaded successfully. arch: {} | hidden: {} | layers: {}",
@@ -292,9 +317,6 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         },
     );
 
-    let addr = format!("{}:{}", args.host, args.port).parse::<SocketAddr>().map_err(|e| {
-        anyhow::anyhow!("invalid --host/--port combination ({}:{}): {}", args.host, args.port, e)
-    })?;
     info!("Server listening on http://{} (endpoints: /health, /ready, /metrics, /v1/models, /v1/chat/completions)", addr);
     info!("Dashboard: http://{}/dashboard", addr);
 
