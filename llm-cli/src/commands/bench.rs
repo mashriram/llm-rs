@@ -103,6 +103,7 @@ struct RequestOutcome {
 }
 
 pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     log_compiled_backend_support();
 
     args.model_path = llm_cli::models::resolve(&args.model_path)?;

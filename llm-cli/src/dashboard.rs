@@ -308,7 +308,7 @@ pub async fn frame(
 /// Shows a server's dashboard in this terminal until `q` or Ctrl-C.
 pub async fn run_terminal(url: &str, key: Option<&str>) -> anyhow::Result<()> {
     use ratatui::crossterm::event::{poll, read, Event, KeyCode, KeyModifiers};
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let client = crate::ui::client_for(url).timeout(Duration::from_secs(5)).build()?;
     let target = format!("{}/metrics", url.trim_end_matches('/'));
     let mut history = History::default();
     let mut terminal = ratatui::try_init()?;

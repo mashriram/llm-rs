@@ -15,6 +15,16 @@ fail() { echo "install: $*" >&2; exit 1; }
 main() {
 repo=https://github.com/mashriram/llm-rs/releases
 prefix=${LLM_PREFIX:-$HOME/.local}
+# The link below would point nowhere from another folder.
+case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
+# Other programs are called llm too, such as the Python one.
+link=$prefix/bin/llm
+if [ -e "$link" ] || [ -L "$link" ]; then
+  case "$(readlink "$link" || :)" in
+    */lib/llm-rs/llm) ;;
+    *) fail "$link belongs to another program. Remove that first, or choose another folder: curl ... | LLM_PREFIX=\$HOME/llm-rs sh" ;;
+  esac
+fi
 
 case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) fail "no build for $(uname -s)" ;; esac
 case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) fail "no build for $(uname -m)" ;; esac
@@ -49,7 +59,7 @@ mv "$tmp/$name" "$new"
 if [ -e "$prefix/lib/llm-rs" ]; then mv "$prefix/lib/llm-rs" "$old"; fi
 mv "$new" "$prefix/lib/llm-rs"
 rm -rf "$old"
-ln -sf "$prefix/lib/llm-rs/llm" "$prefix/bin/llm"
+ln -sf "$prefix/lib/llm-rs/llm" "$link"
 case ":$PATH:" in *":$prefix/bin:"*) ;; *) echo "Add $prefix/bin to your PATH to run llm." ;; esac
 echo "Start with: llm ui"
 }

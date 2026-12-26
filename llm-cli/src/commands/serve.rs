@@ -132,6 +132,8 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     if given_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
         anyhow::bail!("--api-key is empty; leave it out to serve without a key");
     }
+    // Or a killed page would leave the model in memory, seen by nobody.
+    llm_cli::ui::when_page_ends(|| std::process::exit(0));
     info!("Starting llm serve with args: {:?}", args);
     log_compiled_backend_support();
 

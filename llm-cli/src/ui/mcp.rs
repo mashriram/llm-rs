@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
-use super::{follow, private_file, Log};
+use super::{client_for, follow, private_file, Log};
 
 const MODERN: &str = "2026-07-28";
 /// The newest version with a session; the server may choose an older one.
@@ -33,6 +33,7 @@ const START: Duration = Duration::from_secs(300);
 const CALL: Duration = Duration::from_secs(120);
 /// Most bytes one answer of a server may take.
 const MOST: usize = 32 << 20;
+const STOPPED: &str = "the tool server has stopped; turn it on again under Tools";
 /// Most pages of a tool list, for a server whose list never ends.
 const PAGES: usize = 100;
 
@@ -53,6 +54,15 @@ pub(super) struct Entry {
     /// Settings of other programs, kept as they are.
     #[serde(flatten)]
     other: BTreeMap<String, Value>,
+}
+
+impl Entry {
+    /// What a lasting permission for its tools is bound to. Another program,
+    /// folder or address under the same name has to ask again.
+    fn identity(&self, name: &str) -> String {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(json!([name, self.command, self.args, self.url]).to_string()))
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -86,7 +96,7 @@ const CATALOGUE: &[Offer] = &[
 type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Refusal>>>>>;
 
 enum Link {
-    Program { stdin: tokio::sync::Mutex<ChildStdin>, waiting: Waiting, _child: Child },
+    Program { stdin: tokio::sync::Mutex<ChildStdin>, waiting: Waiting, ended: Arc<AtomicBool>, _child: Child },
     Web { http: reqwest::Client, entry: Entry, session: Mutex<Option<String>> },
 }
 
@@ -182,11 +192,11 @@ fn param_headers(schema: &Value) -> Result<ParamHeaders, String> {
 }
 
 impl Connection {
-    fn open(entry: &Entry, http: &reqwest::Client, log: &Log) -> Result<Self> {
+    fn open(entry: &Entry, log: &Log) -> Result<Self> {
         let new = |link| Self { link, next: AtomicU64::new(1), version: Mutex::new(MODERN.to_string()), params: Mutex::default() };
         if let Some(url) = &entry.url {
             ensure!(url.starts_with("http://") || url.starts_with("https://"), "the address must start with http:// or https://");
-            return Ok(new(Link::Web { http: http.clone(), entry: entry.clone(), session: Mutex::new(None) }));
+            return Ok(new(Link::Web { http: web_client(url)?, entry: entry.clone(), session: Mutex::new(None) }));
         }
         let command = entry.command.as_deref().context("an entry needs a \"command\" or a \"url\"")?;
         let program = find_program(command).ok_or_else(|| anyhow!(missing(command)))?;
@@ -205,11 +215,15 @@ impl Connection {
             follow(e, log.clone());
         }
         let waiting = Waiting::default();
-        let answers = waiting.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let (answers, over) = (waiting.clone(), ended.clone());
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(m) = serde_json::from_str::<Value>(&line) else { continue };
+            // As bytes: a log line in another encoding is not the end.
+            let (mut stdout, mut line) = (BufReader::new(stdout), Vec::new());
+            while matches!(stdout.read_until(b'\n', &mut line).await, Ok(1..)) {
+                let m = serde_json::from_slice::<Value>(&line);
+                line.clear();
+                let Ok(m) = m else { continue };
                 // Requests from the server have a method; nothing it may ask
                 // for was offered to it.
                 if m.get("method").is_none() {
@@ -218,9 +232,15 @@ impl Connection {
                     }
                 }
             }
+            over.store(true, Ordering::SeqCst);
             answers.lock().clear(); // whoever waits learns that it ended
         });
-        Ok(new(Link::Program { stdin: tokio::sync::Mutex::new(stdin), waiting, _child: child }))
+        Ok(new(Link::Program { stdin: tokio::sync::Mutex::new(stdin), waiting, ended, _child: child }))
+    }
+
+    /// Whether it was a program that is no longer there.
+    fn ended(&self) -> bool {
+        matches!(&self.link, Link::Program { ended, .. } if ended.load(Ordering::SeqCst))
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -245,18 +265,20 @@ impl Connection {
     /// Sends `message` and, if it has an `id`, waits for its result.
     async fn send(&self, version: &str, message: Value, id: Option<u64>) -> Result<Value> {
         match &self.link {
-            Link::Program { stdin, waiting, .. } => {
+            Link::Program { stdin, waiting, ended, .. } => {
                 let answer = id.map(|id| {
                     let (tx, rx) = oneshot::channel();
                     waiting.lock().insert(id, tx);
                     (rx, Forget(waiting.clone(), id))
                 });
+                // After it was added: later than this it is cleared.
+                ensure!(!ended.load(Ordering::SeqCst), STOPPED);
                 let mut stdin = stdin.lock().await;
-                stdin.write_all(format!("{message}\n").as_bytes()).await.context("the tool server has stopped")?;
-                stdin.flush().await.context("the tool server has stopped")?;
+                stdin.write_all(format!("{message}\n").as_bytes()).await.context(STOPPED)?;
+                stdin.flush().await.context(STOPPED)?;
                 drop(stdin);
                 let Some((answer, _forget)) = answer else { return Ok(Value::Null) };
-                answer.await.map_err(|_| anyhow!("the tool server has stopped"))?.map_err(anyhow::Error::new)
+                answer.await.map_err(|_| anyhow!(STOPPED))?.map_err(anyhow::Error::new)
             }
             Link::Web { http, entry, session } => {
                 let url = entry.url.as_deref().unwrap_or_default();
@@ -453,12 +475,12 @@ fn missing(command: &str) -> String {
 
 /// Follows a redirect only to the same server: requests carry the user's keys
 /// and arguments, and another address could be a service on this machine.
-fn web_client() -> Result<reqwest::Client> {
+fn web_client(url: &str) -> Result<reqwest::Client> {
     let same = reqwest::redirect::Policy::custom(|to| {
         let from = to.previous().first().map(reqwest::Url::origin);
         if to.previous().len() < 5 && from == Some(to.url().origin()) { to.follow() } else { to.stop() }
     });
-    Ok(reqwest::Client::builder().redirect(same).build()?)
+    Ok(client_for(url).redirect(same).build()?)
 }
 
 /// Forgets a request nobody waits for any more, as after a time limit.
@@ -491,13 +513,12 @@ struct Server {
 
 pub(super) struct Tools {
     file: PathBuf,
-    http: reqwest::Client,
     running: Mutex<BTreeMap<String, Server>>,
 }
 
 impl Tools {
-    pub(super) fn new(file: PathBuf) -> Result<Self> {
-        Ok(Self { file, http: web_client()?, running: Mutex::default() })
+    pub(super) fn new(file: PathBuf) -> Self {
+        Self { file, running: Mutex::default() }
     }
 
     fn config(&self) -> Result<Config> {
@@ -533,10 +554,10 @@ impl Tools {
 
     fn start(&self, entry: Entry) -> Server {
         let (log, state) = (Log::default(), Arc::new(Mutex::new(State::Starting)));
-        let (to, http, e, l) = (Arc::downgrade(&state), self.http.clone(), entry.clone(), log.clone());
+        let (to, e, l) = (Arc::downgrade(&state), entry.clone(), log.clone());
         tokio::spawn(async move {
             let started = async {
-                let connection = Arc::new(Connection::open(&e, &http, &l)?);
+                let connection = Arc::new(Connection::open(&e, &l)?);
                 let tools = tokio::time::timeout(START, connection.start()).await.map_err(|_| anyhow!("it did not start within {} s", START.as_secs()))??;
                 anyhow::Ok(State::Ready { connection, tools })
             };
@@ -549,7 +570,14 @@ impl Tools {
     }
 
     pub(super) fn view(&self) -> Result<Value> {
-        let config = self.config()?;
+        let config = match self.config() {
+            Ok(c) => c,
+            // With the text, so that the page can show the mistake and mend it.
+            Err(e) => {
+                let text = std::fs::read(&self.file).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+                return Ok(json!({ "servers": [], "offers": [], "file": self.file, "config": text, "error": format!("{e:#}") }));
+            }
+        };
         let running = self.running.lock();
         let servers: Vec<Value> = config
             .servers
@@ -557,12 +585,13 @@ impl Tools {
             .map(|(name, e)| {
                 let from = e.url.clone().unwrap_or_else(|| [e.command.clone().unwrap_or_default(), e.args.join(" ")].join(" "));
                 let title = CATALOGUE.iter().find(|o| o.id == name).map_or(name.as_str(), |o| o.title);
-                let mut v = json!({ "name": name, "title": title, "from": from, "on": !e.disabled, "state": "off", "tools": [] });
+                let mut v = json!({ "name": name, "title": title, "from": from, "on": !e.disabled, "state": "off", "tools": [], "allow": e.identity(name) });
                 if let Some(s) = running.get(name) {
                     v["log"] = json!(s.log.lock().iter().rev().take(8).rev().collect::<Vec<_>>());
                     match &*s.state.lock() {
                         State::Starting => v["state"] = "starting".into(),
                         State::Failed(e) => (v["state"], v["error"]) = ("failed".into(), e.clone().into()),
+                        State::Ready { connection, .. } if connection.ended() => (v["state"], v["error"]) = ("failed".into(), "it has stopped".into()),
                         State::Ready { tools, .. } => (v["state"], v["tools"]) = ("ready".into(), json!(tools)),
                     }
                 }
@@ -680,7 +709,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", post(serve))).await });
 
         let file = std::env::temp_dir().join(format!("llm_mcp_{}.json", std::process::id()));
-        let tools = Tools::new(file.clone())?;
+        let tools = Tools::new(file.clone());
         assert!(tools.replace("{\"mcpServers\": {\"a\": {}}}").is_err() && tools.replace("nonsense").is_err());
         tools.replace(&json!({ "mcpServers": { "a": { "url": url, "headers": { "x-key": "k" }, "note": 1 }, "b": { "command": "no-such-program" } } }).to_string())?;
         let a = ready(&tools, "a").await;
@@ -694,6 +723,42 @@ mod tests {
         assert!(std::fs::read_to_string(&file)?.contains("\"note\": 1"), "other settings are kept");
         tools.set("b", None)?;
         assert_eq!(tools.view()?["servers"].as_array().map(Vec::len), Some(1));
+        std::fs::write(&file, "{\"mcpServers\": {,}}")?;
+        let v = tools.view()?;
+        assert!(v["config"] == "{\"mcpServers\": {,}}" && v["error"].as_str().is_some_and(|e| e.contains("not readable")), "{v}");
+        std::fs::remove_file(&file)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_permission_is_for_one_folder() {
+        let files = |folder: &str| Entry { command: Some("npx".into()), args: vec![folder.into()], ..Entry::default() }.identity("files");
+        assert!(files("/a") == files("/a") && files("/a") != files("/b"));
+    }
+
+    /// A program that logs in another encoding, answers once and ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_stops_is_not_ready() -> Result<()> {
+        let file = std::env::temp_dir().join(format!("llm_mcp_ends_{}.json", std::process::id()));
+        let tools = Tools::new(file.clone());
+        let script = r#"printf 'gr\374n\n'
+            while read -r line; do case "$line" in
+            *server/discover*) echo '{"id":1,"error":{"code":-32601,"message":"no"}}';;
+            *initialize\"*) echo '{"id":2,"result":{}}';;
+            *tools/list*) echo '{"id":3,"result":{"tools":[{"name":"t"}]}}';;
+            *tools/call*) exit;; esac; done"#;
+        tools.replace(&json!({ "mcpServers": { "p": { "command": "sh", "args": ["-c", script] } } }).to_string())?;
+        let p = ready(&tools, "p").await;
+        assert_eq!(p["state"], "ready", "{p}");
+        for _ in 0..2 {
+            let r = tokio::time::timeout(Duration::from_secs(10), tools.call("p", "t", json!({}))).await?;
+            assert!(r.is_err_and(|e| e.to_string().contains("stopped")));
+        }
+        let p = ready(&tools, "p").await;
+        assert_eq!((&p["state"], &p["tools"]), (&json!("failed"), &json!([])), "{p}");
+        tools.set("p", Some(true))?;
+        assert_eq!(ready(&tools, "p").await["state"], "ready");
         std::fs::remove_file(&file)?;
         Ok(())
     }
@@ -723,7 +788,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let entry = Entry { url: Some(format!("http://{}/mcp", listener.local_addr()?)), ..Entry::default() };
         tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", post(serve))).await });
-        let c = Connection::open(&entry, &web_client()?, &Log::default())?;
+        let c = Connection::open(&entry, &Log::default())?;
         let tools = c.start().await?;
         assert_eq!(tools.iter().map(|t| &t["name"]).collect::<Vec<_>>(), ["ask"]);
         assert_eq!(c.call("ask", json!({ "in": { "city": "Zürich", "n": null } })).await?["content"][0]["text"], "ok");
@@ -753,7 +818,7 @@ mod tests {
             .route("/flood", post(flood))
             .route("/endless", post(endless));
         tokio::spawn(async move { axum::serve(here, app).await });
-        let open = |path: &str| Connection::open(&Entry { url: Some(format!("{base}{path}")), ..Entry::default() }, &web_client()?, &Log::default());
+        let open = |path: &str| Connection::open(&Entry { url: Some(format!("{base}{path}")), ..Entry::default() }, &Log::default());
         assert!(open("/away")?.list().await.is_err_and(|e| e.to_string().contains("another server")));
         assert_eq!(REACHED.load(Ordering::Relaxed), 0);
         assert!(open("/flood")?.list().await.is_err_and(|e| e.to_string().contains("larger than")));
