@@ -8,6 +8,7 @@
 //!   - `llm devices`         — Hardware & backend auto-detection report
 //!   - `llm bench <model>`   — Single-stream & concurrent serving benchmark
 //!   - `llm ui`              — Web page: download, load, serve, chat, metrics
+//!   - `llm update`          — Get the newest release
 //!   - `llm graph <dir>`     — Execute declarative Graph IR / HF-exported ATen IR
 
 mod commands;
@@ -68,6 +69,9 @@ enum Command {
 
     /// Detect and display this machine's hardware profile (CUDA, Metal, CPU SIMD, RAM, VRAM)
     Devices,
+
+    /// Get the newest release of llm-rs
+    Update(llm_cli::update::UpdateArgs),
 
     /// Benchmark single-stream and concurrent throughput on a real model
     Bench(commands::bench::BenchArgs),
@@ -132,6 +136,7 @@ async fn run() -> anyhow::Result<()> {
             commands::devices::execute();
             Ok(())
         }
+        Command::Update(args) => llm_cli::update::execute(args).await,
         Command::Bench(args) => commands::bench::execute(args).await,
         Command::Dashboard { url, api_key } => {
             let key = api_key.or_else(|| std::env::var("LLM_API_KEY").ok()).filter(|k| !k.is_empty());

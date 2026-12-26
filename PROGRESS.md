@@ -11,7 +11,10 @@
   780M, Qwen2.5-0.5B Q4_K_M reads a prompt at 964 tok/s against 502 on the CPU and writes at
   43 against 53 (one run each).
 - `scripts/adreno.sh` sets up Mesa's Adreno driver in Debian or Ubuntu under Termux and
-  compares GPU and CPU. Dry-run in containers only; not yet run on a phone.
+  compares GPU and CPU. On a phone with an Adreno 735 the driver finds the GPU
+  (Vulkan 1.4); llm-rs has not run on it yet, as the script started an older llm.
+- `llm update`, also on the page: runs the release's checked installer. Tried for real
+  from this build to v2026.12.26 in a folder of its own.
 - NPU, not in the program yet: the first-generation AMD NPU of a Ryzen 9 PRO 7940HS runs
   a 512x512 multiply at 590 GFLOP/s in BF16 (its CPU: 1115) and 1196 in int8, without root.
 
