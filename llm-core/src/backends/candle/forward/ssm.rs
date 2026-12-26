@@ -108,7 +108,7 @@ impl CandleBackend {
                 let q = ctx.get(q)?.squeeze(0)?; // [T, Hk, D]
                 let k = ctx.get(k)?.squeeze(0)?;
                 let v = ctx.get(v)?.squeeze(0)?; // [T, Hv, Dv]
-                let decay = ctx.get(g)?.squeeze(0)?.to_dtype(DType::F32)?.exp()?; // [T, Hv]
+                let decay = ctx.get(g)?.squeeze(0)?.to_dtype(DType::F32)?.exp()?; // [T, Hv], or [T, Hv, D]: per key channel
                 let beta = ctx.get(beta)?.squeeze(0)?;
                 let dev = q.device().clone();
                 let ((_, hv, dv), d) = (v.dims3()?, q.dim(2)?);

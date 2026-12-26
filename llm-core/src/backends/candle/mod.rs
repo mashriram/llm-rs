@@ -126,6 +126,8 @@ pub struct CandleBackend {
     /// op (KV-shared layers resolved to their source). SSM/recurrent layers
     /// have no KV and get no pool.
     kv_layers: Vec<usize>,
+    /// Masks that a traced model computes from its tokens, by layer.
+    token_masks: HashMap<usize, crate::graph::TokenMask>,
     /// Generation counter bumped whenever any paged KV pool is reallocated, so
     /// captured CUDA graphs never reference freed pool addresses.
     paged_kv_pool_gen: std::sync::atomic::AtomicU64,
@@ -308,6 +310,7 @@ impl CandleBackend {
             paged_kv_pools: Mutex::new(HashMap::new()),
             key_centers: Mutex::default(),
             kv_layers: Vec::new(),
+            token_masks: HashMap::new(),
             paged_kv_pool_gen: std::sync::atomic::AtomicU64::new(0),
             use_paged_kv: false,
             kv_probe: false,

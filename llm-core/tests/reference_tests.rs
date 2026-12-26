@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use common::reference;
 use llm_core::adapter::AdapterMix;
 use llm_core::backend::LlmBackend;
+use llm_core::types::BatchInput;
 use std::path::{Path, PathBuf};
 
 fn dirs(root: &Path) -> Result<Vec<PathBuf>> {
@@ -52,6 +53,56 @@ fn logits_match_the_reference_models() -> Result<()> {
     } else {
         Err(anyhow!("{} of {} reference models differ: {failed:?}", failed.len(), models.len()))
     }
+}
+
+/// Two sequences of different lengths in one batch, prompt and next token,
+/// get the logits that each gets alone.
+#[test]
+fn sequences_of_a_batch_do_not_mix() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference");
+    for name in ["llama_linear", "mistral_window", "deepseek_v32_traced"] {
+        let b = reference::load(&root.join(name))?;
+        let tokens = reference::expected(&root.join(name))?.tokens;
+        let block = b.kv_cache_config().block_size.max(1);
+        let texts: [(&[u32], u32); 2] = [(&tokens[..19], 0), (&tokens[5..18], 100)];
+        // Runs `n - 1` tokens of each text, then the last one.
+        let run = |which: &[usize]| -> Result<Vec<Vec<f32>>> {
+            let mut out = Vec::new();
+            for last in [false, true] {
+                let parts: Vec<&[u32]> = which.iter().map(|&i| texts[i].0).map(|t| if last { &t[t.len() - 1..] } else { &t[..t.len() - 1] }).collect();
+                let batch = BatchInput {
+                    seq_ids: which.iter().map(|&i| i as _).collect(),
+                    token_ids: parts.concat(),
+                    cu_seqlens: parts.iter().scan(0, |n, p| { *n += p.len() as u32; Some(*n) }).fold(vec![0], |mut v, n| { v.push(n); v }),
+                    block_tables: which.iter().map(|&i| (0..texts[i].0.len().div_ceil(block) as u32).map(|x| x + texts[i].1).collect()).collect(),
+                    is_prefill: vec![!last; which.len()],
+                    media: vec![],
+                    need_logits: vec![true; which.len()],
+                    sampling: vec![],
+                    penalty_tokens: vec![],
+                    adapters: vec![],
+                };
+                out.extend(b.forward_pass(&batch)?.logits.context("no logits")?);
+            }
+            which.iter().for_each(|&i| b.clear_sequence(i as _));
+            Ok(out)
+        };
+        let (both, one, two) = (run(&[0, 1])?, run(&[0])?, run(&[1])?);
+        let alone = [&one[0], &two[0], &one[1], &two[1]];
+        let far = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let mut worst = 0f32;
+        for (x, y) in both.iter().zip(alone) {
+            let d = far(x, y) / y.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
+            println!("{name}: {d:.2e}");
+            worst = worst.max(d);
+        }
+        if !(worst <= reference::tolerance()) {
+            bail!("{name}: {worst:.2e}");
+        }
+        // Different texts, or this shows nothing.
+        assert!(far(&one[1], &two[1]) > 0.1, "{name}");
+    }
+    Ok(())
 }
 
 /// Every PEFT method, and a llama.cpp LoRA file, gives transformers' logits on

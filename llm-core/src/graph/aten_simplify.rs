@@ -176,7 +176,7 @@ mod tests {
 
     fn attention() -> Operator {
         let n = || "x".to_string();
-        Operator::PagedAttention { q: n(), k: n(), v: n(), output: "a".into(), layer_idx: 0, n_heads: 0, n_kv_heads: 0, head_dim: 0 }
+        Operator::PagedAttention { q: n(), k: n(), v: n(), mask_inputs: vec![], output: "a".into(), layer_idx: 0, n_heads: 0, n_kv_heads: 0, head_dim: 0 }
     }
 
     #[test]

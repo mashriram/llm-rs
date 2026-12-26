@@ -50,6 +50,10 @@ pub enum Operator {
         n_heads: usize,
         n_kv_heads: usize,
         head_dim: usize,
+        /// What its [`crate::graph::TokenMask`] starts from: the values of the
+        /// queries, then those of the keys.
+        #[serde(default)]
+        mask_inputs: Vec<String>,
     },
     Activation {
         input: String,
@@ -380,9 +384,12 @@ impl Operator {
             | Operator::Exp { input, .. } => vec![input.clone()],
             Operator::Rope { q, k, .. } | Operator::RopeSkip { q, k, .. } => vec![q.clone(), k.clone()],
             Operator::RopeQ { q, .. } => vec![q.clone()],
-            Operator::PagedAttention { q, k, v, layer_idx, .. } => vec![
-                q.clone(), k.clone(), v.clone(), format!("layer_{}_q_gate", layer_idx),
-            ],
+            Operator::PagedAttention { q, k, v, layer_idx, mask_inputs, .. } => [q, k, v]
+                .into_iter()
+                .chain(mask_inputs)
+                .cloned()
+                .chain([format!("layer_{layer_idx}_q_gate")])
+                .collect(),
             Operator::ScaledDotProductAttention { q, k, v, .. } => vec![q.clone(), k.clone(), v.clone()],
             Operator::Mul { lhs, rhs, .. }
             | Operator::Add { lhs, rhs, .. }

@@ -9,6 +9,7 @@
 
 mod kv_store;
 mod reference;
+mod token_mask;
 
 use super::super::*;
 use super::step::{RangeState, Step};
@@ -47,8 +48,8 @@ impl CandleBackend {
     ) -> Result<()> {
         let Step { meta, .. } = *st;
         match op {
-            Operator::PagedAttention { q, k, v, output, layer_idx, n_heads: _, n_kv_heads: _, head_dim: _ } => {
-                let att_out = self.paged_attention(st, ctx, q, k, v, *layer_idx)?;
+            Operator::PagedAttention { q, k, v, output, layer_idx, n_heads: _, n_kv_heads: _, head_dim: _, mask_inputs } => {
+                let att_out = self.paged_attention(st, ctx, [q, k, v], *layer_idx, mask_inputs)?;
                 ctx.insert(output.clone(), att_out);
             }
             Operator::ExtractQGate { input, output_q, output_gate, layer_idx } => {
@@ -78,10 +79,9 @@ impl CandleBackend {
         &self,
         st: &Step<'_>,
         ctx: &ExecContext,
-        q: &str,
-        k: &str,
-        v: &str,
+        [q, k, v]: [&str; 3],
         layer_idx: usize,
+        mask_inputs: &[String],
     ) -> Result<Tensor> {
         let Step { batch, meta, paged_step, kv_cache, .. } = *st;
         let q_t = ctx.get(q)?;
@@ -168,6 +168,10 @@ impl CandleBackend {
                 self.write_kv_blocks(&mut gpu_cache, &la, batch, kv_cache, k4, v4, &dev)?;
             }
             let per_seq_hist = self.fetch_histories(&gpu_cache, &la, batch, kv_cache, new_kv)?;
+            let token_masks = match self.token_masks.get(&layer_idx) {
+                Some(mask) => Some(self.token_masks_of_step(st, ctx, &mut gpu_cache, &la, mask, mask_inputs, &dev)?),
+                None => None,
+            };
             drop(gpu_cache);
 
             // Fused, batched attention over the cached histories (see
@@ -182,8 +186,8 @@ impl CandleBackend {
                 softmax_scale: la.softmax_scale,
                 window_len: la.window_len,
             };
-            if la.softcap.is_some() || !la.sinks.is_empty() || !la.slopes.is_empty() || la.chunk.is_some() {
-                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
+            if token_masks.is_some() || la.softcap.is_some() || !la.sinks.is_empty() || !la.slopes.is_empty() || la.chunk.is_some() {
+                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, token_masks.as_deref(), &dev)?
             } else if let Some(flash_out) = flash_paged::try_run(self.kv_config.dtype, &dev, &flash_args)? {
                 flash_out.reshape((seq_len, n_heads * head_dim))?
             } else if dev.is_cpu() {
@@ -191,7 +195,7 @@ impl CandleBackend {
                     &q_4d, &batch.cu_seqlens, &per_seq_hist, la.softmax_scale, la.window_len,
                 )?
             } else {
-                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, &dev)?
+                self.reference_attention(&la, meta, batch, &q_4d, &per_seq_hist, token_masks.as_deref(), &dev)?
             }
         };
 

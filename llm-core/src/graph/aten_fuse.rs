@@ -54,6 +54,8 @@ pub struct FuseStats {
     pub ssm_primitives_fused: usize,
     /// What each `PagedAttention` has to compute, in the order of `layer_idx`.
     pub attention: Vec<TracedAttention>,
+    /// By layer, the masks that are computed from the tokens.
+    pub token_masks: HashMap<usize, crate::graph::TokenMask>,
 }
 
 pub(super) fn aten_op(target: &str, args: Vec<AtenArg>, output: String) -> Operator {
@@ -475,8 +477,8 @@ fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_d
         Some(AtenArg::Floats(s)) => Ok(s.iter().map(|&x| x as f32).collect()),
         Some(other) => Err(anyhow!("traced attention: {name} = {other:?}")),
     };
-    const KNOWN: [&str; 12] =
-        ["is_causal", "head_dim", "kv_heads", "window", "scale", "softcap", "sinks", "slopes", "chunk", "attn_mask", "dropout_p", "enable_gqa"];
+    const KNOWN: [&str; 15] =
+        ["is_causal", "head_dim", "kv_heads", "window", "scale", "softcap", "sinks", "slopes", "chunk", "attn_mask", "dropout_p", "enable_gqa", "token_mask", "mask_queries", "mask_keys"];
     if let Some(name) = kwargs.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         bail!("traced attention: this version does not know its option {name}");
     }
@@ -497,6 +499,7 @@ fn traced_attention(args: &[AtenArg], kwargs: &BTreeMap<String, AtenArg>, head_d
         },
         sinks: per_head("sinks")?,
         slopes: per_head("slopes")?,
+        token_mask: kwargs.contains_key("token_mask"),
     })
 }
 
@@ -921,6 +924,21 @@ fn fuse_causal_lm_with_head_dim(
                         (k_raw, v_raw)
                     };
                     stats.attention.push(traced);
+                    let mut mask_inputs = Vec::new();
+                    if let Some(AtenArg::Str(name)) = kwargs.get("token_mask") {
+                        let mask = ir.token_mask(name)?;
+                        for (side, axes) in [("mask_queries", &mask.query_axes), ("mask_keys", &mask.key_axes)] {
+                            let given = match kwargs.get(side) {
+                                Some(AtenArg::Acts(v)) => v.iter().filter_map(|a| if let AtenArg::Act(n) = a { Some(n.clone()) } else { None }).collect(),
+                                _ => Vec::new(),
+                            };
+                            if given.len() != axes.len() {
+                                bail!("traced attention {layer_idx}: {} values for {} {side}", given.len(), axes.len());
+                            }
+                            mask_inputs.extend(given);
+                        }
+                        stats.token_masks.insert(layer_idx, mask);
+                    }
 
                     let pfx = format!("__fused_pa_l{layer_idx}_{idx}");
                     let q_bsd = format!("{pfx}_q_bsd");
@@ -975,6 +993,7 @@ fn fuse_causal_lm_with_head_dim(
                         n_heads: 0,
                         n_kv_heads: 0,
                         head_dim: 0,
+                        mask_inputs,
                     });
 
                     // [1, S, H*D] -> [1, S, H, D] -> [1, H, S, D]
@@ -1180,7 +1199,7 @@ mod tests {
         assert_eq!(stats.embed_fused, 1);
         assert_eq!(stats.sdpa_fused, 1);
         // What the exporter says wins over the config's head size.
-        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4], slopes: vec![0.5; 4], chunk: Some(6) }]);
+        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5), softcap: Some(30.0), sinks: vec![0.25; 4], slopes: vec![0.5; 4], chunk: Some(6), token_mask: false }]);
         assert_eq!(stats.matmul_fused, 1);
         // Causal mask op and repeat_kv ops and permute(lm_head) must be eliminated!
         assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.arange.start_step")));
@@ -1393,10 +1412,11 @@ pub(super) fn rename_inputs(op: &mut Operator, map: &HashMap<String, String>) ->
         | Operator::Activation { input, .. }
         | Operator::LayerNorm { input, .. } => r(input, map),
         Operator::Embed { input_ids, .. } => r(input_ids, map),
-        Operator::PagedAttention { q, k, v, .. } => {
+        Operator::PagedAttention { q, k, v, mask_inputs, .. } => {
             r(q, map);
             r(k, map);
             r(v, map);
+            mask_inputs.iter_mut().for_each(|n| r(n, map));
         }
         Operator::Rope { q, k, .. } | Operator::RopeSkip { q, k, .. } => {
             r(q, map);

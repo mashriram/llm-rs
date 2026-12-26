@@ -401,6 +401,7 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                 n_heads: meta.n_heads,
                 n_kv_heads: meta.n_kv_heads,
                 head_dim: meta.head_dim,
+                mask_inputs: Vec::new(),
             });
 
             // Attention Output projection

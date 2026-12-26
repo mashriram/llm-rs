@@ -30,6 +30,26 @@ pub struct IrCheck {
     pub half_drift: Option<f32>,
 }
 
+/// Stands for the number of keys in the ops of a [`TokenMask`], where
+/// `SYM_SEQ_LEN` is the number of queries.
+pub const SYM_KEY_LEN: i64 = -1000002;
+
+/// An attention mask (or bias) that a model computes from its tokens, as
+/// sparse attention does that picks keys by their content. It runs for the
+/// queries of a step and all keys so far, whose inputs are kept like K and V.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TokenMask {
+    pub ops: Vec<crate::graph::ops::Operator>,
+    /// The value that `ops` leave the mask in, `[..., queries, keys]`.
+    pub output: String,
+    /// `true` where a key is seen; otherwise a number to add to the scores.
+    #[serde(rename = "bool")]
+    pub is_bool: bool,
+    /// The dimension of each query input, and of each key input, that counts tokens.
+    pub query_axes: Vec<usize>,
+    pub key_axes: Vec<usize>,
+}
+
 /// How exactly the engine computes a graph it checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision {
@@ -113,6 +133,12 @@ impl GraphIr {
             anyhow!("{GRAPH_IR_FILENAME} was traced by an older version and has no sizes of the model; delete it to have it traced again")
         })?;
         crate::model::config::parse_traced(sizes, &dir.join("config.json"))
+    }
+
+    /// The masks that attentions name in their `token_mask`.
+    pub fn token_mask(&self, name: &str) -> Result<TokenMask> {
+        let v = self.meta.get("token_masks").and_then(|m| m.get(name)).ok_or_else(|| anyhow!("{GRAPH_IR_FILENAME} has no mask {name}"))?;
+        serde_json::from_value(v.clone()).with_context(|| format!("bad mask {name} in {GRAPH_IR_FILENAME}"))
     }
 
     /// The exporter's reference logits; files of older exporters have none.

@@ -156,8 +156,8 @@ impl Compiler<'_> {
                     return Err(anyhow!("per-layer-embedding attention (normalized values)"));
                 }
                 let traced = meta.traced_attention.get(l);
-                if traced.is_some_and(|a| !a.sinks.is_empty() || !a.slopes.is_empty() || a.chunk.is_some()) {
-                    return Err(anyhow!("attention scores with sinks, slopes or chunks"));
+                if traced.is_some_and(|a| !a.sinks.is_empty() || !a.slopes.is_empty() || a.chunk.is_some() || a.token_mask) {
+                    return Err(anyhow!("attention scores with sinks, slopes, chunks or a mask computed from the tokens"));
                 }
                 let (q, k, v) = (self.get(q)?, self.get(k)?, self.get(v)?);
                 let head_dim = meta.get_head_dim(l);

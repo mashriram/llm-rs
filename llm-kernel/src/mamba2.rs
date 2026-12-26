@@ -301,7 +301,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn cpu_step(pool: &Tensor, seqs: crate::ssm_conv::Seqs<'_>, x: &Tensor, b: &Tensor, c: &Tensor, dt: &Tensor, decay: &Tensor, skip: &Tensor) -> Result<Tensor> {
     let a = x.broadcast_mul(&dt.unsqueeze(2)?)?;
-    let y = cpu_recurrence::recurrence(pool, seqs, &Recurrence { a: &a, b, decay, correct: None, read: Read::Cols(c) })?;
+    let y = cpu_recurrence::recurrence(pool, seqs, &Recurrence { a: &a, b, decay, decay_by_row: false, correct: None, read: Read::Cols(c) })?;
     Ok((y + x.broadcast_mul(&skip.reshape((1, skip.elem_count(), 1))?)?)?)
 }
 

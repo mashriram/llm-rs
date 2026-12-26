@@ -270,6 +270,9 @@ pub struct TracedAttention {
     /// Tokens see only those since the last multiple of it.
     #[serde(default)]
     pub chunk: Option<usize>,
+    /// Its mask is computed from the tokens, see [`crate::graph::TokenMask`].
+    #[serde(default)]
+    pub token_mask: bool,
 }
 
 impl ModelMeta {
@@ -297,7 +300,7 @@ impl ModelMeta {
     /// An attention that is more than a softmax of scaled scores, which only
     /// the formulation in tensor operations computes.
     pub fn has_special_scores(&self) -> bool {
-        self.traced_attention.iter().any(|a| a.softcap.is_some() || !a.sinks.is_empty() || !a.slopes.is_empty() || a.chunk.is_some())
+        self.traced_attention.iter().any(|a| a.softcap.is_some() || !a.sinks.is_empty() || !a.slopes.is_empty() || a.chunk.is_some() || a.token_mask)
     }
 
     pub fn is_kv_shared(&self, l_idx: usize) -> bool {

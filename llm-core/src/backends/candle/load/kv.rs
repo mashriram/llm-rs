@@ -33,7 +33,8 @@ impl CandleBackend {
         }
         let allowed: Vec<KvDtype> = [KvDtype::F16, KvDtype::Q8, KvDtype::Q4]
             .into_iter()
-            .filter(|&d| d == KvDtype::F16 || (half_ok && flash_paged::paged_eligible(d, &self.device, head_dims.iter().copied())))
+            // What token masks keep beside K and V is stored as it is.
+            .filter(|&d| d == KvDtype::F16 || (self.token_masks.is_empty() && half_ok && flash_paged::paged_eligible(d, &self.device, head_dims.iter().copied())))
             .collect();
         let auto = auto_kv_dtype(&self.device, meta, &kv_layers, self.device_share, &allowed);
         let chosen = match std::env::var("LLM_KV_DTYPE").as_deref() {
@@ -45,6 +46,9 @@ impl CandleBackend {
         };
         let tp = self.tp.as_deref();
         let kv_dtype = agreed_dtype(tp, chosen, auto)?;
+        if !self.token_masks.is_empty() && kv_dtype != KvDtype::F16 {
+            anyhow::bail!("this model picks what its tokens attend to by content, which needs an uncompressed KV cache: use the f16 format");
+        }
         // Pages and the block store cut the context into blocks of different
         // sizes, and rank 0 hands out the blocks for all.
         let pages = half_ok && !self.has_special_scores(meta);
