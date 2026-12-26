@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Which Hugging Face decoders run through a traced graph, and do they compute
-what transformers does? Run it before a release.
+"""Which Hugging Face decoders run, and do they compute what transformers does?
+Run it before a release.
 
 For every decoder family transformers knows: build a tiny model with random
-weights, trace it (`export_aten_ir.py`), run it with `llm run` on the CPU, and
-compare logits and the greedy continuation with
-transformers' own plain ("eager") formulation.
+weights, run it with `llm run` as a user would (the native graph where there
+is one, else a graph traced with `export_aten_ir.py`), and compare logits and
+the greedy continuation with transformers' own plain ("eager") formulation.
 
     python scripts/aten_coverage.py --llm target/release/llm --tokenizer tokenizer.json --out /tmp/coverage
 
-ends with a table of: ok, wrong, refused (by the exporter or the engine, with
-the reason), untested (transformers itself cannot build or run the tiny one).
-`wrong` must be empty. Needs torch, transformers and safetensors.
+ends with a table (also in results.json) of: ok, wrong, refused (by the exporter
+or the engine, with the reason), untested (transformers itself cannot build or
+run the tiny one). `wrong` must be empty. `--device cuda` runs in F32, so that
+rounding is not taken for wrong math; `--device vulkan` computes in F16, has a
+wider limit, and notes whether the whole step ran on the device, single
+operations did, or weights stayed on the CPU. `--traced` skips native graphs.
+On disk there is one tiny model per worker at a time.
+Needs torch, transformers and safetensors.
 """
 import argparse
 import contextlib
@@ -29,24 +34,33 @@ import warnings
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+DEVICES = {
+    "cpu": {"LLM_FORCE_CPU": "1"},
+    "cuda": {"LLM_FORCE_CUDA": "1", "LLM_ACT_DTYPE": "f32", "LLM_MATMUL_DTYPE": "f32"},
+    "vulkan": {"LLM_FORCE_VULKAN": "1"},
+}
+# What the engine says of how it uses a Vulkan device, the slowest first.
+VULKAN_PATHS = {"stay on the CPU": "partly CPU", "per-op execution": "per op", "whole-step device execution": "whole step"}
 LAYERS = 4
 # Encoders and encoder-decoders that transformers also lists as decoders.
 NOT_DECODERS = set("""bart bert bert-generation big_bird bigbird_pegasus blenderbot blenderbot-small camembert data2vec-text
 electra ernie git marian mbart megatron-bert mvp musicgen musicgen_melody pegasus plbart prophetnet rembert roberta
 roberta-prelayernorm roc_bert roformer trocr whisper xlm xlm-roberta xlm-roberta-xl xlnet xmod reformer moshi mllama
 gemma4_assistant gemma4_unified_assistant""".split())
+# Rows of weights are a multiple of 32 wide: others stay on the CPU with Vulkan.
 SIZES = dict(
-    vocab_size=49152, hidden_size=64, n_embd=64, d_model=64, word_embed_proj_dim=64, embedding_size=64, attention_hidden_size=64, lru_width=64,
+    vocab_size=49152, unpadded_vocab_size=49152, hidden_size=64, n_embd=64, d_model=64, word_embed_proj_dim=64, embedding_size=64, attention_hidden_size=64, lru_width=64,
     num_hidden_layers=LAYERS, n_layer=LAYERS, n_layers=LAYERS, num_layers=LAYERS,
     num_attention_heads=4, n_head=4, n_heads=4, num_heads=4, num_key_value_heads=2, num_kv_heads=2, head_dim=16, rotary_dim=8,
     intermediate_size=128, n_inner=128, ffn_dim=128, ffn_hidden_size=128, d_ff=128,
     moe_intermediate_size=64, shared_expert_intermediate_size=64, num_experts=4, num_local_experts=4, n_routed_experts=4, moe_num_experts=4,
     num_experts_per_tok=2, n_shared_experts=1, first_k_dense_replace=1, n_group=1, topk_group=1,
-    q_lora_rank=16, kv_lora_rank=16, qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=16,
+    q_lora_rank=32, kv_lora_rank=32, qk_rope_head_dim=8, qk_nope_head_dim=8, v_head_dim=24,
+    index_topk=8, index_head_dim=16, index_n_heads=4,
     linear_num_key_value_heads=2, linear_num_attention_heads=4,
-    mamba_n_heads=4, mamba_d_head=32, mamba_d_state=16, mamba_d_ssm=128, mamba_expand=2, state_size=16, time_step_rank=8,
-    hidden_size_per_layer_input=16, vocab_size_per_layer_input=49152,
-    max_position_embeddings=512, n_positions=512, n_ctx=512, max_seq_len=512, sliding_window=8,
+    mamba_n_heads=4, mamba_d_head=32, mamba_d_state=16, mamba_d_ssm=128, mamba_expand=2, state_size=16, time_step_rank=32,
+    hidden_size_per_layer_input=32, vocab_size_per_layer_input=49152,
+    max_position_embeddings=512, n_positions=512, n_ctx=512, max_seq_len=512, sliding_window=8, attention_chunk_size=8,
     pad_token_id=2, bos_token_id=1, eos_token_id=2,
 )
 # Tried in turn until a model comes out: families derive sizes differently.
@@ -63,11 +77,12 @@ FAMILY = {
                  rope_parameters={"rope_type": "default", "rope_theta": 10000.0}),
     "deepseek_v2": dict(num_key_value_heads=4, head_dim=8, num_experts_per_tok=2, n_group=1, topk_group=1),
     "dots1": dict(n_routed_experts=4, n_shared_experts=1, num_experts_per_tok=2),
+    "dots3_note_text": dict(num_attention_heads=4, num_key_value_heads=4),
     "gemma3n_text": dict(num_kv_shared_layers=0),
     "lfm2_moe": dict(layer_types=HYBRID),
     "longcat_flash": dict(num_key_value_heads=4, head_dim=8, moe_topk=2, zero_expert_num=2, expert_ffn_hidden_size=64),
     "qwen4_exp_text": dict(ngram_vocab_size_base=1000, split_ngram_parts=4, linear_key_head_dim=16, linear_value_head_dim=16,
-                      linear_num_key_heads=4, linear_num_value_heads=4, hc_lowrank=16,
+                      linear_num_key_heads=4, linear_num_value_heads=4, hc_lowrank=32,
                       indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=8, indexer_compress_ratio=4),
     "zamba": dict(attention_hidden_size=128, attention_head_dim=32, num_key_value_heads=4),
     "zamba2": dict(attention_hidden_size=128, attention_head_dim=32, num_key_value_heads=4),
@@ -126,8 +141,14 @@ def small_config(kind, variant):
     sizes.update(FAMILY.get(text.model_type, {}))
     if text is default:
         return AutoConfig.for_model(kind, **sizes)
-    name = next(k for k, v in vars(default).items() if v is text)
-    return AutoConfig.for_model(kind, **{name: {"model_type": text.model_type, **sizes}})
+    # Towers for other media: they are built, but not run.
+    towers = {}
+    for name, c in vars(default).items():
+        if hasattr(c, "model_type"):
+            depth = {k: 1 for k in ("depth", "num_hidden_layers", "num_layers", "encoder_layers", "num_blocks") if type(attribute(c, k)) is int and not attribute(c, "is_heterogeneous")}
+            width = {k: SIZES["hidden_size"] for k in ("adapter_out_dim", "out_hidden_size", "text_hidden_size") if attribute(c, k) == attribute(text, "hidden_size")}
+            towers[name] = {"model_type": c.model_type, **(sizes if c is text else {**depth, **width})}
+    return AutoConfig.for_model(kind, **towers)
 
 
 def small_model(kind):
@@ -171,15 +192,36 @@ def small_model(kind):
     raise why
 
 
-def test(kind, args):
-    import torch
+def generate(d, args, **env):
+    """Runs the model of folder `d`: (token ids of the prompt, new ids, logits
+    of the first pass or None, path on the device), or a str that says why it
+    does not run."""
     from safetensors.torch import load_file
+
+    dump = d / "acts.safetensors"
+    dump.unlink(missing_ok=True)
+    env = {**os.environ, "RAYON_NUM_THREADS": "2", "LLM_DUMP_ACTS": str(dump), "LLM_DUMP_MATCH": "logits", **DEVICES[args.device], **env}
+    cmd = [args.llm, "run", str(d), "--prompt", PROMPT, "--max-new-tokens", str(NEW_TOKENS), "--temperature", "0"]
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.seconds)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    text = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout + p.stderr)
+    (args.out / "logs" / f"{d.name}.log").write_text(text[-8000:])
+    prompt, new = (re.search(name + r" token IDs: (\[.*?\])", text) for name in ("Prompt", "Generated"))
+    if not (prompt and new) or p.returncode != 0:
+        lines = [line for line in text.splitlines() if "rror" in line or "panick" in line]
+        return " ".join(lines[-1:]).replace(str(d), d.name)[-400:] or text[-200:]
+    logits = load_file(dump).get("logits") if dump.exists() else None
+    path = next((name for said, name in VULKAN_PATHS.items() if said in text), "unknown") if args.device == "vulkan" else args.device
+    return json.loads(prompt.group(1)), json.loads(new.group(1)), logits, path
+
+
+def test(kind, args, d):
+    import torch
 
     import export_aten_ir
 
-    d = args.out / kind
-    shutil.rmtree(d, ignore_errors=True)
-    d.mkdir(parents=True)
     said = lambda e: f"{type(e).__name__}: {str(e).strip()[:300]}"
     try:
         with at_most(args.seconds):
@@ -189,40 +231,38 @@ def test(kind, args):
         return dict(result="untested", why=said(e))
     shutil.copy(args.tokenizer, d / "tokenizer.json")
 
-    log = io.StringIO()
-    try:
-        with at_most(args.seconds), contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-            export_aten_ir.export_text(d, d)
-    except (Exception, SystemExit) as e:
-        reason = [line[7:] for line in log.getvalue().splitlines() if line.startswith("error: ")]
-        return dict(result="refused", by="exporter", clear=bool(reason), why=reason[-1][:300] if reason else said(e))
+    ran, by, facts, first_text = "", "native", {}, None
+    if not args.traced:
+        ran = generate(d, args, LLM_USE_ATEN_IR="0")
+    # The engine says so of a family that its own graph does not cover, and
+    # traces it; done here, to keep the exporter's words.
+    if isinstance(ran, str):
+        why, by = ran, "traced"
+        if why and not any(said in why for said in ("is not supported", "is not implemented", "Failed to parse config.json")):
+            return dict(result="refused", by="native", clear="panick" not in why and why != "timeout", why=why)
+        log = io.StringIO()
+        try:
+            with at_most(args.seconds), contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                export_aten_ir.export_text(d, d)
+        except (Exception, SystemExit) as e:
+            reason = [line[7:] for line in log.getvalue().splitlines() if line.startswith("error: ")]
+            return dict(result="refused", by="exporter", clear=bool(reason), why=reason[-1][:300] if reason else said(e))
+        apart = re.search(r"plain formulation differ by (\S+)", log.getvalue())
+        graph = json.loads((d / "graph.ir.json").read_text())
+        attention = [o["kwargs"] for o in graph["graph"]["ops"] if "scaled_dot_product" in o.get("target", "")]
+        facts = dict(formulations_off=float(apart.group(1)) if apart else None,
+                     attention=sorted({k for a in attention for k in a} & {"window", "softcap", "sinks", "slopes", "chunk"}))
+        # The first pass is the check that the engine runs at load.
+        first_text = graph["meta"]["check"]["tokens"][:-1]
+        ran = generate(d, args)
+        if isinstance(ran, str):
+            return dict(result="refused", by="engine", clear="panick" not in ran and ran != "timeout", why=ran)
+    ids, new, got, path = ran
 
-    apart = re.search(r"plain formulation differ by (\S+)", log.getvalue())
-    graph = json.loads((d / "graph.ir.json").read_text())
-    attention = [o["kwargs"] for o in graph["graph"]["ops"] if "scaled_dot_product" in o.get("target", "")]
-    facts = dict(formulations_off=float(apart.group(1)) if apart else None,
-                 attention=sorted({k for a in attention for k in a} & {"window", "softcap", "sinks", "slopes"}))
-
-    env = dict(os.environ, LLM_FORCE_CPU="1", LLM_USE_ATEN_IR="1", RAYON_NUM_THREADS="2", LLM_DUMP_ACTS=str(d / "acts.safetensors"), LLM_DUMP_MATCH="logits")
-    cmd = [args.llm, "run", str(d), "--prompt", PROMPT, "--max-new-tokens", str(NEW_TOKENS), "--temperature", "0"]
-    try:
-        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.seconds)
-    except subprocess.TimeoutExpired:
-        return dict(result="refused", by="engine", clear=False, why="timeout")
-    text = re.sub(r"\x1b\[[0-9;]*m", "", p.stdout + p.stderr)
-    (d / "run.log").write_text(text)
-    prompt, new = (re.search(name + r" token IDs: (\[.*?\])", text) for name in ("Prompt", "Generated"))
-    if not (prompt and new) or p.returncode != 0:
-        lines = [line for line in text.splitlines() if "rror" in line or "panick" in line]
-        return dict(result="refused", by="engine", clear="panick" not in text, why=" ".join(lines[-1:])[-400:] or text[-200:])
-    ids, new = json.loads(prompt.group(1)), json.loads(new.group(1))
-
-    # Each step from the whole text, without a cache. The dump is of the first
-    # pass: the check that the engine runs at load, all but its last token.
+    # Each step from the whole text, without a cache.
     want, margins = [], []
-    check = graph["meta"]["check"]["tokens"]
     with torch.no_grad():
-        first = model(input_ids=torch.tensor([check[:-1]]), use_cache=False).logits[0, -1].float()
+        first = model(input_ids=torch.tensor([first_text or ids]), use_cache=False).logits[0, -1].float()
         for _ in range(max(len(new), 1)):
             logits = model(input_ids=torch.tensor([ids]), use_cache=False).logits[0, -1].float()
             top = logits.topk(2)
@@ -230,13 +270,14 @@ def test(kind, args):
             margins.append(float(top.values[0] - top.values[1]))
             ids.append(want[-1])
     spread = float(first.max() - first.min())
-    got = load_file(d / "acts.safetensors").get("logits") if (d / "acts.safetensors").exists() else None
-    off = float((got.reshape(-1, first.shape[0])[-1] - first).abs().max()) / spread if got is not None else float("nan")
+    off = float((got.reshape(-1, first.shape[0])[-1].float() - first).abs().max()) if got is not None else float("nan")
+    # Weights and the KV cache are F16 with Vulkan.
+    limit = 4e-3 * float(first.abs().max()) if args.device == "vulkan" else 1e-3 * spread
     same = next((i for i, (a, b) in enumerate(zip(new, want)) if a != b), len(new))
     tie = same < len(new) and margins[same] < 0.01 * spread
-    ok = off < 0.02 and len(new) > 0 and (same == len(new) or tie)
-    return dict(result="ok" if ok else "wrong", tokens=f"{same}/{len(new)}", distinct=len(set(want)), logits_off=round(off, 7), **facts,
-                **({} if ok else {"why": f"{same} of {len(new)} tokens as in transformers, logits off by {off:.1%} of their range"}))
+    ok = off < limit and len(new) > 0 and (same == len(new) or tie)
+    return dict(result="ok" if ok else "wrong", by=by, device=path, tokens=f"{same}/{len(new)}", distinct=len(set(want)), logits_off=round(off / spread, 7), **facts,
+                **({} if ok else {"why": f"{same} of {len(new)} tokens as in transformers, logits off by {off / spread:.2%} of their range"}))
 
 
 def main():
@@ -246,10 +287,14 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--seconds", type=int, default=100, help="limit for each step of one family")
+    ap.add_argument("--device", choices=list(DEVICES), default="cpu", help="a GPU gets one worker")
+    ap.add_argument("--traced", action="store_true", help="trace also the families that have a native graph")
     ap.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     ap.add_argument("kinds", nargs="*", help="model types (default: all)")
     args = ap.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "logs").mkdir(parents=True, exist_ok=True)
+    if args.device != "cpu":
+        args.workers = 1
 
     if args.worker is None:
         me = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
@@ -260,8 +305,12 @@ def main():
         (args.out / "results.json").write_text(json.dumps(sorted(rows, key=lambda r: r["kind"]), indent=1))
         for result in ("ok", "wrong", "refused", "untested"):
             of = sorted((r for r in rows if r["result"] == result), key=lambda r: r["kind"])
-            print(f"\n{result}: {len(of)}")
+            native = sum(r.get("by") == "native" for r in of)
+            print(f"\n{result}: {len(of)}" + (f" ({native} native, {len(of) - native} traced)" if result == "ok" else ""))
+            if result == "ok" and args.device == "vulkan":
+                print("  not wholly on the device: " + (", ".join(f"{r['kind']} ({r['device']})" for r in of if r["device"] != "whole step") or "none"))
             print("  " + " ".join(r["kind"] for r in of) if result == "ok" else "\n".join(f"  {r['kind']}: {r['why'][:160]}" for r in of))
+        print(f"\nat most {sum(max([r['mb'] for r in rows if r['worker'] == i] or [0]) for i in range(args.workers))} MB on disk at a time")
         return 1 if any(r["result"] == "wrong" for r in rows) else 0
 
     warnings.filterwarnings("ignore")
@@ -277,12 +326,17 @@ def main():
     with open(args.out / f"worker{args.worker}.jsonl", "w") as rows:
         for kind in kinds[args.worker :: args.workers]:
             start = time.time()
-            row = {"kind": kind, **test(kind, args), "seconds": round(time.time() - start, 1)}
+            d = args.out / f"worker{args.worker}" / kind
+            shutil.rmtree(d.parent, ignore_errors=True)
+            d.mkdir(parents=True)
+            try:
+                row = {"kind": kind, **test(kind, args, d), "seconds": round(time.time() - start, 1)}
+                row.update(worker=args.worker, mb=round(sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) / 1e6))
+            finally:
+                shutil.rmtree(d.parent, ignore_errors=True)
             rows.write(json.dumps(row) + "\n")
             rows.flush()
             print(json.dumps(row)[:360], flush=True)
-            for f in (args.out / kind).glob("*.safetensors"):
-                f.unlink()
     return 0
 
 
