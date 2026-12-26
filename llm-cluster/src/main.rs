@@ -285,7 +285,7 @@ mod tests {
         anyhow::bail!("node is not {}", if active { "active" } else { "gone" })
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_late_or_reconnected_node_stays_active() -> anyhow::Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
