@@ -62,7 +62,8 @@ exported once: `llm` runs its exporter with the `python3` on your `PATH`
 (`python` on Windows), which needs the packages `torch`, `transformers` and
 `safetensors`. The result, `graph.ir.json`, is kept next to the model, and from
 then on Python is not used. Without Python the model fails to load, with an
-error that says what is missing. `LLM_USE_ATEN_IR=1` forces the export;
+error that says what is missing. `LLM_USE_ATEN_IR=1` forces the export, `LLM_USE_ATEN_IR=0` always takes
+the native graph, even beside a `graph.ir.json`, and fails where there is none;
 `python scripts/export_aten_ir.py text|vision|audio --model DIR` does it by hand.
 Models in GGUF cannot be exported.
 

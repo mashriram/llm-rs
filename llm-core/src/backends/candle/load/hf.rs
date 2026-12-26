@@ -70,8 +70,11 @@ impl CandleBackend {
     /// The metadata of a model whose `config.json` the native graph cannot
     /// make sense of (`why`): from its traced graph, which is made if needed.
     fn meta_of_trace(&self, path: &Path, why: anyhow::Error) -> Result<ModelMeta> {
-        let never = matches!(std::env::var("LLM_USE_ATEN_IR").as_deref(), Ok("0") | Ok("false") | Ok("no"));
-        if path.is_file() || self.tp.is_some() || never || !path.join("config.json").is_file() {
+        let never = super::graph::traced_graph_choice()? == Some(false);
+        if never {
+            return Err(why.context("LLM_USE_ATEN_IR=0 allows only a native graph, and this model has none"));
+        }
+        if path.is_file() || self.tp.is_some() || !path.join("config.json").is_file() {
             return Err(why);
         }
         let ir = path.join(crate::graph::GRAPH_IR_FILENAME);
@@ -310,11 +313,8 @@ impl CandleBackend {
                     }
                     Ok(map)
                 };
-                let mut will_use_aten_ir = model_dir.join(crate::graph::GRAPH_IR_FILENAME).exists()
-                    || matches!(
-                        std::env::var("LLM_USE_ATEN_IR").as_deref(),
-                        Ok("1") | Ok("true") | Ok("yes")
-                    );
+                let mut will_use_aten_ir = super::graph::traced_graph_choice()?
+                    .unwrap_or_else(|| model_dir.join(crate::graph::GRAPH_IR_FILENAME).exists());
                 let format = if let Some((method, group)) = packed_quant {
                     Some(if method == "awq" {
                         Format::Awq { group }
@@ -341,8 +341,11 @@ impl CandleBackend {
                 if !will_use_aten_ir {
                     if let Err(e) = self.check_native(config_value.as_ref(), &mut meta, &map, format.as_ref()) {
                         // Its own code knows how it computes: trace that.
-                        let never = matches!(std::env::var("LLM_USE_ATEN_IR").as_deref(), Ok("0") | Ok("false") | Ok("no"));
-                        if path.is_file() || self.tp.is_some() || never {
+                        let never = super::graph::traced_graph_choice()? == Some(false);
+                        if never {
+                            return Err(e.context("LLM_USE_ATEN_IR=0 allows only a native graph, and this model has none"));
+                        }
+                        if path.is_file() || self.tp.is_some() {
                             return Err(e);
                         }
                         println!("  [aten-ir] {e:#}; tracing the model's own code instead");

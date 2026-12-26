@@ -24,6 +24,36 @@ pub struct IrCheck {
     pub tokens: Vec<u32>,
     pub ids: Vec<usize>,
     pub logits: Vec<f32>,
+    /// How far the traced model's own logits move when it runs in BF16, as a
+    /// part of their range. Files of older exporters do not say.
+    #[serde(default)]
+    pub half_drift: Option<f32>,
+}
+
+/// How exactly the engine computes a graph it checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precision {
+    /// Weights and activations in F32.
+    Full,
+    /// Either of them in BF16 or F16.
+    Half,
+    /// Weights or KV cache in 8 or 4 bits.
+    Quantized,
+}
+
+impl IrCheck {
+    /// Difference of the logits, as a part of their range, that is rounding
+    /// and not a wrong mask, position or scale.
+    pub fn allowed(&self, precision: Precision) -> f32 {
+        const UNKNOWN: f32 = 0.03;
+        let half = self.half_drift.filter(|d| d.is_finite()).map_or(UNKNOWN, |d| (2.0 * d).clamp(0.01, 0.08));
+        match precision {
+            Precision::Full if self.half_drift.is_some() => 0.002,
+            Precision::Full => UNKNOWN,
+            Precision::Half => half,
+            Precision::Quantized => half.max(UNKNOWN),
+        }
+    }
 }
 
 /// Versioned, self-describing computation graph sidecar.
@@ -245,5 +275,23 @@ mod tests {
             graph: g,
         };
         assert!(ir.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+
+    #[test]
+    fn rounding_is_allowed_by_what_the_model_itself_loses() {
+        let with = |half_drift| IrCheck { tokens: vec![1, 2], ids: vec![0], logits: vec![0.0], half_drift };
+        // Older files say nothing: one limit for all.
+        assert!([Precision::Full, Precision::Half, Precision::Quantized].iter().all(|&p| with(None).allowed(p) == 0.03));
+        assert_eq!(with(Some(0.0325)).allowed(Precision::Half), 0.065);
+        assert_eq!(with(Some(0.001)).allowed(Precision::Half), 0.01);
+        assert_eq!(with(Some(0.5)).allowed(Precision::Half), 0.08);
+        assert_eq!(with(Some(f32::NAN)).allowed(Precision::Half), 0.03);
+        assert_eq!(with(Some(0.001)).allowed(Precision::Quantized), 0.03);
+        assert!(with(Some(0.0325)).allowed(Precision::Full) < 0.005);
     }
 }

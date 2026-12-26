@@ -254,7 +254,10 @@ def test(kind, args, d):
                      attention=sorted({k for a in attention for k in a} & {"window", "softcap", "sinks", "slopes", "chunk"}))
         # The first pass is the check that the engine runs at load.
         first_text = graph["meta"]["check"]["tokens"][:-1]
+        facts["half_drift"] = graph["meta"]["check"].get("half_drift")
         ran = generate(d, args)
+        at_load = re.search(r"logits within (\S+)% of", (args.out / "logs" / f"{d.name}.log").read_text())
+        facts["off_at_load"] = float(at_load.group(1)) / 100 if at_load else None
         if isinstance(ran, str):
             return dict(result="refused", by="engine", clear="panick" not in ran and ran != "timeout", why=ran)
     ids, new, got, path = ran
