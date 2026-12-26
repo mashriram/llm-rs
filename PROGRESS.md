@@ -19,13 +19,17 @@
   rows, for any model, format and GPU; it was left on the CPU before. Same bits as in one
   piece in nine formats on llvmpipe, Radeon and NVIDIA. With the phone's limit set
   (`LLM_VULKAN_MAX_BINDING=134217728`), Qwen2.5-0.5B FP16 runs whole steps on Radeon and
-  NVIDIA with the same tokens and speed as without. Not yet measured on the phone.
+  NVIDIA with the same tokens and speed as without. On the phone Qwen3-0.6B BF16 now
+  reads at 142 tok/s against 77 on its CPU and writes at 9.8 against 8.9 (one run), with
+  the same answer; before the split the GPU had 61 and 2.2.
+- CI runs the Vulkan tests on ARM64 too. An emulated ARM system crashed once with
+  `double free or corruption`; three runs of that model on real ARM did not. Cause not found.
 - `llm update`, also on the page: runs the release's checked installer. Tried for real
   from this build to v2026.12.26 in a folder of its own.
 - NPU, not in the program yet: the first-generation AMD NPU of a Ryzen 9 PRO 7940HS runs
   a 512x512 multiply at 590 GFLOP/s in BF16 (its CPU: 1115) and 1196 in int8, without root.
 
-Next: the phone's speed with the split weights, then OpenVINO.
+Next: OpenVINO. Open: Vulkan in the ARM Linux release; a 4-bit model on the phone.
 
 ## Traced models: coverage and speed, 2026-12-26
 
