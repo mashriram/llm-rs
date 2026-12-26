@@ -36,6 +36,8 @@ pub struct Model {
     /// Whether files for reading images are there: a projector next to a GGUF
     /// file, or a vision part in the `config.json`.
     pub images: bool,
+    /// Files of a split model that are not there.
+    pub missing: usize,
 }
 
 fn name_of(path: &Path) -> String {
@@ -52,13 +54,13 @@ pub fn is_gguf(name: &str) -> bool {
     name.ends_with(".gguf") && !name.contains("mmproj")
 }
 
-/// The name in front of `-00001-of-00003.gguf`, if `name` is one piece of a
-/// model that was cut up. Those cannot be loaded.
-pub fn piece_of(name: &str) -> Option<&str> {
-    let (front, count) = name.strip_suffix(".gguf")?.rsplit_once("-of-")?;
-    let (front, number) = front.rsplit_once('-')?;
-    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(count) && digits(number)).then_some(front)
+/// The files of a split model are one model: its name, and `Some((number,
+/// count))` for a file of one.
+pub fn whole_of(name: &str) -> (String, Option<(usize, usize)>) {
+    match llm_core::loader::gguf_map::split_name(name) {
+        Some((front, number, count)) => (format!("{front}.gguf"), Some((number, count))),
+        None => (name.to_string(), None),
+    }
 }
 
 /// Names the repository a folder was downloaded from: another owner's may have
@@ -75,6 +77,8 @@ fn being_written(part: &Path) -> bool {
 fn models_in(dir: &Path, depth: usize, out: &mut Vec<Model>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let (mut weights, mut has_config) = (0u64, false);
+    // Split models by name and number of files.
+    let mut split: std::collections::BTreeMap<(String, usize), Vec<(PathBuf, u64)>> = Default::default();
     for path in entries.flatten().map(|e| e.path()) {
         let name = name_of(&path);
         if path.is_dir() {
@@ -84,19 +88,28 @@ fn models_in(dir: &Path, depth: usize, out: &mut Vec<Model>) {
             continue;
         }
         let bytes = path.metadata().map_or(0, |m| m.len());
-        if is_gguf(&name) {
+        if let (true, (whole, Some((_, count)))) = (is_gguf(&name), whole_of(&name)) {
+            split.entry((whole, count)).or_default().push((path, bytes));
+        } else if is_gguf(&name) {
             let images = llm_core::backends::candle::find_mmproj_path(&path).is_some();
-            out.push(Model { name, path, format: "GGUF", bytes, images });
+            out.push(Model { name, path, format: "GGUF", bytes, images, missing: 0 });
         } else if is_weights(&name) {
             weights += bytes;
         } else if name == "config.json" {
             has_config = true;
         }
     }
+    for ((name, count), mut files) in split {
+        files.sort();
+        let (bytes, missing) = (files.iter().map(|f| f.1).sum(), count.saturating_sub(files.len()));
+        let path = files.swap_remove(0).0;
+        let images = llm_core::backends::candle::find_mmproj_path(&path).is_some();
+        out.push(Model { name, path, format: "GGUF", bytes, images, missing });
+    }
     if has_config && weights > 0 {
         let config = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
         let images = config.contains("\"vision_config\"");
-        out.push(Model { name: name_of(dir), path: dir.to_path_buf(), format: "safetensors", bytes: weights, images });
+        out.push(Model { name: name_of(dir), path: dir.to_path_buf(), format: "safetensors", bytes: weights, images, missing: 0 });
     }
 }
 
@@ -138,14 +151,17 @@ pub fn resolve(given: &str) -> Result<String> {
     let path = Path::new(given);
     if path.is_dir() {
         let files: Vec<_> = std::fs::read_dir(path)?.flatten().map(|e| e.path()).collect();
-        let mut ggufs: Vec<_> = files.iter().filter(|p| is_gguf(&name_of(p))).map(|p| p.display().to_string()).collect();
+        let mut ggufs: Vec<_> = files.iter().filter(|p| is_gguf(&name_of(p))).collect();
+        ggufs.sort();
+        // Any file of a split model stands for all.
+        ggufs.dedup_by_key(|p| whole_of(&name_of(p)).0);
+        let mut ggufs: Vec<_> = ggufs.iter().map(|p| p.display().to_string()).collect();
         if ggufs.is_empty() || files.iter().any(|p| is_weights(&name_of(p))) {
             return Ok(given.to_string());
         }
         if ggufs.len() == 1 {
             return Ok(ggufs.remove(0));
         }
-        ggufs.sort();
         bail!("{given} holds several models; give one of them: {}", ggufs.join(", "));
     }
     if path.exists() {
@@ -211,9 +227,12 @@ pub fn remove(dirs: &[PathBuf], model: &Model) -> Result<u64> {
         return Ok(0);
     }
     let files: Vec<PathBuf> = std::fs::read_dir(folder)?.flatten().map(|e| e.path()).filter(|p| !p.is_dir()).collect();
-    let mine = |p: &Path| if gguf { p == model.path } else { is_weights(&name_of(p)) };
-    let busy = files.iter().any(|p| name_of(p).ends_with(".part") && being_written(p));
-    ensure!(gguf || !busy, "{} is still being downloaded; cancel that first", model.name);
+    let (whole, part) = whole_of(&name_of(&model.path));
+    let of_split = |name: &str| part.is_some() && whole_of(name).0 == whole && whole_of(name).1.map(|p| p.1) == part.map(|p| p.1);
+    let mine = |p: &Path| if gguf { p == model.path || of_split(&name_of(p)) } else { is_weights(&name_of(p)) };
+    let running: Vec<_> = files.iter().filter(|p| being_written(p)).filter_map(|p| Some(name_of(p).strip_suffix(".part")?.to_string())).collect();
+    let busy = !running.is_empty();
+    ensure!(!(if gguf { running.iter().any(|n| of_split(n)) } else { busy }), "{} is still being downloaded; cancel that first", model.name);
     // Files of the top folder belong to every model in it, and those next to a
     // running download to the model that is coming.
     let last = !top && !busy && !files.iter().any(|p| !mine(p) && (is_gguf(&name_of(p)) || is_weights(&name_of(p))));
@@ -293,9 +312,9 @@ mod tests {
 
     #[test]
     fn pieces_are_told_from_whole_files() {
-        assert_eq!(piece_of("x-q8_0-00001-of-00003.gguf"), Some("x-q8_0"));
-        for whole in ["x-Q4_K_M.gguf", "one-of-two.gguf", "x-1-of-3.gguf", "model-00001-of-00002.safetensors"] {
-            assert_eq!(piece_of(whole), None, "{whole}");
+        assert_eq!(whole_of("d/x-q8_0-00001-of-00003.gguf"), ("d/x-q8_0.gguf".to_string(), Some((1, 3))));
+        for whole in ["x-Q4_K_M.gguf", "one-of-two.gguf", "x-1-of-3.gguf", "x-00004-of-00003.gguf", "model-00001-of-00002.safetensors"] {
+            assert_eq!(whole_of(whole), (whole.to_string(), None), "{whole}");
         }
     }
 
@@ -322,6 +341,25 @@ mod tests {
         assert_eq!(get(&a.to_string_lossy())?, (a.clone(), 1.0));
         assert_eq!(get(&format!("{}=-0.5", b.display()))?, (b.clone(), -0.5));
         assert!(get("french").is_err());
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_model_is_one_model() -> Result<()> {
+        let files = ["m/x-Q8-00002-of-00003.gguf", "m/x-Q8-00001-of-00003.gguf", "m/x-Q8-00003-of-00003.gguf", "m/x-Q8.gguf.part", "m/tokenizer.json", "two/y-00002-of-00002.gguf", "two/z.gguf"];
+        let d = at("split", &files)?;
+        let dirs = [d.clone()];
+        let got: Vec<_> = list(&dirs).into_iter().map(|m| (m.name, m.bytes, m.missing)).collect();
+        assert_eq!(got, [("x-Q8.gguf".to_string(), 15, 0), ("y.gguf".to_string(), 5, 1), ("z.gguf".to_string(), 5, 0)]);
+        let first = d.join("m/x-Q8-00001-of-00003.gguf");
+        assert_eq!(find(&dirs, "x-q8")?.path, first);
+        assert_eq!(Path::new(&resolve(&d.join("m").to_string_lossy())?), first);
+        assert!(resolve(&d.join("two").to_string_lossy()).is_err());
+        assert_eq!(remove(&dirs, &find(&dirs, "x-Q8")?)?, 25);
+        assert!(!d.join("m").exists());
+        remove(&dirs, &find(&dirs, "y")?)?;
+        assert!(!d.join("two/y-00002-of-00002.gguf").exists() && d.join("two/z.gguf").exists());
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }

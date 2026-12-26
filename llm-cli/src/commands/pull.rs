@@ -22,7 +22,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use llm_cli::models::{is_gguf, is_weights, piece_of, ORIGIN};
+use llm_cli::models::{is_gguf, is_weights, whole_of, ORIGIN};
 use llm_core::profile::{BackendChoice, HardwareProfile};
 
 const HF_BASE: &str = "https://huggingface.co";
@@ -92,8 +92,8 @@ struct QuantVariant {
     size_bytes: Option<u64>,
     quant_label: String,
     is_mmproj: bool,
-    /// One piece of a model that was cut up, which cannot be loaded.
-    is_piece: bool,
+    /// The files it is made of: several if the model was split.
+    files: Vec<String>,
 }
 
 pub async fn execute(args: PullArgs) -> Result<()> {
@@ -153,8 +153,8 @@ async fn download(args: PullArgs) -> Result<()> {
             } else {
                 ""
             };
-            let marker = if v.is_piece { "  (one piece of several: not supported yet)" } else { marker };
-            println!("  {:<12} {:>10}  {}{}", v.quant_label, size_str, v.filename, marker);
+            let split = if v.files.len() > 1 { format!("  ({} files)", v.files.len()) } else { String::new() };
+            println!("  {:<12} {:>10}  {}{split}{}", v.quant_label, size_str, v.filename, marker);
         }
         let mmprojs: Vec<&QuantVariant> = gguf_variants.iter().filter(|v| v.is_mmproj).collect();
         if !mmprojs.is_empty() {
@@ -172,14 +172,10 @@ async fn download(args: PullArgs) -> Result<()> {
             return Ok(());
         }
 
-        const PIECES: &str = "is cut into several files, which llm-rs cannot load yet. Choose another version, or another repository of this model";
         let chosen = if let Some(ref want) = args.quant {
-            // A whole file of that quant, if there is one too.
-            let (pieces, whole): (Vec<_>, Vec<_>) = gguf_variants.iter().partition(|v| v.is_piece);
-            whole
-                .into_iter()
-                .chain(pieces)
-                .find(|v| v.filename == *want || v.quant_label.eq_ignore_ascii_case(want))
+            gguf_variants
+                .iter()
+                .find(|v| v.filename == *want || v.files.contains(want) || v.quant_label.eq_ignore_ascii_case(want))
                 .ok_or_else(|| {
                     anyhow!(
                         "'{want}' does not match any file/quant-label in {repo} — run with --list \
@@ -187,25 +183,28 @@ async fn download(args: PullArgs) -> Result<()> {
                     )
                 })?
         } else {
-            ensure!(gguf_variants.iter().any(|v| !v.is_piece && !v.is_mmproj), "every version in {repo} {PIECES}");
             recommended.ok_or_else(|| {
                 anyhow!("no version in {repo} fits this machine's free memory — pass --quant <filename> to take one anyway, see --list")
             })?
         };
-        ensure!(!chosen.is_piece, "{} {PIECES}", chosen.filename);
+        if let Some((_, count)) = chosen.files.first().and_then(|f| whole_of(f).1).filter(|(_, n)| *n != chosen.files.len()) {
+            bail!("{repo} has only {} of the {count} files of {}", chosen.files.len(), chosen.filename);
+        }
 
-        let entry = |v: &QuantVariant| entries.iter().find(|e| e.path == v.filename).context("the file is not in the repository");
-        let text = entry(chosen)?;
-        let output_dir = output_dir(args.output_dir, args.models_dir, &repo, &entries, &[text]).await?;
+        let entry = |path: &String| entries.iter().find(|e| e.path == *path).context("the file is not in the repository");
+        let text = chosen.files.iter().map(entry).collect::<Result<Vec<_>>>()?;
+        let output_dir = output_dir(args.output_dir, args.models_dir, &repo, &entries, &text).await?;
         // Next to the tokenizer, where models are looked for.
-        let flat = |v: &QuantVariant| {
+        let flat = |path: &str| {
             let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-            let alone = gguf_variants.iter().filter(|o| name(&o.filename) == name(&v.filename)).count() == 1;
-            if alone { name(&v.filename) } else { v.filename.replace('/', "-") }
+            let alone = entries.iter().filter(|e| name(&e.path) == name(path)).count() == 1;
+            if alone { name(path) } else { path.replace('/', "-") }
         };
 
         println!("\nDownloading {} -> {:?}", chosen.filename, output_dir);
-        download_file(&client, &files_of(&repo), text, &flat(chosen), &output_dir, args.force).await?;
+        for file in &text {
+            download_file(&client, &files_of(&repo), file, &flat(&file.path), &output_dir, args.force).await?;
+        }
 
         // Also grab the matching mmproj file (if the recommended text quant
         // has one, download that too, since a model without its mmproj file
@@ -214,10 +213,10 @@ async fn download(args: PullArgs) -> Result<()> {
         // sidecars, skipping anything already present unless --force.
         if let Some(mmproj) = find_matching_mmproj(&chosen.filename, &gguf_variants) {
             println!("Downloading matching multimodal projector: {}", mmproj.filename);
-            download_file(&client, &files_of(&repo), entry(mmproj)?, &flat(mmproj), &output_dir, args.force).await?;
+            download_file(&client, &files_of(&repo), entry(&mmproj.filename)?, &flat(&mmproj.filename), &output_dir, args.force).await?;
         }
         download_sidecars(&client, &repo, &entries, &output_dir, args.force).await?;
-        output_dir.join(flat(chosen))
+        output_dir.join(flat(&text.first().context("no files")?.path))
     } else {
         // Native HF safetensors repo.
         println!("\nNative HF safetensors repo ({} weight shard(s)):", safetensors_files.len());
@@ -341,7 +340,7 @@ async fn fetch_tree(client: &reqwest::Client, repo: &str) -> Result<Vec<TreeEntr
 /// every naming scheme actually used by GGUF-quantizing tools in practice,
 /// current or future, without hardcoding a list that inevitably goes stale.
 fn extract_quant_label(filename: &str) -> String {
-    let stem = piece_of(filename).or(filename.strip_suffix(".gguf")).unwrap_or(filename);
+    let stem = filename.strip_suffix(".gguf").unwrap_or(filename);
     // Split only on '-'/'.' (the usual segment separators between the model
     // name and its quant suffix) - NOT '_', since quant labels themselves
     // routinely contain underscores (Q4_K_M, IQ4_XS, ...) and splitting on
@@ -358,26 +357,20 @@ fn extract_quant_label(filename: &str) -> String {
 }
 
 fn classify_gguf_variants(entries: &[TreeEntry]) -> Vec<QuantVariant> {
-    entries
-        .iter()
-        .filter(|e| e.path.ends_with(".gguf"))
-        .map(|e| {
-            let filename = e.path.clone();
-            let is_mmproj = filename.to_lowercase().contains("mmproj");
-            let quant_label = if is_mmproj {
-                "mmproj".to_string()
-            } else {
-                extract_quant_label(&filename)
-            };
-            QuantVariant {
-                is_piece: piece_of(&filename).is_some(),
-                filename,
-                size_bytes: e.size,
-                quant_label,
-                is_mmproj,
-            }
-        })
-        .collect()
+    let mut out: Vec<QuantVariant> = Vec::new();
+    for e in entries.iter().filter(|e| e.path.ends_with(".gguf")) {
+        let (filename, part) = whole_of(&e.path);
+        if let Some(v) = out.iter_mut().find(|v| part.is_some() && v.filename == filename && v.files.iter().all(|f| whole_of(f).1.map(|p| p.1) == part.map(|p| p.1))) {
+            v.files.push(e.path.clone());
+            v.files.sort();
+            v.size_bytes = v.size_bytes.zip(e.size).map(|(a, b)| a + b);
+            continue;
+        }
+        let is_mmproj = filename.to_lowercase().contains("mmproj");
+        let quant_label = if is_mmproj { "mmproj".to_string() } else { extract_quant_label(&filename) };
+        out.push(QuantVariant { files: vec![e.path.clone()], filename, size_bytes: e.size, quant_label, is_mmproj });
+    }
+    out
 }
 
 /// Recommend the largest (best-quality) GGUF variant whose size fits this
@@ -393,7 +386,7 @@ fn recommend_variant<'a>(variants: &'a [QuantVariant], profile: &HardwareProfile
 
     let mut candidates: Vec<&QuantVariant> = variants
         .iter()
-        .filter(|v| !v.is_mmproj && !v.is_piece && v.size_bytes.is_some())
+        .filter(|v| !v.is_mmproj && v.size_bytes.is_some())
         .collect();
     candidates.sort_by_key(|v| v.size_bytes.unwrap());
 
@@ -755,14 +748,13 @@ mod tests {
     }
 
     #[test]
-    fn pieces_are_listed_but_never_recommended() {
-        let mut files = vec![entry("x-q8_0-00001-of-00003.gguf", b"123456789"), entry("x-q4_k_m.gguf", b"1234")];
-        let profile = HardwareProfile::get();
+    fn a_split_model_is_one_version() {
+        let files = [entry("q8/x-q8_0-00002-of-00002.gguf", b"123456"), entry("x-q4_k_m.gguf", b"1234"), entry("q8/x-q8_0-00001-of-00002.gguf", b"123")];
         let all = classify_gguf_variants(&files);
-        assert_eq!((all[0].quant_label.as_str(), all[0].is_piece, all[1].is_piece), ("Q8_0", true, false));
-        assert_eq!(recommend_variant(&all, profile).map(|v| v.filename.as_str()), Some("x-q4_k_m.gguf"));
-        files.truncate(1);
-        assert!(recommend_variant(&classify_gguf_variants(&files), profile).is_none());
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].filename.as_str(), all[0].quant_label.as_str(), all[0].size_bytes), ("q8/x-q8_0.gguf", "Q8_0", Some(9)));
+        assert_eq!(all[0].files, ["q8/x-q8_0-00001-of-00002.gguf", "q8/x-q8_0-00002-of-00002.gguf"]);
+        assert_eq!(recommend_variant(&all, HardwareProfile::get()).map(|v| v.filename.as_str()), Some("q8/x-q8_0.gguf"));
     }
 
     #[tokio::test]

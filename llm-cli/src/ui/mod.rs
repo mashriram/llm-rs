@@ -420,18 +420,17 @@ async fn files(State(ui): State<Shared>, Query(s): Query<Search>) -> Answer {
     Ok(Json(json!({ "gguf": gguf, "safetensors": safetensors })))
 }
 
-/// The GGUF files among `all`. One that was cut up is one entry, marked, as it
-/// cannot be loaded.
+/// The GGUF models among `all`; a split one is one entry with all its files.
 fn versions(all: &[(&str, u64)]) -> Vec<Value> {
-    let mut out: Vec<(&str, u64, bool)> = Vec::new();
+    let mut out: Vec<(String, u64, usize)> = Vec::new();
     for &(path, bytes) in all.iter().filter(|(p, _)| p.ends_with(".gguf") && !p.contains("mmproj")) {
-        let front = models::piece_of(path);
-        match out.iter_mut().find(|o| front.is_some_and(|f| f == o.0)) {
+        let (name, part) = models::whole_of(path);
+        match out.iter_mut().find(|o| part.is_some() && o.2 > 1 && o.0 == name) {
             Some(o) => o.1 += bytes,
-            None => out.push((front.unwrap_or(path), bytes, front.is_some())),
+            None => out.push((name, bytes, part.map_or(1, |p| p.1))),
         }
     }
-    out.into_iter().map(|(file, bytes, pieces)| json!({ "file": file, "bytes": bytes, "pieces": pieces })).collect()
+    out.into_iter().map(|(file, bytes, files)| json!({ "file": file, "bytes": bytes, "files": files })).collect()
 }
 
 #[derive(Deserialize)]
@@ -918,9 +917,9 @@ mod tests {
     }
 
     #[test]
-    fn cut_up_models_are_one_marked_entry() {
+    fn a_split_model_is_one_entry() {
         let got = versions(&[("a-Q4.gguf", 1), ("a-q8-00001-of-00002.gguf", 5), ("mmproj-a.gguf", 9), ("a-q8-00002-of-00002.gguf", 3), ("README.md", 2)]);
-        assert_eq!(got, [json!({ "file": "a-Q4.gguf", "bytes": 1, "pieces": false }), json!({ "file": "a-q8", "bytes": 8, "pieces": true })]);
+        assert_eq!(got, [json!({ "file": "a-Q4.gguf", "bytes": 1, "files": 1 }), json!({ "file": "a-q8.gguf", "bytes": 8, "files": 2 })]);
     }
 
     #[test]

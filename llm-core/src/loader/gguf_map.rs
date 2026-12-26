@@ -1,11 +1,11 @@
-//! A GGUF file mapped into memory: the header parsed once, tensors copied
+//! A GGUF model mapped into memory: the header parsed once, tensors copied
 //! straight from the mapping to where they run, and lookup tables read in
-//! place.
+//! place. A model split into several files reads like one.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -21,47 +21,147 @@ use super::st_map::SafetensorsMap;
 /// Blocks hold 16- and 32-bit fields; 8 covers every format.
 const ALIGN: usize = 8;
 
-pub struct GgufMap {
+/// One mapped file.
+struct Part {
     mmap: Mmap,
+    path: PathBuf,
+    /// Where it begins if all files are laid end to end.
+    start: u64,
+}
+
+pub struct GgufMap {
+    parts: Vec<Arc<Part>>,
+    /// The first file's metadata and the tensors of all. Tensor offsets count
+    /// from the beginning of the first file, over all of them.
     pub content: gguf_file::Content,
 }
 
+/// `name` taken apart if it is `FRONT-00002-of-00005.gguf`, one file of a
+/// split model: the front, its number from 1, and how many there are.
+pub fn split_name(name: &str) -> Option<(&str, usize, usize)> {
+    let (front, count) = name.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (front, number) = front.rsplit_once('-')?;
+    let digits = |s: &str| (s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten();
+    let (number, count) = (digits(number)?, digits(count)?);
+    (1..=count).contains(&number).then_some((front, number, count))
+}
+
+/// All files of the split model that `path` is one of, in order.
+fn split_paths(path: &Path) -> Option<Vec<PathBuf>> {
+    let (front, _, count) = split_name(path.file_name()?.to_str()?)?;
+    Some((1..=count).map(|n| path.with_file_name(format!("{front}-{n:05}-of-{count:05}.gguf"))).collect())
+}
+
+/// A whole number in the metadata, whatever its type.
+fn number(content: &gguf_file::Content, key: &str) -> Option<usize> {
+    use gguf_file::Value::*;
+    Some(match *content.metadata.get(key)? {
+        U8(v) => v.into(),
+        U16(v) => v.into(),
+        U32(v) => v as usize,
+        U64(v) => v.try_into().ok()?,
+        I8(v) => v.try_into().ok()?,
+        I16(v) => v.try_into().ok()?,
+        I32(v) => v.try_into().ok()?,
+        I64(v) => v.try_into().ok()?,
+        _ => return None,
+    })
+}
+
+fn open_part(path: &Path, start: u64) -> Result<(Part, gguf_file::Content)> {
+    let file = File::open(path).with_context(|| format!("Failed to open GGUF file: {path:?}"))?;
+    // SAFETY: a mapping turns invalid if the file is truncated while it is
+    // in use. Model files are not rewritten while an engine serves them;
+    // replacing one by renaming a new file over it is safe.
+    let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("Failed to map GGUF file: {path:?}"))?;
+    // The parser reads length-prefixed strings one by one: from memory
+    // that costs nothing, from a file it is two system calls each.
+    let mut content = super::gguf::read_content(&mut std::io::Cursor::new(&mmap[..])).with_context(|| format!("{}", path.display()))?;
+    for (name, info) in &mut content.tensor_infos {
+        // Checked here, so that no tensor reaches into the next file.
+        let at = content.tensor_data_offset.checked_add(info.offset).filter(|&at| at <= mmap.len() as u64);
+        info.offset = at.ok_or_else(|| anyhow!("{name} begins after the end of {}: the file is cut off or damaged", path.display()))? + start;
+    }
+    content.tensor_data_offset = 0;
+    Ok((Part { mmap, path: path.to_path_buf(), start }, content))
+}
+
 impl GgufMap {
+    /// The model at `path`. Of a split model, `path` can be any of its files;
+    /// all must be next to it.
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let file = File::open(path).with_context(|| format!("Failed to open GGUF file: {path:?}"))?;
-        // SAFETY: a mapping turns invalid if the file is truncated while it is
-        // in use. Model files are not rewritten while an engine serves them;
-        // replacing one by renaming a new file over it is safe.
-        let mmap = unsafe { Mmap::map(&file) }.with_context(|| format!("Failed to map GGUF file: {path:?}"))?;
-        // The parser reads length-prefixed strings one by one: from memory
-        // that costs nothing, from a file it is two system calls each.
-        let content = super::gguf::read_content(&mut std::io::Cursor::new(&mmap[..]))?;
-        Ok(Arc::new(Self { mmap, content }))
+        let (part, content) = open_part(path, 0)?;
+        let count = number(&content, "split.count").unwrap_or(1);
+        if count <= 1 {
+            return Ok(Arc::new(Self { parts: vec![Arc::new(part)], content }));
+        }
+        let paths = split_paths(path).filter(|p| p.len() == count).ok_or_else(|| {
+            anyhow!("{} is one of the {count} files of a split model, so its name must end in -00001-of-{count:05}.gguf or the like", path.display())
+        })?;
+        let missing: Vec<_> = paths.iter().filter(|p| !p.exists()).filter_map(|p| Some(p.file_name()?.to_string_lossy().to_string())).collect();
+        if !missing.is_empty() {
+            bail!("the model is split into {count} files and {} of them are missing: {}", missing.len(), missing.join(", "));
+        }
+        drop((part, content));
+
+        let mut parts: Vec<Arc<Part>> = Vec::with_capacity(count);
+        let mut whole: Option<gguf_file::Content> = None;
+        for (i, path) in paths.iter().enumerate() {
+            let start = parts.last().map_or(0, |p| p.start + p.mmap.len() as u64);
+            let (part, content) = open_part(path, start)?;
+            let is = (number(&content, "split.no"), number(&content, "split.count"));
+            if is != (Some(i), Some(count)) {
+                bail!("{} is not file {} of {count} of this model, going by what it says inside", path.display(), i + 1);
+            }
+            parts.push(Arc::new(part));
+            match &mut whole {
+                None => whole = Some(content),
+                Some(all) => {
+                    for (name, info) in content.tensor_infos {
+                        if all.tensor_infos.insert(name.clone(), info).is_some() {
+                            bail!("{name} is in {} and in a file before it: these are not files of one model", path.display());
+                        }
+                    }
+                }
+            }
+        }
+        let content = whole.ok_or_else(|| anyhow!("no files"))?;
+        if let Some(want) = number(&content, "split.tensors.count").filter(|&n| n != content.tensor_infos.len()) {
+            bail!("the split model should have {want} tensors but its files hold {}", content.tensor_infos.len());
+        }
+        tracing::info!("{} tensors in {count} files", content.tensor_infos.len());
+        Ok(Arc::new(Self { parts, content }))
     }
 
-    /// `(dtype, shape, bytes)` of a tensor, checked against the file's size.
-    fn raw(&self, name: &str) -> Result<(GgmlDType, &[usize], &[u8])> {
+    /// `(dtype, shape, file, bytes)` of a tensor, checked against the file's size.
+    fn find(&self, name: &str) -> Result<(GgmlDType, &[usize], &Arc<Part>, &[u8])> {
         let info = self.content.tensor_infos.get(name).ok_or_else(|| anyhow!("cannot find tensor info for {name}"))?;
         let (elems, block) = (info.shape.elem_count(), info.ggml_dtype.block_size());
         if elems % block != 0 {
             bail!("{name}: {elems} elements are not whole blocks of {block}");
         }
         let len = elems / block * info.ggml_dtype.type_size();
-        let start = self.content.tensor_data_offset.saturating_add(info.offset) as usize;
+        let at = self.parts.partition_point(|p| p.start <= info.offset).saturating_sub(1);
+        let part = self.parts.get(at).ok_or_else(|| anyhow!("{name}: no file"))?;
+        let start = (info.offset - part.start) as usize;
         let bytes = start
             .checked_add(len)
-            .and_then(|end| self.mmap.get(start..end))
-            .ok_or_else(|| anyhow!("{name}: needs {len} bytes at offset {start}, the file has {}", self.mmap.len()))?;
-        Ok((info.ggml_dtype, info.shape.dims(), bytes))
+            .and_then(|end| part.mmap.get(start..end))
+            .ok_or_else(|| anyhow!("{name}: needs {len} bytes at offset {start}, {} has {}", part.path.display(), part.mmap.len()))?;
+        Ok((info.ggml_dtype, info.shape.dims(), part, bytes))
+    }
+
+    fn raw(&self, name: &str) -> Result<(GgmlDType, &[usize], &[u8])> {
+        self.find(name).map(|(dt, dims, _, bytes)| (dt, dims, bytes))
     }
 
     /// A tensor on `dev`: copied to an accelerator, on the host a view of the
     /// file.
     pub fn tensor(self: &Arc<Self>, name: &str, dev: &Device) -> Result<QTensor> {
-        let (dt, dims, bytes) = self.raw(name)?;
+        let (dt, dims, part, bytes) = self.find(name)?;
         if dev.is_cpu() {
-            let start = bytes.as_ptr() as usize - self.mmap.as_ptr() as usize;
-            let owner: Arc<dyn Bytes> = self.clone();
+            let start = bytes.as_ptr() as usize - part.mmap.as_ptr() as usize;
+            let owner: Arc<dyn Bytes> = part.clone();
             return weight_view::tensor(&owner, start, dt, dims).with_context(|| format!("Failed to load tensor {name}"));
         }
         qtensor(dt, dims, bytes, dev).with_context(|| format!("Failed to load tensor {name}"))
@@ -71,9 +171,11 @@ impl GgufMap {
     /// system's file cache, and reading them again brings them back.
     pub fn release_pages(&self) {
         #[cfg(unix)]
-        // SAFETY: the mapping is read-only and backed by the file, so dropped
-        // pages are read from it again on the next access.
-        let _ = unsafe { self.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        for part in &self.parts {
+            // SAFETY: the mapping is read-only and backed by the file, so
+            // dropped pages are read from it again on the next access.
+            let _ = unsafe { part.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
     }
 
     /// Reads the pages of `names` from disk ahead of the copies that need
@@ -88,7 +190,7 @@ impl GgufMap {
     }
 }
 
-impl Bytes for GgufMap {
+impl Bytes for Part {
     fn bytes(&self) -> &[u8] {
         &self.mmap
     }
@@ -319,6 +421,71 @@ mod tests {
             assert!(HostTable::new(&map, "odd")?.is_none());
         }
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// Metadata and tensors as `llama-gguf-split` lays them out.
+    fn write_split(dir: &Path, parts: &[&[(&str, &QTensor)]], tensors: i32) -> Result<Vec<PathBuf>> {
+        use gguf_file::Value;
+        let count = Value::U16(parts.len() as u16);
+        let total = Value::I32(tensors);
+        let arch = Value::String("llama".into());
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let path = dir.join(format!("m-Q8-{:05}-of-{:05}.gguf", i + 1, parts.len()));
+                let no = Value::U16(i as u16);
+                let mut meta = vec![("split.no", &no), ("split.count", &count), ("split.tensors.count", &total)];
+                if i == 0 {
+                    meta.push(("general.architecture", &arch));
+                }
+                gguf_file::write(&mut File::create(&path)?, &meta, part)?;
+                Ok(path)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_split_model_reads_like_one_file() -> Result<()> {
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!("llm_gguf_split_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let of = |seed: f32| -> Result<QTensor> { Ok(QTensor::quantize(&(Tensor::arange(0f32, 512.0, &dev)?.reshape((2, 256))? + seed as f64)?, GgmlDType::F32)?) };
+        let (a, b, c, d) = (of(0.0)?, of(1000.0)?, of(2000.0)?, of(3000.0)?);
+        // The first file may hold metadata only.
+        let paths = write_split(&dir, &[&[], &[("a", &a), ("b", &b)], &[("c", &c)], &[("d", &d)]], 4)?;
+        for path in &paths {
+            let map = GgufMap::open(path)?;
+            assert!(map.content.metadata.contains_key("general.architecture"), "metadata comes from the first file");
+            map.read_ahead(&["a".into(), "d".into()]);
+            for (name, want) in [("a", &a), ("b", &b), ("c", &c), ("d", &d)] {
+                assert_eq!(map.tensor(name, &dev)?.dequantize(&dev)?.to_vec2::<f32>()?, want.dequantize(&dev)?.to_vec2::<f32>()?);
+                let table = HostTable::new(&map, name)?.ok_or_else(|| anyhow!("not a table"))?;
+                assert_eq!(table.rows(&[1])?.to_vec2::<f32>()?[0], want.dequantize(&dev)?.to_vec2::<f32>()?[1]);
+            }
+            // Uploads go in this order, which must be that of the files.
+            let mut names: Vec<_> = map.content.tensor_infos.iter().map(|(n, i)| (i.offset, n.as_str())).collect();
+            names.sort();
+            assert!(names.windows(2).all(|w| w[0].0 < w[1].0) && names[0].1 <= "b" && names[3].1 == "d");
+            map.release_pages();
+            assert_eq!(map.tensor("c", &dev)?.dequantize(&dev)?.to_vec2::<f32>()?[0][0], 2000.0);
+        }
+        let refused = |what: &str| GgufMap::open(&paths[0]).err().map(|e| format!("{e:#}")).is_some_and(|e| e.contains(what));
+        let third = std::fs::read(&paths[2])?;
+        std::fs::write(&paths[2], &third[..third.len() - 100])?;
+        assert!(GgufMap::open(&paths[0])?.tensor("c", &dev).is_err(), "a file that is cut off");
+        std::fs::copy(&paths[3], &paths[2])?;
+        assert!(refused("not file 3 of 4"));
+        std::fs::remove_file(&paths[2])?;
+        assert!(refused("1 of them are missing: m-Q8-00003-of-00004.gguf"));
+        write_split(&dir, &[&[("a", &a)], &[("a", &a)], &[], &[]], 1)?;
+        assert!(refused("not files of one model"));
+        write_split(&dir, &[&[("a", &a)], &[], &[], &[]], 2)?;
+        assert!(refused("should have 2 tensors"));
+        std::fs::rename(&paths[0], dir.join("renamed.gguf"))?;
+        assert!(GgufMap::open(&dir.join("renamed.gguf")).is_err_and(|e| e.to_string().contains("its name must end in")));
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
