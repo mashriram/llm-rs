@@ -1,5 +1,28 @@
 # Progress
 
+## Traced models: coverage and speed, 2026-12-26
+
+- `scripts/aten_coverage.py` checks every decoder family transformers knows on a
+  tiny model that is deleted afterwards. Of 158: 142 match on the CPU and on CUDA
+  (first run: 28), 0 wrong, 13 refused by name, 3 not testable. Vulkan passes within
+  the F16 rounding transformers has itself. CI runs 15 families on ARM and Metal.
+- Traced graphs are simplified (`graph/aten_simplify.rs`): shared masks and
+  rotary angles are computed once, not per layer. Qwen2 traced against native at 1/8/32
+  users: 0.5B 156/1295/4280 against 147/1300/4330 tok/s, 1.5B 60/467/1566 against
+  58/464/1600; 200 greedy tokens are the same.
+- Bugs found by the runs: tokens took each other's positions in some traced models
+  when there were as many as attention heads (also in v2026.12.26); operations on empty
+  tensors failed on a GPU; candle's CUDA sort mixes equal values and takes no
+  row over 8192; the KV pool of traced models was several times too large.
+- New: masks computed from tokens (DeepSeek V3.2), Kimi delta attention, MiniMax, RWKV-4.
+
+Open: DeepSeek V4 (compressed KV) is the most used family that is refused;
+RecurrentGemma needs only its loop recognised. On Vulkan 13 of 140 families run as one
+device program, the rest one operation at a time. Sparse and Kimi attention run in
+plain tensor operations, slow for long prompts.
+
+Next: ship traces with the program so that GGUF files of traced families run.
+
 ## Capped attention scores in the Vulkan program, 2026-12-26
 
 - The whole-step Vulkan program ignored `attn_logit_softcapping`. No model was

@@ -46,14 +46,36 @@ This is what has been tested, not the full list of what can run.
 | Released models, run and their answers checked | Qwen 2, 2.5, 3, 3.5 and Qwen 1.5 MoE; Gemma 3 and 4; SmolLM 2 and 3; OLMo 2; ERNIE 4.5; EXAONE 4; Granite Vision; Nemotron-3 Nano |
 | Logits compared with transformers or llama.cpp in every test run, on tiny models | Llama, Mistral, Mixtral, Qwen 2 MoE, Qwen 3, Gemma 2 and 3, Phi 3, OLMo 2 and 3, GLM 4, SmolLM 3, EXAONE 4, Nemotron, StarCoder 2 |
 | The same comparison, made once for this release | InternLM 3, CWM, Granite, Helium, Seed-OSS, StableLM, Arcee, OLMoE, Gemma 1, VaultGemma, and the text part of Qwen 2-VL, 2.5-VL and 3-VL |
-| Traced from Hugging Face code, on tiny models | Phi 1 and 2, OLMo 1, Ministral 3, EXAONE 3, StarCoder 2, BitNet, Persimmon, NanoChat, BioGPT, ModernBERT Decoder |
+| Every decoder family that transformers 5.24 knows, as a tiny model with random weights | See below |
 
 Images were tested on Gemma 4, Qwen 3.5 and Granite Vision, and sound on Gemma 4.
 
-**Known not to work yet:** DeepSeek V2 and V3, GPT-OSS, Llama 4, Gemma 3n,
-GLM 4 MoE, MiniMax, Jamba, Falcon-H1, LFM 2, RWKV, plain Mamba, and text diffusion
-and embedding models. GPT-2, Falcon, Command R, Phi 2 and GPT-NeoX do not run from
-GGUF. All of these stop with a message that says what is missing.
+### Every family transformers knows
+
+`scripts/aten_coverage.py` builds a tiny model with random weights for each of the
+158 decoder families in transformers 5.24, runs it as a user would, and compares
+the logits and twelve greedy tokens with transformers. 142 match on the CPU and on
+CUDA (F32), and none that runs computes something else. They pass on Vulkan too,
+where weights are F16, within the rounding transformers itself has in F16.
+Fifteen of them run on Linux ARM and on Metal for every change.
+
+- **Described families (39):** Arcee, CWM, ERNIE 4.5, EXAONE 4, Gemma 1 to 4,
+  GLM, GOT-OCR 2, Granite, Helium, InternLM 3, IQuest Coder, Llama, Mellum,
+  Ministral, Mistral, Mixtral, MOSS Transcribe, Nemotron, OLMo 2 and 3, OLMoE, Phi 3,
+  Qwen 2, 3 and 3.5 with their MoE versions, Seed-OSS, SmolLM 3, StableLM, VaultGemma.
+- **Traced (103), among them:** DeepSeek V2, V3 and V3.2, GPT-OSS, Llama 4,
+  Qwen 3.5 MoE and Qwen3-Next, GLM 4 and GLM 4 MoE, Kimi Linear, MiniMax and M2,
+  Hunyuan, ERNIE 4.5 MoE, Granite MoE and hybrid, Command R, Falcon, Falcon-H1,
+  Jamba, Bamba, Zamba, Nemotron-H, Mamba 1 and 2, RWKV (4), LFM 2 and 3, GPT-2,
+  GPT-J, GPT-NeoX, OPT, BLOOM, MPT, Phi 1, 2 and MoE, OLMo 1, StarCoder 2, BitNet.
+
+This checks the math, not a released model's answers: a tiny model with random
+weights is nothing like its big relative in size or numbers.
+
+**Known not to work yet:** DeepSeek V4, Qwen 4 (experimental), Zaya, RecurrentGemma,
+xLSTM, DBRX, LongCat Flash, CPM-Ant, Inkling, Emu 3, RWKV-7, and text diffusion and
+embedding models. Families that are only traced do not run from GGUF. These stop
+with a message that says what is missing.
 
 ## Models the engine does not recognize
 

@@ -221,9 +221,9 @@ written once, and a GGUF file of a family without a description is refused, beca
 GGUF does not describe the math.
 
 [docs/models.md](docs/models.md) explains this in full and lists the
-[models that are tested](docs/models.md#tested-models): about 40 families, from
-Llama, Qwen, Gemma, Mistral and Phi to BitNet and Mamba-2 hybrids. That list is what
-was tested, not all that can run.
+[models that are tested](docs/models.md#tested-models): 142 of the 158 decoder
+families transformers knows match it, as tiny models, from Llama, Qwen and Gemma to
+DeepSeek, GPT-OSS, Mamba and RWKV. That list is what was tested, not all that can run.
 
 ## Hardware detection
 
