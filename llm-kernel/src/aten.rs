@@ -1367,6 +1367,73 @@ mod tests {
         Ok(())
     }
 
+    /// Against `x[r] @ weight[experts[r]]`, row by row.
+    #[test]
+    fn expert_linear_keeps_the_order_of_rows() -> Result<()> {
+        let x = Tensor::arange(0f32, 10., &Device::Cpu)?.reshape((5, 2))?;
+        let w = Tensor::arange(0f32, 18., &Device::Cpu)?.reshape((3, 3, 2))?;
+        let ids = [2i64, 0, 2, 1, 0];
+        for transposed in [false, true] {
+            let weight = if transposed { w.transpose(1, 2)?.contiguous()? } else { w.clone() };
+            let args = vec![AtenArg::Act("x".into()), AtenArg::Act("w".into()), AtenArg::Act("e".into()), AtenArg::Bool(transposed)];
+            let o = run("llm.expert_linear.default", args, &[("x", x.clone()), ("w", weight), ("e", Tensor::new(&ids, &Device::Cpu)?)], 1)?;
+            for (r, &e) in ids.iter().enumerate() {
+                let want = x.narrow(0, r, 1)?.matmul(&w.get(e as usize)?.t()?)?.to_vec2::<f32>()?;
+                assert_eq!(o[0].narrow(0, r, 1)?.to_vec2::<f32>()?, want);
+            }
+        }
+        let args = vec![AtenArg::Act("x".into()), AtenArg::Act("w".into()), AtenArg::Act("e".into())];
+        assert!(run("llm.expert_linear.default", args, &[("x", x), ("w", w), ("e", Tensor::new(&[3i64; 5], &Device::Cpu)?)], 1).is_err());
+        Ok(())
+    }
+
+    /// Values as torch gives them.
+    #[test]
+    fn selection_and_scatter_ops() -> Result<()> {
+        let act = |n: &str| AtenArg::Act(n.into());
+        let x = Tensor::new(&[[3f32, 1., 2.], [4., 6., 5.]], &Device::Cpu)?;
+        let one = |target, args, extra: &[(&str, Tensor)], n| {
+            let mut inputs = vec![("x", x.clone())];
+            inputs.extend(extra.iter().cloned());
+            run(target, args, &inputs, n)
+        };
+        let o = one("aten.topk.default", vec![act("x"), AtenArg::Int(2)], &[], 2)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, [[3., 2.], [6., 5.]]);
+        assert_eq!(o[1].to_vec2::<i64>()?, [[0, 2], [1, 2]]);
+        let o = one("aten.sort.default", vec![act("x"), AtenArg::Int(0), AtenArg::Bool(true)], &[], 2)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, [[4., 6., 5.], [3., 1., 2.]]);
+        let o = one("aten.repeat.default", vec![act("x"), AtenArg::Ints(vec![2, 1])], &[], 1)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, [[3., 1., 2.], [4., 6., 5.], [3., 1., 2.], [4., 6., 5.]]);
+
+        let at = ("i", Tensor::new(&[[2i64, 0], [1, 1]], &Device::Cpu)?);
+        let src = ("s", Tensor::new(&[[10f32, 20.], [30., 40.]], &Device::Cpu)?);
+        let o = one("aten.scatter_add.default", vec![act("x"), AtenArg::Int(1), act("i"), act("s")], &[at.clone(), src], 1)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, [[23., 1., 12.], [4., 76., 5.]]);
+        let o = one("aten.scatter.value", vec![act("x"), AtenArg::Int(-1), act("i"), AtenArg::Float(0.)], &[at], 1)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, [[0., 1., 0.], [4., 0., 5.]]);
+
+        // x[[1, -2], [0, 2]] = v
+        let (r, c) = (Tensor::new(&[1i64, -2], &Device::Cpu)?, Tensor::new(&[0i64, 2], &Device::Cpu)?);
+        let v = Tensor::new(&[7f32, 8.], &Device::Cpu)?;
+        let args = vec![act("x"), AtenArg::OptActs(vec![Some(act("r")), Some(act("c"))]), act("v")];
+        let o = one("aten.index_put.default", args.clone(), &[("r", r), ("c", c.clone()), ("v", v.clone())], 1)?;
+        assert_eq!(o[0].to_vec2::<f32>()?, [[3., 1., 8.], [7., 6., 5.]]);
+        let far = Tensor::new(&[1i64, 2], &Device::Cpu)?;
+        assert!(one("aten.index_put.default", args, &[("r", far), ("c", c), ("v", v)], 1).is_err());
+        Ok(())
+    }
+
+    /// `run` has a sequence of one token.
+    #[test]
+    fn sizes_follow_the_sequence() -> Result<()> {
+        let x = Tensor::arange(0f32, 6., &Device::Cpu)?;
+        let args = vec![AtenArg::Act("x".into()), AtenArg::SymInts(vec![[2, 1], [0, -1]])];
+        assert_eq!(run("aten.view.default", args, &[("x", x)], 1)?[0].dims(), [3, 2]);
+        let o = run("aten.arange.start_step", vec![AtenArg::Int(0), AtenArg::SymInt([3, 1])], &[], 1)?;
+        assert_eq!(o[0].dims(), [4]);
+        Ok(())
+    }
+
     #[test]
     fn unknown_op_is_an_error() {
         let err = run("aten.frobnicate.default", vec![], &[], 1).unwrap_err();

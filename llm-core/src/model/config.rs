@@ -561,6 +561,19 @@ mod hidden_act_tests {
         path
     }
 
+    /// A traced graph carries the sizes under their usual names, so what the
+    /// config lacks (an activation, here) does not matter.
+    #[test]
+    fn sizes_of_a_traced_graph_are_enough() {
+        let sizes = serde_json::json!({
+            "vocab_size": 320, "hidden_size": 64, "num_hidden_layers": 4, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "intermediate_size": 128, "max_position_embeddings": 77,
+        });
+        let meta = super::parse_traced(&sizes, &std::env::temp_dir().join("no-such-model/config.json")).unwrap();
+        assert_eq!((meta.vocab_size, meta.n_layers, meta.n_heads, meta.n_kv_heads), (320, 4, 4, 2));
+        assert!(super::parse_traced(&serde_json::json!([1]), std::path::Path::new("config.json")).is_err());
+    }
+
     /// A missing `hidden_act` must be a clear load-time error, not a silent
     /// SiLU guess - see the doc comment on this field in `parse_config`.
     #[test]

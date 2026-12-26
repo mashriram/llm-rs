@@ -4,7 +4,7 @@ what transformers does? Run it before a release.
 
 For every decoder family transformers knows: build a tiny model with random
 weights, trace it (`export_aten_ir.py`), run it with `llm run` on the CPU, and
-compare the logits of the prompt and the greedy continuation with
+compare logits and the greedy continuation with
 transformers' own plain ("eager") formulation.
 
     python scripts/aten_coverage.py --llm target/release/llm --tokenizer tokenizer.json --out /tmp/coverage
@@ -53,6 +53,25 @@ VARIANTS = [
     {}, {"head_dim": None}, {"head_dim": 32}, {"head_dim": None, "num_key_value_heads": None}, {"head_dim": 8},
     {"num_heads": 8}, {"num_key_value_heads": 4, "head_dim": None},
 ]
+# What a family's own checks or derived sizes ask for on top of SIZES.
+HYBRID = ["conv", "full_attention"] * (LAYERS // 2)
+FAMILY = {
+    "cohere_compass_text": dict(layer_types=["sliding_attention", "full_attention"] * 2, rope_parameters={
+        k: {"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [4, 2, 2]} for k in ("sliding_attention", "full_attention")}),
+    "dbrx": dict(attn_config=dict(kv_n_heads=2, clip_qkv=8, rope_theta=10000.0), ffn_config=dict(hidden_size=64, ffn_hidden_size=128, moe_num_experts=4, moe_top_k=2),
+                 rope_parameters={"rope_type": "default", "rope_theta": 10000.0}),
+    "deepseek_v2": dict(num_key_value_heads=4, head_dim=8, num_experts_per_tok=2, n_group=1, topk_group=1),
+    "dots1": dict(n_routed_experts=4, n_shared_experts=1, num_experts_per_tok=2),
+    "gemma3n_text": dict(num_kv_shared_layers=0),
+    "lfm2_moe": dict(layer_types=HYBRID),
+    "longcat_flash": dict(num_key_value_heads=4, head_dim=8, moe_topk=2, zero_expert_num=2, expert_ffn_hidden_size=64),
+    "qwen4_exp_text": dict(ngram_vocab_size_base=1000, split_ngram_parts=4, linear_key_head_dim=16, linear_value_head_dim=16,
+                      linear_num_key_heads=4, linear_num_value_heads=4, hc_lowrank=16,
+                      indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=8, indexer_compress_ratio=4),
+    "zamba": dict(attention_hidden_size=128, attention_head_dim=32, num_key_value_heads=4),
+    "zamba2": dict(attention_hidden_size=128, attention_head_dim=32, num_key_value_heads=4),
+    "zaya": dict(num_experts_per_tok=1, router_hidden_size=32),
+}
 PROMPT = "The quick brown fox jumps over the lazy dog and runs far away today"
 NEW_TOKENS = 12
 
@@ -93,6 +112,8 @@ def small_config(kind, variant):
     for k, v in {**SIZES, **variant}.items():
         old = attribute(text, k)
         number = isinstance(old, (int, float)) and not isinstance(old, bool)
+        if isinstance(p := getattr(type(text), k, None), property) and p.fset is None:
+            continue  # derived
         optional = k in ("pad_token_id", "bos_token_id", "eos_token_id", "head_dim", "num_key_value_heads") and k in text.to_dict()
         if v is not None and (number or optional):
             sizes[k] = v
@@ -101,6 +122,7 @@ def small_config(kind, variant):
         if isinstance(v, list) and layers and len(v) == layers:
             kinds = list(dict.fromkeys(v)) if all(isinstance(x, (str, int, bool)) for x in v) else v
             sizes[k] = [kinds[i % len(kinds)] for i in range(LAYERS)]
+    sizes.update(FAMILY.get(text.model_type, {}))
     if text is default:
         return AutoConfig.for_model(kind, **sizes)
     name = next(k for k, v in vars(default).items() if v is text)
@@ -175,12 +197,14 @@ def test(kind, args):
         return dict(result="refused", by="engine", clear="panick" not in text, why=" ".join(lines[-1:])[-400:] or text[-200:])
     ids, new = json.loads(prompt.group(1)), json.loads(new.group(1))
 
-    # Each step from the whole text, without a cache.
-    want, margins, first = [], [], None
+    # Each step from the whole text, without a cache. The dump is of the first
+    # pass: the check that the engine runs at load, all but its last token.
+    want, margins = [], []
+    check = json.loads((d / "graph.ir.json").read_text())["meta"]["check"]["tokens"]
     with torch.no_grad():
+        first = model(input_ids=torch.tensor([check[:-1]]), use_cache=False).logits[0, -1].float()
         for _ in range(max(len(new), 1)):
             logits = model(input_ids=torch.tensor([ids]), use_cache=False).logits[0, -1].float()
-            first = logits if first is None else first
             top = logits.topk(2)
             want.append(int(top.indices[0]))
             margins.append(float(top.values[0] - top.values[1]))

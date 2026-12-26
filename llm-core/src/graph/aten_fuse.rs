@@ -1035,6 +1035,66 @@ mod tests {
     use crate::graph::ir::GRAPH_IR_VERSION;
     use crate::graph::ops::ComputeGraph;
 
+    fn sdpa(args: Vec<AtenArg>, kwargs: &[(&str, AtenArg)]) -> Operator {
+        Operator::Aten {
+            target: "aten.scaled_dot_product_attention.default".into(),
+            args,
+            kwargs: kwargs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+            outputs: vec!["attn".into()],
+        }
+    }
+
+    fn graph_of(ops: Vec<Operator>, output: &str) -> GraphIr {
+        let mut graph = ComputeGraph::new();
+        ops.into_iter().for_each(|op| graph.add_op(op));
+        GraphIr {
+            version: GRAPH_IR_VERSION,
+            model_type: "test_arch".into(),
+            task: "causal_lm".into(),
+            inputs: vec!["q".into(), "k".into(), "v".into()],
+            outputs: vec![output.into()],
+            meta: Default::default(),
+            graph,
+        }
+    }
+
+    /// The paged attention has its own mask: any other must not be dropped.
+    #[test]
+    fn refuses_attention_it_cannot_describe() {
+        let qkv = || ["q", "k", "v"].map(|n| AtenArg::Act(n.into())).to_vec();
+        let causal = ("is_causal", AtenArg::Bool(true));
+        let mut masked = qkv();
+        masked.push(AtenArg::Act("mask".into()));
+        for (op, why) in [
+            (sdpa(masked, &[causal.clone()]), "mask"),
+            (sdpa(qkv(), &[("attn_mask", AtenArg::Act("mask".into())), causal.clone()]), "mask"),
+            (sdpa(qkv(), &[]), "attend to later ones"),
+            (sdpa(qkv(), &[causal.clone(), ("window", AtenArg::Int(0))]), "window"),
+            (sdpa(qkv(), &[causal.clone(), ("scale", AtenArg::Act("s".into()))]), "scale"),
+        ] {
+            let e = fuse_causal_lm_with_head_dim(&mut graph_of(vec![op], "attn"), |_| 64).unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        assert!(fuse_causal_lm_with_head_dim(&mut graph_of(vec![sdpa(qkv(), &[causal])], "attn"), |_| 64).is_ok());
+    }
+
+    /// `LayerNorm(x, weight + 1)`: the fused op could only name a stored weight.
+    #[test]
+    fn layer_norm_with_a_computed_weight_stays() {
+        let norm = |weight: AtenArg| {
+            let args = vec![AtenArg::Act("q".into()), AtenArg::Ints(vec![64]), weight, AtenArg::None, AtenArg::Float(1e-5)];
+            vec![
+                aten_op("aten.add.Tensor", vec![AtenArg::Weight("w".into()), AtenArg::Int(1)], "w1".into()),
+                aten_op("aten.native_layer_norm.default", args, "y".into()),
+            ]
+        };
+        let mut computed = graph_of(norm(AtenArg::Act("w1".into())), "y");
+        assert_eq!(fuse_causal_lm_with_head_dim(&mut computed, |_| 64).expect("fuse").layernorm_fused, 0);
+        assert_eq!(computed.graph.ops.len(), 2);
+        let mut stored = graph_of(norm(AtenArg::Weight("w".into())), "y");
+        assert_eq!(fuse_causal_lm_with_head_dim(&mut stored, |_| 64).expect("fuse").layernorm_fused, 1);
+    }
+
     #[test]
     fn fuses_sdpa_matmul_embed_and_eliminates_causal_mask() {
         let mut g = ComputeGraph::new();
@@ -1054,16 +1114,16 @@ mod tests {
         g.add_op(aten_op("aten.unsqueeze.default", vec![AtenArg::Act("k_raw".into()), AtenArg::Int(2)], "k_u".into()));
         g.add_op(aten_op("aten.expand.default", vec![AtenArg::Act("k_u".into()), AtenArg::Ints(vec![1, 2, 7, SYM_SEQ_LEN, 64])], "k_e".into()));
         g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("k_e".into()), AtenArg::Ints(vec![1, 14, SYM_SEQ_LEN, 64])], "k_rep".into()));
-        // SDPA consuming emb/k_rep/v_raw + mask_arange
-        g.add_op(aten_op(
-            "aten.scaled_dot_product_attention.default",
-            vec![
-                AtenArg::Act("emb".into()),
-                AtenArg::Act("k_rep".into()),
-                AtenArg::Act("emb".into()),
-                AtenArg::Act("mask_arange".into()),
+        g.add_op(aten_op("aten.view.default", vec![AtenArg::Act("k_e".into()), AtenArg::Ints(vec![1, 14, SYM_SEQ_LEN, 64])], "v_rep".into()));
+        g.add_op(sdpa(
+            vec![AtenArg::Act("emb".into()), AtenArg::Act("k_rep".into()), AtenArg::Act("v_rep".into())],
+            &[
+                ("is_causal", AtenArg::Bool(true)),
+                ("head_dim", AtenArg::Int(16)),
+                ("kv_heads", AtenArg::Int(2)),
+                ("window", AtenArg::Int(8)),
+                ("scale", AtenArg::Float(0.5)),
             ],
-            "attn".into(),
         ));
         // Linear lm_head via permute + mm
         g.add_op(aten_op(
@@ -1089,6 +1149,8 @@ mod tests {
         let stats = fuse_causal_lm_with_head_dim(&mut ir, |_| 64).expect("fuse");
         assert_eq!(stats.embed_fused, 1);
         assert_eq!(stats.sdpa_fused, 1);
+        // What the exporter says wins over the config's head size.
+        assert_eq!(stats.attention, [TracedAttention { head_dim: 16, n_kv_heads: 2, window: Some(8), scale: Some(0.5) }]);
         assert_eq!(stats.matmul_fused, 1);
         // Causal mask op and repeat_kv ops and permute(lm_head) must be eliminated!
         assert!(!ir.graph.ops.iter().any(|o| matches!(o, Operator::Aten { target, .. } if target == "aten.arange.start_step")));

@@ -167,11 +167,11 @@ where
 /// transformers' `chunk_gated_delta_rule` / `fused_recurrent_gated_delta_rule`
 /// hooks (fla API): `S = exp(g) * S; S += k (beta * (v - S^T k))^T; o = S^T q`.
 ///
-/// `q`/`k` `[N, Hk, D]`, `v` `[N, Hv, D]`, `decay` = exp(g) and `beta` `[N, Hv]`
+/// `q`/`k` `[N, Hk, D]`, `v` `[N, Hv, Dv]`, `decay` = exp(g) and `beta` `[N, Hv]`
 /// (N tokens, packed per `seqs`). With `l2norm`, q and k are L2-normalized
 /// (eps 1e-6); q is scaled by `D^-0.5`. Value heads share key heads grouped
-/// (HF) or tiled (llama.cpp GGUF). State pool row: `[Hv * D * D]`.
-/// Returns `[N, Hv, D]` F32.
+/// (HF) or tiled (llama.cpp GGUF). State pool row: `[Hv * D * Dv]`.
+/// Returns `[N, Hv, Dv]` F32.
 #[allow(clippy::too_many_arguments)]
 pub fn delta_rule(
     rec_pool: &Tensor,
@@ -187,9 +187,6 @@ pub fn delta_rule(
     let dev = q.device().clone();
     let (_, hk, d_head) = q.dims3()?;
     let (_, n_heads_v, dv) = v.dims3()?;
-    if dv != d_head {
-        return Err(anyhow!("gated delta rule: key dim {d_head} != value dim {dv} is not supported"));
-    }
     if hk == 0 || n_heads_v % hk != 0 {
         return Err(anyhow!("gated delta rule: {n_heads_v} value heads not a multiple of {hk} key heads"));
     }
@@ -213,7 +210,8 @@ pub fn delta_rule(
         let rule = Recurrence { a: &k_n, b: &v, decay: &decay, correct: Some(&beta), read: Read::Rows(&q_n) };
         return cpu_recurrence::recurrence(rec_pool, seqs, &rule);
     }
-    if d_head <= crate::fused_delta::MAX_HEAD_DIM && fused_device_ok(&dev) {
+    // The kernels are for square states.
+    if dv == d_head && d_head <= crate::fused_delta::MAX_HEAD_DIM && fused_device_ok(&dev) {
         return match seqs {
             Seqs::Decode { slots } => fused_decode(rec_pool, slots, &q_n, &k_n, &v, &decay, &beta),
             Seqs::Packed { slots, cu_seqlens } => {
@@ -247,16 +245,16 @@ fn delta_rule_tensors(
     decay: &Tensor,
     beta: &Tensor,
 ) -> Result<Tensor> {
-    let (_, n_heads_v, d_head) = v.dims3()?;
+    let ((_, n_heads_v, dv), d_head) = (v.dims3()?, k_n.dim(2)?);
     let dev = v.device().clone();
     match seqs {
         Seqs::Decode { slots } => {
             let b = slots.dim(0)?;
-            let state_flat = n_heads_v * d_head * d_head;
+            let state_flat = n_heads_v * d_head * dv;
             let state = rec_pool
                 .index_select(slots, 0)?
                 .to_dtype(DType::F32)?
-                .reshape((b, n_heads_v, d_head, d_head))?
+                .reshape((b, n_heads_v, d_head, dv))?
                 .broadcast_mul(&decay.reshape((b, n_heads_v, 1, 1))?)?;
             let v_pred = state.broadcast_mul(&k_n.unsqueeze(3)?)?.sum(2)?;
             let delta = (v - v_pred)?.broadcast_mul(&beta.reshape((b, n_heads_v, 1))?)?;
@@ -276,7 +274,7 @@ fn delta_rule_tensors(
                 let (qs, ks, vs) = (q_n.narrow(0, s, len)?, k_n.narrow(0, s, len)?, v.narrow(0, s, len)?);
                 let (ds, bs) = (decay.narrow(0, s, len)?, beta.narrow(0, s, len)?);
                 let slot = slot_u32 as usize;
-                let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads_v, d_head, d_head))?;
+                let mut state = rec_pool.narrow(0, slot, 1)?.to_dtype(DType::F32)?.reshape((n_heads_v, d_head, dv))?;
                 let mut ys = Vec::with_capacity(len);
                 for t in 0..len {
                     let q_t = qs.narrow(0, t, 1)?.squeeze(0)?;
@@ -288,11 +286,11 @@ fn delta_rule_tensors(
                     state = (state + k_t.unsqueeze(2)?.broadcast_mul(&delta.unsqueeze(1)?)?)?;
                     ys.push(state.broadcast_mul(&q_t.unsqueeze(2)?)?.sum(1)?.unsqueeze(0)?);
                 }
-                rec_pool.slice_set(&state.reshape((1, n_heads_v * d_head * d_head))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0, slot)?;
+                rec_pool.slice_set(&state.reshape((1, n_heads_v * d_head * dv))?.to_dtype(rec_pool.dtype())?.contiguous()?, 0, slot)?;
                 outs.push(Tensor::cat(&ys, 0)?);
             }
             if outs.is_empty() {
-                return Ok(Tensor::zeros((0, n_heads_v, d_head), DType::F32, &dev)?);
+                return Ok(Tensor::zeros((0, n_heads_v, dv), DType::F32, &dev)?);
             }
             Ok(Tensor::cat(&outs, 0)?)
         }
@@ -344,5 +342,42 @@ fn fused_prefill(pool: &Tensor, slot: u32, q: &Tensor, k: &Tensor, v: &Tensor, d
         #[cfg(feature = "metal")]
         candle_core::Device::Metal(_) => crate::fused_metal::gated_delta_prefill(pool, slot, q, k, v, decay, beta),
         _ => anyhow::bail!("no fused gated-delta kernel for {:?}", pool.device()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    /// Keys of 3 and values of 5: an F64 pool takes the tensor formulation,
+    /// an F32 one the CPU kernel.
+    #[test]
+    fn key_and_value_sizes_may_differ() -> Result<()> {
+        let dev = Device::Cpu;
+        let make = |seed: usize, shape: &[usize]| {
+            let v: Vec<f32> = (0..shape.iter().product::<usize>()).map(|i| (((i * 37 + seed * 11) % 23) as f32 - 11.0) / 12.0).collect();
+            Tensor::from_vec(v, shape, &dev)
+        };
+        let (n, hk, hv, d, dv) = (7usize, 2usize, 4usize, 3usize, 5usize);
+        let (q, k, v) = (make(1, &[n, hk, d])?, make(2, &[n, hk, d])?, make(3, &[n, hv, dv])?);
+        let (decay, beta) = (make(4, &[n, hv])?.abs()?, make(5, &[n, hv])?.abs()?);
+        let slots = Tensor::new(&[2u32, 1], &dev)?;
+        let mut all = Vec::new();
+        for dtype in [DType::F32, DType::F64] {
+            let pool = Tensor::zeros((3, hv * d * dv), dtype, &dev)?;
+            let mut got = Vec::new();
+            for (at, len) in [(0, 5), (5, 2)] {
+                let seqs = if at == 0 { Seqs::Packed { slots: &[2, 1], cu_seqlens: &[0, 3, 5] } } else { Seqs::Decode { slots: &slots } };
+                let of = |t: &Tensor| t.narrow(0, at, len)?.contiguous();
+                let y = delta_rule(&pool, seqs, &of(&q)?, &of(&k)?, &of(&v)?, &of(&decay)?, &of(&beta)?, true, false)?;
+                assert_eq!(y.dims(), [len, hv, dv]);
+                got.extend(y.flatten_all()?.to_vec1::<f32>()?);
+            }
+            all.push(got);
+        }
+        assert!(all[0].iter().any(|x| x.abs() > 1e-3));
+        assert!(all[0].iter().zip(&all[1]).all(|(a, b)| (a - b).abs() < 1e-5), "{all:?}");
+        Ok(())
     }
 }
