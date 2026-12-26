@@ -255,7 +255,8 @@ fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
     let model = build_model(&vk, &mut rng);
     let mut prog = DeviceProgram::new(&vk, spec(&model)).unwrap();
 
-    // Sequence lengths over three steps: prefill 6 + 3, decode both, decode B.
+    // Sequence lengths over three steps: prefill 6 + 3, decode both, decode B
+    // with larger KV buffers.
     let mut hist: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
     let tables = [vec![5u32, 0, 3], vec![1u32, 4, 2]];
     let steps: [&[(usize, usize)]; 3] = [&[(0, 6), (1, 3)], &[(0, 1), (1, 1)], &[(1, 1)]];
@@ -271,6 +272,11 @@ fn resident_program_matches_cpu_reference_across_prefill_and_decode() {
             }
             last.push(positions.len() as u32 - 1);
             block_tables.push(tables[seq].clone());
+            if si == 2 {
+                // A page far out: the KV buffers grow, and what the earlier
+                // steps wrote has to move along.
+                block_tables[slot][2] = 200;
+            }
         }
         let out = prog
             .run(&StepInput { input: &input, positions: &positions, token_seq: &token_seq, last_token: &last, block_tables: &block_tables })

@@ -581,6 +581,8 @@ impl CandleBackend {
         }
         let profile_t_post_loop_start = Instant::now();
 
+        self.causal_mask_cache.lock().clear();
+
         // Update sequence lengths in KV cache after all layers have processed the batch
         for (i, &seq_id) in batch.seq_ids.iter().enumerate() {
             let start_offset = batch.cu_seqlens[i] as usize;
@@ -614,9 +616,11 @@ impl CandleBackend {
             let idx = Tensor::from_vec(last, num_seqs, logits.device())?;
             logits.squeeze(0)?.index_select(&idx, 0)?
         };
-        // Argmax on the device for every row (NaN-free rows; NaN logits are a
-        // model bug surfaced elsewhere); only `num_seqs` ids cross to the host.
-        let mut next_tokens: Vec<TokenId> = llm_kernel::fused_step::argmax_rows(&rows)?;
+        // Argmax on the device for every row; only `num_seqs` ids cross to the
+        // host. A row of nothing but NaN has no token: its logits go back, and
+        // the caller's own sampling refuses them for that sequence alone.
+        let best = llm_kernel::fused_step::argmax_rows(&rows)?;
+        let mut next_tokens: Vec<TokenId> = best.iter().map(|t| t.unwrap_or_default()).collect();
         // Rows with sampling params are drawn on the device in one batch.
         let sampled_rows: Vec<usize> = (0..num_seqs).filter(|&i| matches!(batch.sampling.get(i), Some(Some(_)))).collect();
         if !sampled_rows.is_empty() {
@@ -631,7 +635,11 @@ impl CandleBackend {
         }
         // Full rows only for sequences that sample on the host.
         let wanted: Vec<u32> = (0..num_seqs as u32)
-            .filter(|&i| batch.need_logits.is_empty() || batch.need_logits.get(i as usize).copied().unwrap_or(true))
+            .filter(|&i| {
+                batch.need_logits.is_empty()
+                    || best[i as usize].is_none()
+                    || batch.need_logits.get(i as usize).copied().unwrap_or(true)
+            })
             .collect();
         let batch_logits: Vec<Vec<f32>> = if wanted.is_empty() {
             vec![Vec::new(); num_seqs]

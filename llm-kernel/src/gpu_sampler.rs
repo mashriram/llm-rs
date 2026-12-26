@@ -42,6 +42,69 @@ fn bisect_threshold(p: &Tensor, target: &Tensor, use_mass: bool) -> Result<Tenso
     Ok(score_hi.ge(target)?.where_cond(&hi, &lo)?)
 }
 
+fn has_top_k(q: &SampleParams, vocab: usize) -> bool {
+    q.top_k > 0 && q.top_k < vocab
+}
+
+/// Gumbel noise from uniform values. The uniform is kept inside (0, 1): cuRAND
+/// draws from (0, 1], and a 1.0 would make infinite noise, which picks its
+/// token however improbable that token is.
+fn gumbel(u: &Tensor) -> Result<Tensor> {
+    Ok(u.maximum(1e-10f32)?.minimum(1.0 - f32::EPSILON / 2.0)?.log()?.neg()?.log()?.neg()?)
+}
+
+/// Scales the rows marked in `on` to a total of 1. The others stay as they
+/// are: a row's cutoffs may not depend on what another row asked for.
+fn renormalize(p: &Tensor, on: &[bool]) -> Result<Tensor> {
+    if !on.contains(&true) {
+        return Ok(p.clone());
+    }
+    let on = Tensor::from_vec(on.iter().map(|&b| u8::from(b)).collect::<Vec<_>>(), (on.len(), 1), p.device())?;
+    let sum = p.sum_keepdim(1)?;
+    Ok(p.broadcast_div(&on.where_cond(&sum, &sum.ones_like()?)?)?)
+}
+
+/// Zeroes what each row's top-k, then its top-p, cuts off (whole vocabulary).
+fn truncate(mut p: Tensor, params: &[&SampleParams]) -> Result<Tensor> {
+    let (n, vocab) = p.dims2()?;
+    // `None`: the row has no such limit, so its threshold is 0 and keeps all.
+    let cut = |p: &Tensor, limit: Vec<Option<f32>>, use_mass: bool| -> Result<Tensor> {
+        let on: Vec<f32> = limit.iter().map(|l| if l.is_some() { 1.0 } else { 0.0 }).collect();
+        let target: Vec<f32> = limit.into_iter().map(|l| l.unwrap_or(0.0)).collect();
+        let t = bisect_threshold(p, &Tensor::from_vec(target, (n, 1), p.device())?, use_mass)?;
+        let t = (t * Tensor::from_vec(on, (n, 1), p.device())?)?;
+        Ok((p * p.broadcast_ge(&t)?.to_dtype(DType::F32)?)?)
+    };
+    let top_k: Vec<bool> = params.iter().map(|q| has_top_k(q, vocab)).collect();
+    if top_k.contains(&true) {
+        let ks = params.iter().zip(&top_k).map(|(q, &on)| on.then_some(q.top_k as f32)).collect();
+        p = renormalize(&cut(&p, ks, false)?, &top_k)?;
+    }
+    if params.iter().any(|q| q.top_p < 1.0) {
+        let ps = params.iter().map(|q| (q.top_p < 1.0).then_some(q.top_p.max(0.0))).collect();
+        p = cut(&p, ps, true)?;
+    }
+    Ok(p)
+}
+
+/// [`truncate`] by rank on the top-`m` candidates `[rows, m]`, sorted from the
+/// most probable (exact CPU-sampler semantics). Values are shares of the whole
+/// distribution, so top-p also counts the mass outside the candidates.
+fn truncate_candidates(cand_p: &Tensor, params: &[SampleParams], vocab: usize) -> Result<Tensor> {
+    let (rows, m) = cand_p.dims2()?;
+    let dev = cand_p.device();
+    let ranks = Tensor::arange(0u32, m as u32, dev)?.to_dtype(DType::F32)?.unsqueeze(0)?;
+    let top_k: Vec<bool> = params.iter().map(|q| has_top_k(q, vocab)).collect();
+    let ks: Vec<f32> = params.iter().zip(&top_k).map(|(q, &on)| if on { q.top_k as f32 } else { m as f32 }).collect();
+    let k = Tensor::from_vec(ks, (rows, 1), dev)?;
+    let cp = renormalize(&(cand_p * ranks.broadcast_lt(&k)?.to_dtype(DType::F32)?)?, &top_k)?;
+    let tps: Vec<f32> = params.iter().map(|q| if q.top_p < 1.0 { q.top_p.max(0.0) } else { 2.0 }).collect();
+    let tp = Tensor::from_vec(tps, (rows, 1), dev)?;
+    // Keep token i iff the mass strictly before it is < top_p.
+    let before = (cp.cumsum(1)? - &cp)?;
+    Ok((&cp * before.broadcast_lt(&tp)?.to_dtype(DType::F32)?)?)
+}
+
 /// Sample one token per row. `logits`: `[rows, vocab]` (any float dtype);
 /// `params[r]` / `history[r]` belong to row `r` (history only matters when the
 /// repetition penalty is active).
@@ -77,6 +140,9 @@ pub fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>
         l = flat.reshape((rows, vocab))?;
     }
 
+    // NaN logits count as zero probability (same as the CPU sampler).
+    let l = l.ne(&l)?.where_cond(&Tensor::full(f32::NEG_INFINITY, (rows, vocab), &dev)?, &l)?;
+
     // Rows that are greedy after the penalty (temperature ~ 0) are argmax.
     let temps: Vec<f32> = params.iter().map(|p| if p.temperature <= 1e-5 { 1.0 } else { p.temperature }).collect();
     let greedy: Vec<bool> = params.iter().map(|p| p.temperature <= 1e-5).collect();
@@ -85,8 +151,6 @@ pub fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>
         return Ok(argmax);
     }
 
-    // NaN logits count as zero probability (same as the CPU sampler).
-    let l = l.ne(&l)?.where_cond(&Tensor::full(f32::NEG_INFINITY, (rows, vocab), &dev)?, &l)?;
     let t = Tensor::from_vec(temps, (rows, 1), &dev)?;
     let p = candle_nn::ops::softmax_last_dim(&l.broadcast_div(&t)?)?;
 
@@ -106,19 +170,8 @@ pub fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>
             let p_ok = q.top_p >= 1.0 || (q.top_k > 0 && q.top_k <= m) || mass[r] >= q.top_p;
             needs_full[r] = truncating[r] && !(k_ok && p_ok);
         }
-        // Rank masks on the candidate set (exact CPU-sampler semantics).
-        let ranks = Tensor::arange(0u32, m as u32, &dev)?.to_dtype(DType::F32)?.unsqueeze(0)?;
-        let ks: Vec<f32> = params.iter().map(|q| if q.top_k > 0 && q.top_k < vocab { q.top_k as f32 } else { m as f32 }).collect();
-        let k = Tensor::from_vec(ks, (rows, 1), &dev)?;
-        let mut cp = (cand_p.clone() * ranks.broadcast_lt(&k)?.to_dtype(DType::F32)?)?;
-        cp = cp.broadcast_div(&cp.sum_keepdim(1)?)?; // top-k renormalization
-        let tps: Vec<f32> = params.iter().map(|q| if q.top_p < 1.0 { q.top_p.max(0.0) } else { 2.0 }).collect();
-        let tp = Tensor::from_vec(tps, (rows, 1), &dev)?;
-        // Keep token i iff the mass strictly before it is < top_p.
-        let before = (cp.cumsum(1)? - &cp)?;
-        cp = (&cp * before.broadcast_lt(&tp)?.to_dtype(DType::F32)?)?;
-        let u = Tensor::rand(1e-10f32, 1.0f32, (rows, m), &dev)?;
-        let g = u.log()?.neg()?.log()?.neg()?;
+        let cp = truncate_candidates(&cand_p, params, vocab)?;
+        let g = gumbel(&Tensor::rand(0f32, 1f32, (rows, m), &dev)?)?;
         let pick = (cp.log()? + g)?.argmax_keepdim(1)?;
         let drawn: Vec<u32> = cand_i.gather(&pick.contiguous()?, 1)?.squeeze(1)?.to_vec1()?;
         for r in 0..rows {
@@ -133,22 +186,9 @@ pub fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>
     let full_rows: Vec<usize> = (0..rows).filter(|&r| !greedy[r] && (!truncating[r] || needs_full[r])).collect();
     if !full_rows.is_empty() {
         let idx = Tensor::from_vec(full_rows.iter().map(|&r| r as u32).collect::<Vec<_>>(), full_rows.len(), &dev)?;
-        let mut fp = p.index_select(&idx, 0)?;
         let fparams: Vec<&SampleParams> = full_rows.iter().map(|&r| &params[r]).collect();
-        let n = full_rows.len();
-        if fparams.iter().any(|q| q.top_k > 0 && q.top_k < vocab) {
-            let ks: Vec<f32> = fparams.iter().map(|q| if q.top_k > 0 && q.top_k < vocab { q.top_k as f32 } else { 0.0 }).collect();
-            let tk = bisect_threshold(&fp, &Tensor::from_vec(ks, (n, 1), &dev)?, false)?;
-            fp = (&fp * fp.broadcast_ge(&tk)?.to_dtype(DType::F32)?)?;
-            fp = fp.broadcast_div(&fp.sum_keepdim(1)?)?;
-        }
-        if fparams.iter().any(|q| q.top_p < 1.0) {
-            let ps: Vec<f32> = fparams.iter().map(|q| if q.top_p < 1.0 { q.top_p.max(0.0) } else { 0.0 }).collect();
-            let tpv = bisect_threshold(&fp, &Tensor::from_vec(ps, (n, 1), &dev)?, true)?;
-            fp = (&fp * fp.broadcast_ge(&tpv)?.to_dtype(DType::F32)?)?;
-        }
-        let u = Tensor::rand(1e-10f32, 1.0f32, (n, vocab), &dev)?;
-        let g = u.log()?.neg()?.log()?.neg()?;
+        let fp = truncate(p.index_select(&idx, 0)?, &fparams)?;
+        let g = gumbel(&Tensor::rand(0f32, 1f32, (full_rows.len(), vocab), &dev)?)?;
         let drawn: Vec<u32> = (fp.log()? + g)?.argmax(D::Minus1)?.to_dtype(DType::U32)?.to_vec1()?;
         for (k, &r) in full_rows.iter().enumerate() {
             out[r] = drawn[k];
@@ -197,6 +237,110 @@ mod tests {
 
     fn sp(t: f32, k: usize, p: f32, rep: f32) -> SampleParams {
         SampleParams { temperature: t, top_p: p, top_k: k, repetition_penalty: rep, max_new_tokens: 1, ignore_eos: false }
+    }
+
+    fn devices() -> Vec<Device> {
+        #[allow(unused_mut)]
+        let mut d = vec![Device::Cpu];
+        #[cfg(feature = "cuda")]
+        d.extend(Device::new_cuda(0).ok());
+        d
+    }
+
+    /// A uniform value of exactly 1 (cuRAND's range includes it) or 0 may not
+    /// decide the draw.
+    #[test]
+    fn noise_is_finite_at_both_ends_of_the_uniform_range() -> Result<()> {
+        for dev in devices() {
+            let g = gumbel(&Tensor::new(&[0f32, 1e-10, 0.5, 1.0 - f32::EPSILON / 2.0, 1.0], &dev)?)?.to_vec1::<f32>()?;
+            assert!(g.iter().all(|v| v.is_finite()), "{dev:?}: {g:?}");
+            assert!(g.windows(2).all(|w| w[0] <= w[1]), "{dev:?}: {g:?}");
+        }
+        Ok(())
+    }
+
+    /// One token holds all but ~1e-12 of the mass of a real-sized vocabulary,
+    /// so no other may appear.
+    #[test]
+    fn improbable_tokens_are_not_drawn() -> Result<()> {
+        const V: usize = 151_936;
+        for dev in devices() {
+            // The host needs seconds per step for this vocabulary.
+            let steps = if dev.is_cpu() { 2 } else { 500 };
+            let mut row = vec![0f32; V];
+            row[77] = 40.0;
+            let l = Tensor::from_vec(row.repeat(8), (8, V), &dev)?;
+            for _ in 0..steps {
+                let out = sample_rows(&l, &vec![sp(1.0, 0, 1.0, 1.0); 8], &vec![vec![]; 8])?;
+                assert_eq!(out, vec![77; 8], "{dev:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whole-vocabulary path: each row is cut by its own limits only.
+    #[test]
+    fn truncation_of_a_row_ignores_the_other_rows() -> Result<()> {
+        let p: Vec<f32> = vec![0.4, 0.3, 0.2, 0.1];
+        let cases = [sp(1.0, 0, 1.0, 1.0), sp(1.0, 0, 0.6, 1.0), sp(1.0, 2, 1.0, 1.0), sp(1.0, 3, 0.5, 1.0), sp(1.0, 0, 0.0, 1.0)];
+        let want = [
+            vec![0.4, 0.3, 0.2, 0.1],
+            vec![0.4, 0.3, 0.0, 0.0],
+            vec![4.0 / 7.0, 3.0 / 7.0, 0.0, 0.0],
+            vec![4.0 / 9.0, 3.0 / 9.0, 0.0, 0.0],
+            vec![0.4, 0.0, 0.0, 0.0],
+        ];
+        for dev in devices() {
+            let all = truncate(Tensor::from_vec(p.repeat(5), (5, 4), &dev)?, &cases.iter().collect::<Vec<_>>())?.to_vec2::<f32>()?;
+            for (i, q) in cases.iter().enumerate() {
+                let alone = truncate(Tensor::from_vec(p.clone(), (1, 4), &dev)?, &[q])?.to_vec2::<f32>()?;
+                for (got, who) in [(&all[i], "together"), (&alone[0], "alone")] {
+                    assert!(got.iter().zip(&want[i]).all(|(a, b)| (a - b).abs() < 1e-5), "{dev:?} case {i} {who}: {got:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same through `sample_rows`, where a flat distribution sends the
+    /// top-p row past the candidate set and beside a plain row.
+    #[test]
+    fn a_plain_row_keeps_its_distribution_beside_truncated_ones() -> Result<()> {
+        let row: Vec<f32> = [0.4f32, 0.3, 0.2, 0.1].iter().map(|p| p.ln()).collect();
+        // 1024 equal tokens: 90% of the mass is not within 256 candidates.
+        let wide: Vec<f32> = (0..1024).map(|i| row.get(i).copied().unwrap_or(-30.0)).collect();
+        for dev in devices() {
+            let n = 2000;
+            let l = Tensor::from_vec([wide.clone(), vec![0.0; 1024]].concat(), (2, 1024), &dev)?;
+            let mut seen = [0usize; 4];
+            for _ in 0..n {
+                let out = sample_rows(&l, &[sp(1.0, 0, 1.0, 1.0), sp(1.0, 0, 0.9, 1.0)], &[vec![], vec![]])?;
+                seen[out[0] as usize] += 1;
+            }
+            for (s, p) in seen.iter().zip([0.4, 0.3, 0.2, 0.1]) {
+                assert!((*s as f64 / n as f64 - p).abs() < 0.06, "{dev:?}: {seen:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The candidate path measures top-p against the whole distribution, not
+    /// against the candidates' share of it, whatever its neighbours ask for.
+    #[test]
+    fn top_p_counts_the_mass_outside_the_candidates() -> Result<()> {
+        // 0.3 + 0.3 and 254 candidates of 0.0001; 0.3746 lies outside them.
+        let mut cand = vec![0.0001f32; TOP_M];
+        cand[..2].fill(0.3);
+        let q = sp(1.0, 0, 0.60095, 1.0);
+        for dev in devices() {
+            for other in [None, Some(sp(1.0, 5, 1.0, 1.0)), Some(sp(1.0, 0, 1.0, 1.0))] {
+                let params: Vec<SampleParams> = std::iter::once(q.clone()).chain(other).collect();
+                let t = Tensor::from_vec(cand.repeat(params.len()), (params.len(), TOP_M), &dev)?;
+                let kept = truncate_candidates(&t, &params, 4000)?.to_vec2::<f32>()?;
+                assert_eq!(kept[0].iter().filter(|&&v| v > 0.0).count(), 12, "{dev:?} beside {:?}", params.get(1));
+            }
+        }
+        Ok(())
     }
 
     #[test]

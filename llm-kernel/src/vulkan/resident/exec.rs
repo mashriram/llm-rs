@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use wgpu::util::DeviceExt;
 
 use super::super::imp::{qparams, ResidentWeight, VulkanContext};
 use super::plan::{assign_slots, SlotPlan};
@@ -125,19 +124,11 @@ impl Program {
         if spec.block_size == 0 {
             return Err(anyhow!("device program: KV block size is 0"));
         }
-        let device = vk.device();
         let vectors = spec
             .vectors
             .iter()
-            .map(|(name, v)| {
-                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(name),
-                    contents: bytemuck::cast_slice(v),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-                (name.clone(), buf)
-            })
-            .collect();
+            .map(|(name, v)| Ok((name.clone(), vk.buffer_of(name, bytemuck::cast_slice(v), wgpu::BufferUsages::STORAGE)?)))
+            .collect::<Result<_>>()?;
         let mut kv_shapes = BTreeMap::new();
         for op in &spec.ops {
             if let DeviceOp::Attention { kv_layer, n_kv_heads, head_dim, .. } = op {
@@ -148,14 +139,14 @@ impl Program {
                 }
             }
         }
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
+        let params = vk.new_buffer(&wgpu::BufferDescriptor {
             label: Some("vk_step_params"),
             size: (dispatches.len().max(1) as u64) * PARAM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        })?;
         Ok(Self {
-            pipes: Pipelines::new(device),
+            pipes: vk.checked(|| Ok(Pipelines::new(vk.device())))?,
             vk,
             spec,
             plan,
@@ -184,16 +175,27 @@ impl Program {
     pub(super) fn run(&mut self, step: &StepInput<'_>) -> Result<Vec<f32>> {
         let dims = self.check_step(step)?;
         let max_page = step.block_tables.iter().flatten().copied().max().unwrap_or(0) as usize;
+        self.ensure_capacity(&dims, max_page + 1)?;
+        let vk = self.vk.clone();
+        let out = vk.checked(|| self.launch(step, &dims));
+        if out.is_err() {
+            // They may be what the device refused.
+            self.bind_groups.clear();
+        }
+        out
+    }
+
+    /// Records and runs the step; the buffers fit it.
+    fn launch(&mut self, step: &StepInput<'_>, dims: &StepDims) -> Result<Vec<f32>> {
+        self.upload_step(step, dims)?;
         let mut enc = self.vk.device().create_command_encoder(&Default::default());
-        self.ensure_capacity(&dims, max_page + 1, &mut enc)?;
-        self.upload_step(step, &dims)?;
         if self.bind_groups.is_empty() {
             self.bind_groups = self.build_bind_groups()?;
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             for (d, bg) in self.dispatches.iter().zip(&self.bind_groups) {
-                let (pipe, (gx, gy, gz)) = self.kernel(d, &dims);
+                let (pipe, (gx, gy, gz)) = self.kernel(d, dims);
                 if gx == 0 || gy == 0 || gz == 0 {
                     continue;
                 }
@@ -263,15 +265,15 @@ impl Program {
     }
 
     /// Grows activation, metadata, readback and KV buffers to fit the step.
-    fn ensure_capacity(&mut self, d: &StepDims, pages: usize, enc: &mut wgpu::CommandEncoder) -> Result<()> {
-        let device = self.vk.device().clone();
+    fn ensure_capacity(&mut self, d: &StepDims, pages: usize) -> Result<()> {
+        let vk = self.vk.clone();
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let limit = self.vk.max_binding();
         let mk = |label: &str, size: u64, usage| -> Result<wgpu::Buffer> {
             if size > limit {
                 return Err(anyhow!("device program: {label} needs {size} bytes, over the device's {limit}-byte binding limit"));
             }
-            Ok(device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false }))
+            vk.new_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false })
         };
 
         if d.t > self.cap_t || d.s > self.cap_s || self.slots.is_empty() {
@@ -299,31 +301,38 @@ impl Program {
         }
         let out_bytes = (self.cap_s * self.spec.values[self.spec.output].width * 4) as u64;
         if self.staging.as_ref().is_none_or(|(_, cap)| *cap < out_bytes) {
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            let buf = vk.new_buffer(&wgpu::BufferDescriptor {
                 label: Some("vk_logits_staging"),
                 size: out_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
+            })?;
             self.staging = Some((buf, out_bytes));
         }
 
         if pages > self.kv_pages {
-            // Doubling; existing pages are copied once per growth.
+            // Doubling; existing pages are copied once per growth. The copy is
+            // submitted here, not with the step: a step that fails later must
+            // not leave the other sequences with empty pages.
             let cap = pages.next_power_of_two().max(64);
             let bs = self.spec.block_size;
             let mut grown = BTreeMap::new();
             for (&layer, &(nkv, hd)) in &self.kv_shapes {
                 let words = nkv * hd / 2;
                 let bytes = (cap * bs * words * 4) as u64;
-                let k = mk("vk_kv_k", bytes, storage)?;
-                let v = mk("vk_kv_v", bytes, storage)?;
-                if let Some(old) = self.kv.get(&layer) {
-                    enc.copy_buffer_to_buffer(&old.k, 0, &k, 0, old.k.size());
-                    enc.copy_buffer_to_buffer(&old.v, 0, &v, 0, old.v.size());
-                }
-                grown.insert(layer, KvLayer { k, v, words });
+                grown.insert(layer, KvLayer { k: mk("vk_kv_k", bytes, storage)?, v: mk("vk_kv_v", bytes, storage)?, words });
             }
+            vk.checked(|| {
+                let mut enc = vk.device().create_command_encoder(&Default::default());
+                for (layer, old) in &self.kv {
+                    if let Some(new) = grown.get(layer) {
+                        enc.copy_buffer_to_buffer(&old.k, 0, &new.k, 0, old.k.size());
+                        enc.copy_buffer_to_buffer(&old.v, 0, &new.v, 0, old.v.size());
+                    }
+                }
+                vk.queue().submit(Some(enc.finish()));
+                Ok(())
+            })?;
             self.kv = grown;
             self.kv_pages = cap;
             self.bind_groups.clear();

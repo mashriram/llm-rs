@@ -72,7 +72,7 @@ impl CandleBackend {
             }
         }
         for fmt in vk.resident_formats() {
-            vk.warm_pipelines(fmt);
+            vk.warm_pipelines(fmt)?;
         }
         // First dispatch on a fresh buffer pays the driver's residency cost
         // (measured ~14x a warm GEMV); take it here, not in the first prefill.
