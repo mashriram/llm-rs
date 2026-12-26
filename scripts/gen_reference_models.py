@@ -93,6 +93,12 @@ TRACED = {
     "deepseek_v32_traced": ("deepseek_v32", dict(
         num_attention_heads=2, num_key_value_heads=2, first_k_dense_replace=2, q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4,
         qk_nope_head_dim=4, v_head_dim=8, index_topk=8, index_head_dim=8, index_n_heads=2), {}),
+    # Layers with states: per key channel, per head in blocks, per channel.
+    "kimi_linear_traced": ("kimi_linear", dict(
+        num_attention_heads=2, num_key_value_heads=2, first_k_dense_replace=2, q_lora_rank=8, kv_lora_rank=8, qk_rope_head_dim=4,
+        qk_nope_head_dim=4, v_head_dim=8, linear_num_heads=2, linear_head_dim=8), {}),
+    "minimax_traced": ("minimax", dict(num_attention_heads=2, num_key_value_heads=1, head_dim=8, block_size=8), {}),
+    "rwkv_traced": ("rwkv", dict(attention_hidden_size=16), {}),
 }
 # Of these a .gguf file too.
 GGUF = ["llama_llama3", "phi3_longrope", "smollm3", "gemma3", "gemma2_softcap", "olmo2", "nemotron", "starcoder2"]

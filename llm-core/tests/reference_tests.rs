@@ -60,7 +60,7 @@ fn logits_match_the_reference_models() -> Result<()> {
 #[test]
 fn sequences_of_a_batch_do_not_mix() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference");
-    for name in ["llama_linear", "mistral_window", "deepseek_v32_traced"] {
+    for name in ["llama_linear", "mistral_window", "deepseek_v32_traced", "kimi_linear_traced", "minimax_traced", "rwkv_traced"] {
         let b = reference::load(&root.join(name))?;
         let tokens = reference::expected(&root.join(name))?.tokens;
         let block = b.kv_cache_config().block_size.max(1);
