@@ -149,6 +149,44 @@ class Tests(unittest.TestCase):
         self.refused(lambda h, p: attention(h, lambda s, t: causal(s - distance(t) ** 2 / 100, t)), why)
         self.refused(lambda h, p: attention(h, lambda s, t: causal(torch.tanh(s), t)), why)
 
+    def test_decayed_sums_hold_beyond_the_block_they_were_traced_for(self):
+        """Attention without a softmax, in a first block of 16 tokens and on
+        a state that starts as zero."""
+        x._define_primitives()
+        rate = torch.tensor([0.5, 0.9, 0.99, 1.0])[:, None, None]
+        back = lambda n: torch.arange(n)[:, None] - torch.arange(n)[None]
+
+        def exported(fade, n=16):
+            table = torch.where(back(n) >= 0, fade(back(n).clamp(min=0).float()), 0.0)
+
+            def mix(h, p):
+                end = torch.sym_min(h.shape[1], n)
+                q = h.view(1, -1, 4, 4).transpose(1, 2)[:, :, :end]
+                y = (q @ q.transpose(-1, -2) * table[:, :end, :end]) @ q + q @ torch.zeros(1, 4, 4, 4)
+                return y.transpose(1, 2).reshape(1, -1, 16)
+
+            ids = torch.tensor([[1, 2, 3, 4]])
+            dims = {k: {1: torch.export.Dim.DYNAMIC} for k in ("input_ids", "position_ids")}
+            ep = torch.export.export(Tiny(mix).eval(), (ids, torch.arange(4)[None]), dynamic_shapes=dims, strict=False).run_decompositions()
+            length = next(str(k.meta["val"].shape[1]) for k in ep.graph.nodes if k.name == ep.graph_signature.user_inputs[0])
+            x.drop_block_ends(ep, n)
+            x.drop_zeros(ep)
+            return ep, x.decayed_sums(ep, length, n)
+
+        ep, found = exported(lambda d: rate**d)
+        self.assertEqual(found, 1)
+        got = x._Evaluate(ep, 50, mixed=True)(next(n for n in ep.graph.nodes if n.op == "output").args[0][0])
+
+        def whole(h, p):
+            q = h.view(1, -1, 4, 4).transpose(1, 2)
+            fade = torch.where(back(50) >= 0, rate ** back(50).clamp(min=0).float(), 0.0)
+            return ((q @ q.transpose(-1, -2) * fade) @ q).transpose(1, 2).reshape(1, -1, 16)
+
+        want = Tiny(whole)(x._other_tokens(ep, 50), None)
+        self.assertLess(float((got - want).abs().max() / want.abs().max()), 1e-5)
+        # Another way to fade is no recurrence of this kind.
+        self.assertEqual(exported(lambda d: 1 / (1 + d * rate))[1], 0)
+
     def test_forms_of_attention_functions(self):
         module = torch.nn.Module()
         module.sinks = torch.nn.Parameter(torch.tensor([0.3, -0.2, 0.1, 2.0]))
