@@ -1,6 +1,8 @@
 //! Synthetic HF checkpoints for integration tests.
 #![allow(dead_code)]
 
+pub mod reference;
+
 use anyhow::Result;
 use candle_core::{Device, Tensor};
 use std::collections::HashMap;

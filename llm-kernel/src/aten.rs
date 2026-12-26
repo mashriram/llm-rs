@@ -864,7 +864,12 @@ where
         "cumsum" => {
             let x = c.t(0, "self")?;
             let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
-            single(x.cumsum(d)?)
+            if x.dtype().is_float() {
+                single(x.cumsum(d)?)
+            } else {
+                // Counts, as i64 like torch; candle sums floats only.
+                single(x.to_dtype(DType::F32)?.cumsum(d)?.to_dtype(DType::I64)?)
+            }
         }
         "_softmax" | "softmax" | "_log_softmax" | "log_softmax" => {
             let x = c.t(0, "self")?;

@@ -44,31 +44,36 @@ pub enum MicroscalingFormat {
     NvFp4 { block_size: usize },
     MxFp4 { block_size: usize },
     MxFp8 { block_size: usize },
-    Ternary,
+    /// `divided`: the stored scale divides the weight.
+    Ternary { divided: bool },
 }
 
 /// Detect NVFP4, MXFP4, MXFP8, or BitNet/Ternary from HF `config.json`.
-pub fn detect_microscaling_quant(config: &serde_json::Value) -> Option<MicroscalingFormat> {
-    let qc = config.get("quantization_config")?;
-    let method = qc.get("quant_method").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-    let fmt = qc.get("format").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-
-    if method == "nvfp4" || fmt == "nvfp4-pack-quantized" || method == "modelopt" && fmt.contains("nvfp4") {
-        let bs = qc.get("group_size").or_else(|| qc.get("block_size")).and_then(|v| v.as_u64()).unwrap_or(16) as usize;
-        return Some(MicroscalingFormat::NvFp4 { block_size: bs.max(1) });
-    }
-    if method == "mxfp4" || fmt.contains("mxfp4") {
-        let bs = qc.get("group_size").or_else(|| qc.get("block_size")).and_then(|v| v.as_u64()).unwrap_or(32) as usize;
-        return Some(MicroscalingFormat::MxFp4 { block_size: bs.max(1) });
-    }
-    if method == "mxfp8" || fmt.contains("mxfp8") {
-        let bs = qc.get("group_size").or_else(|| qc.get("block_size")).and_then(|v| v.as_u64()).unwrap_or(32) as usize;
-        return Some(MicroscalingFormat::MxFp8 { block_size: bs.max(1) });
-    }
-    if method == "bitnet" || method == "ternary" || method == "bitlinear" || fmt.contains("ternary") {
-        return Some(MicroscalingFormat::Ternary);
-    }
-    None
+pub fn detect_microscaling_quant(config: &serde_json::Value) -> Result<Option<MicroscalingFormat>> {
+    let Some(qc) = config.get("quantization_config") else { return Ok(None) };
+    let text = |k: &str| qc.get(k).and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    let (method, fmt, algo) = (text("quant_method"), text("format"), text("quant_algo"));
+    let group = |default: u64| -> usize {
+        let weights = qc.get("config_groups").and_then(|g| g.as_object()?.values().next()?.get("weights"));
+        let size = qc.get("group_size").or_else(|| qc.get("block_size")).or_else(|| weights?.get("group_size"));
+        size.and_then(|v| v.as_u64()).filter(|&g| g > 0).unwrap_or(default) as usize
+    };
+    let is = |name: &str| method == name || fmt.contains(name) || algo == name;
+    Ok(Some(if is("nvfp4") {
+        MicroscalingFormat::NvFp4 { block_size: group(16) }
+    } else if is("mxfp4") {
+        MicroscalingFormat::MxFp4 { block_size: group(32) }
+    } else if is("mxfp8") {
+        MicroscalingFormat::MxFp8 { block_size: group(32) }
+    } else if matches!(method.as_str(), "bitnet" | "ternary" | "bitlinear") || fmt.contains("ternary") {
+        if text("quantization_mode") == "online" {
+            return Err(anyhow!("BitNet checkpoints with unpacked weights (quantization_mode \"online\") are not supported"));
+        }
+        // The two layer types of transformers use the scale in opposite ways.
+        MicroscalingFormat::Ternary { divided: text("linear_class") != "autobitlinear" }
+    } else {
+        return Ok(None);
+    }))
 }
 
 /// Dequantize an NVFP4 weight (`U8` packed 2 E2M1 nibbles/byte, `[out, in/2]`)
@@ -184,10 +189,12 @@ pub fn dequantize_mxfp8_linear(
 }
 
 /// Dequantize a BitNet / 1.58-bit ternary weight (`U8` packing 4 2-bit trits
-/// per byte: `0 -> -1, 1 -> 0, 2 -> +1`) with an optional scalar or per-row `weight_scale`.
+/// per byte: `0 -> -1, 1 -> 0, 2 -> +1`) with an optional scalar or per-row `weight_scale`,
+/// which `divided` weights are divided by.
 pub fn dequantize_ternary_linear(
     weight_u8: &Tensor,
     weight_scale: Option<&Tensor>,
+    divided: bool,
     device: &Device,
 ) -> Result<Tensor> {
     let (packed_rows, cols) = weight_u8.dims2()?;
@@ -220,7 +227,7 @@ pub fn dequantize_ternary_linear(
                 } else {
                     scales[0]
                 };
-                out[r * in_features + c] = trit * s;
+                out[r * in_features + c] = if divided { trit / s } else { trit * s };
             }
         }
     }
@@ -230,6 +237,20 @@ pub fn dequantize_ternary_linear(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_are_found_wherever_the_config_names_them() -> Result<()> {
+        let of = |q: serde_json::Value| detect_microscaling_quant(&serde_json::json!({"quantization_config": q}));
+        let nvfp4 = Some(MicroscalingFormat::NvFp4 { block_size: 16 });
+        assert_eq!(of(serde_json::json!({"quant_method": "modelopt", "quant_algo": "NVFP4"}))?, nvfp4);
+        assert_eq!(of(serde_json::json!({"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"}))?, nvfp4);
+        assert_eq!(of(serde_json::json!({"quant_method": "compressed-tensors", "format": "pack-quantized"}))?, None);
+        let bitnet = |class: &str| of(serde_json::json!({"quant_method": "bitnet", "linear_class": class, "quantization_mode": "offline"}));
+        assert_eq!(bitnet("bitlinear")?, Some(MicroscalingFormat::Ternary { divided: true }));
+        assert_eq!(bitnet("autobitlinear")?, Some(MicroscalingFormat::Ternary { divided: false }));
+        assert!(of(serde_json::json!({"quant_method": "bitnet", "quantization_mode": "online"})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_e8m0_powers_of_two() {
@@ -264,7 +285,7 @@ mod tests {
         let byte: u8 = 0 | (1 << 2) | (2 << 4) | (0 << 6);
         let w = Tensor::from_vec(vec![byte], (1, 1), &Device::Cpu).unwrap();
         let s = Tensor::from_vec(vec![0.5f32], 1, &Device::Cpu).unwrap();
-        let out = dequantize_ternary_linear(&w, Some(&s), &Device::Cpu)
+        let out = dequantize_ternary_linear(&w, Some(&s), false, &Device::Cpu)
             .unwrap()
             .to_vec2::<f32>()
             .unwrap();

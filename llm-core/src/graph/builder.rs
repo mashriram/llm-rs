@@ -522,6 +522,7 @@ pub fn build_graph(meta: &ModelMeta, group: &TensorGroupMap) -> ComputeGraph {
                 experts,
                 packed_experts,
                 shared_expert,
+                shared_expert_gate: layer.moe_shared_expert_gate.clone(),
                 top_k,
                 norm_topk_prob: meta.norm_topk_prob,
                 act: meta.hidden_act,
