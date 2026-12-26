@@ -68,6 +68,14 @@ impl GraphIr {
         Ok(())
     }
 
+    /// The model's sizes, see [`crate::model::config::parse_traced`].
+    pub fn model_meta(&self, dir: &Path) -> Result<crate::types::ModelMeta> {
+        let sizes = self.meta.get("config").ok_or_else(|| {
+            anyhow!("{GRAPH_IR_FILENAME} was traced by an older version and has no sizes of the model; delete it to have it traced again")
+        })?;
+        crate::model::config::parse_traced(sizes, &dir.join("config.json"))
+    }
+
     pub fn to_file(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let json = serde_json::to_string_pretty(self)?;

@@ -24,6 +24,7 @@ export fails loudly if they disagree.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import inspect
 import json
 import math
@@ -51,6 +52,8 @@ def lower_exported_program(
     strip_prefix: str = "",
     reuse_weights: set[str] | None = None,
     sym_seq_name: str | None = None,
+    attention: dict | None = None,
+    positions: dict | None = None,
 ):
     """Lower a decomposed `torch.export.ExportedProgram` to IR ops.
 
@@ -58,9 +61,13 @@ def lower_exported_program(
     tensors that must be saved alongside the graph. When `reuse_weights` is
     provided, parameters whose checkpoint name (after `strip_prefix`) already
     exists in the model's `.safetensors` files are referenced directly with
-    zero weight duplication.
+    zero weight duplication. `attention` ([`classify_attention`]) and
+    `positions` ([`absolute_positions`]) describe nodes by name; only what the
+    outputs need is written.
     """
     import torch
+
+    attention, positions = attention or {}, positions or {}
 
     sig = ep.graph_signature
     state = dict(ep.state_dict)
@@ -112,54 +119,51 @@ def lower_exported_program(
         weights[name] = tensor.detach().contiguous().clone()
         return ("weight", name)
 
-    def is_sym_seq(x) -> bool:
-        if sym_seq_name is None:
-            return False
+    def int_arg(x, target):
+        """`(a, b)` for the integer `a * seq_len + b`, or None."""
         if isinstance(x, torch.fx.Node):
-            return refs.get(x.name, (None, None))[0] == "sym_seq"
-        return isinstance(x, torch.SymInt) and str(x) == sym_seq_name
+            kind, v = refs.get(x.name, (None, None))
+            if kind == "sym":
+                return v
+            return (0, int(v)) if kind == "const" and isinstance(v, int) else None
+        if isinstance(x, torch.SymInt):
+            return _linear_in_seq(x, sym_seq_name, target)
+        return (0, int(x)) if isinstance(x, int) and not isinstance(x, bool) else None
+
+    def int_json(ab):
+        a, b = ab
+        if a == 0:
+            return {"kind": "Int", "v": b}
+        # Resolved at runtime from input_ids.dim(1).
+        return {"kind": "Int", "v": SYM_SEQ_LEN} if ab == (1, 0) else {"kind": "SymInt", "v": [a, b]}
 
     def conv(a, *, target: str = ""):
         if isinstance(a, torch.fx.Node):
             kind, name = refs[a.name]
             if kind == "const":
                 return conv(name, target=target)
-            if kind == "sym_seq":
-                # Dynamic sequence length sentinel (-1000001) resolved at runtime from input_ids.dim(1).
-                return {"kind": "Int", "v": -1000001}
+            if kind == "sym":
+                return int_json(name)
             return {"kind": "Weight" if kind == "weight" else "Act", "v": name}
         if isinstance(a, torch.SymInt):
-            if sym_seq_name is not None and str(a) == sym_seq_name:
-                return {"kind": "Int", "v": -1000001}
-            if hasattr(a, "node") and hasattr(a.node, "hint"):
-                return {"kind": "Int", "v": int(a.node.hint)}
-            _fail(f"unsupported SymInt {a!r} in {target}")
+            return int_json(_linear_in_seq(a, sym_seq_name, target))
         if isinstance(a, (list, tuple)):
-            if any(is_sym_seq(x) for x in a):
-                out_ints = []
-                for x in a:
-                    if is_sym_seq(x):
-                        out_ints.append(-1000001)
-                    elif isinstance(x, torch.fx.Node) and refs.get(x.name, (None,))[0] == "const":
-                        out_ints.append(int(refs[x.name][1]))
-                    elif isinstance(x, int):
-                        out_ints.append(int(x))
-                    elif isinstance(x, torch.SymInt) and hasattr(x, "node") and hasattr(x.node, "hint"):
-                        out_ints.append(int(x.node.hint))
-                    else:
-                        _fail(f"unsupported mixed sym list element {x!r} in {target}")
-                return {"kind": "Ints", "v": out_ints}
+            ints = [int_arg(x, target) for x in a]
+            if a and all(x is not None for x in ints):
+                if all(x[0] == 0 or x == (1, 0) for x in ints):
+                    return {"kind": "Ints", "v": [b if a == 0 else SYM_SEQ_LEN for a, b in ints]}
+                return {"kind": "SymInts", "v": [list(x) for x in ints]}
             if all(isinstance(x, torch.fx.Node) for x in a) and a:
                 return {"kind": "Acts", "v": [conv(x, target=target) for x in a]}
             if all(isinstance(x, bool) for x in a) and a:
                 return {"kind": "Bools", "v": list(a)}
-            if all(isinstance(x, int) and not isinstance(x, bool) for x in a):
-                return {"kind": "Ints", "v": [int(x) for x in a]}
+            if not a:
+                return {"kind": "Ints", "v": []}
             if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in a):
                 return {"kind": "Floats", "v": [float(x) for x in a]}
             if all(x is None or isinstance(x, torch.fx.Node) for x in a):
                 return {"kind": "OptActs", "v": [None if x is None else conv(x, target=target) for x in a]}
-            _fail(f"unsupported list argument {a!r}")
+            _fail(f"unsupported list argument {a!r} of {target}")
         if a is None:
             return {"kind": "None"}
         if isinstance(a, bool):
@@ -180,8 +184,11 @@ def lower_exported_program(
             return {"kind": "Str", "v": a}
         _fail(f"unsupported argument {a!r} ({type(a).__name__})")
 
+    live = _live_nodes(ep.graph, attention, positions)
     outputs = []
     for node in ep.graph.nodes:
+        if node.op != "output" and node.name not in live:
+            continue
         if node.op == "placeholder":
             if node.name in refs or not node.users:
                 continue
@@ -201,37 +208,39 @@ def lower_exported_program(
                 refs[node.name] = ("act", f"{name}.{idx}")
                 continue
             target = str(node.target)
+            if node.name in positions:
+                shape, offset = positions[node.name]
+                view = {"op": "Aten", "target": "aten.view.default", "kwargs": {}, "outputs": [node.name],
+                        "args": [{"kind": "Act", "v": "position_ids"}, {"kind": "Ints", "v": shape}]}
+                if offset:
+                    view["outputs"] = [node.name + ".at"]
+                    ops.append(view)
+                    view = {"op": "Aten", "target": "aten.add.Scalar", "kwargs": {}, "outputs": [node.name],
+                            "args": [{"kind": "Act", "v": node.name + ".at"}, {"kind": "Int", "v": offset}]}
+                ops.append(view)
+                refs[node.name] = ("act", node.name)
+                continue
+            if node.name in attention:
+                ops.append({"op": "Aten", "target": target, "args": [conv(a) for a in node.args[:3]],
+                            "kwargs": {k: conv(v) for k, v in attention[node.name].items()}, "outputs": [node.name]})
+                refs[node.name] = ("act", node.name)
+                continue
             # Assertion / guard ops with no tensor users (e.g. torch._assert_scalar,
             # aten._assert_tensor_metadata) are compile-time shape checks.
             if not node.users and any(k in target for k in ("_assert", "_check", "constrain")):
                 continue
-            # Track dynamic seq_len SymInt (e.g. aten.sym_size.int(input_ids, 1)).
+            # Shape arithmetic becomes a number or a multiple of the length;
+            # anything else about the length would be frozen at the example's.
             val = node.meta.get("val")
-            if target == "aten.sym_size.int":
-                if sym_seq_name is not None and isinstance(val, torch.SymInt) and str(val) == sym_seq_name:
-                    refs[node.name] = ("sym_seq", sym_seq_name)
-                elif isinstance(val, int):
-                    refs[node.name] = ("const", int(val))
-                elif hasattr(val, "node") and hasattr(val.node, "hint"):
-                    refs[node.name] = ("const", int(val.node.hint))
-                else:
-                    _fail(f"unsupported sym_size.int val={val!r}")
-                continue
-            # Scalar Python/SymInt ops (e.g. operator.ge/add/mul on shape ints)
-            # that evaluate to a concrete Python scalar during export.
-            if not target.startswith(("aten.", "llm.")):
-                if sym_seq_name is not None and isinstance(val, torch.SymInt) and str(val) == sym_seq_name:
-                    refs[node.name] = ("sym_seq", sym_seq_name)
-                    continue
+            if target == "aten.sym_size.int" or not target.startswith(("aten.", "llm.")):
                 if isinstance(val, (bool, int, float)):
                     refs[node.name] = ("const", val)
-                    continue
-                if hasattr(val, "node") and hasattr(val.node, "hint"):
-                    refs[node.name] = ("const", val.node.hint)
-                    continue
-                if not node.users:
-                    continue
-                _fail(f"non-ATen op after decomposition: {target} (val={val!r})")
+                elif isinstance(val, torch.SymInt):
+                    ab = _linear_in_seq(val, sym_seq_name, target)
+                    refs[node.name] = ("const", ab[1]) if ab[0] == 0 else ("sym", ab)
+                else:
+                    _fail(f"the model computes with {target} (val={val!r}), which a graph for every length cannot hold")
+                continue
             args = [conv(a, target=target) for a in node.args]
             kwargs = {k: conv(v, target=target) for k, v in node.kwargs.items()}
             multi = isinstance(val, (tuple, list))
@@ -245,6 +254,258 @@ def lower_exported_program(
         else:
             _fail(f"unsupported fx node kind {node.op}")
     return ops, outputs, weights
+
+
+# --------------------------------------------------------------------------
+# What a traced decoder does with other tokens
+# --------------------------------------------------------------------------
+
+SYM_SEQ_LEN = -1000001
+
+
+def _linear_in_seq(x, sym_seq_name, what):
+    """`(a, b)` with `x == a * seq_len + b`; fails for any other dependence."""
+    import torch
+
+    if not isinstance(x, torch.SymInt):
+        return (0, int(x))
+    expr = x.node.expr
+    if not expr.free_symbols:
+        return (0, int(expr))
+    names = {str(f): f for f in expr.free_symbols}
+    if set(names) == {sym_seq_name}:
+        s = names[sym_seq_name]
+        b = expr.subs(s, 0)
+        a = expr.subs(s, 1) - b
+        if a.is_Integer and b.is_Integer and (expr - a * s - b).expand() == 0:
+            return (int(a), int(b))
+    _fail(f"the model uses the size {expr} in {what}, which is not a multiple of the text's length")
+
+
+def _live_nodes(graph, attention, positions) -> set:
+    """Names of the nodes the outputs need, without what `attention` and
+    `positions` stand for."""
+    import torch
+
+    live = set()
+    todo = [n for n in graph.nodes if n.op == "output"]
+    todo += [n for n in graph.nodes if n.op == "placeholder" and n.name in ("input_ids", "position_ids")]
+    while todo:
+        n = todo.pop()
+        if n.name in live:
+            continue
+        live.add(n.name)
+        if n.name in positions:
+            continue
+        if n.name in attention:
+            todo += [a for a in n.args[:3] if isinstance(a, torch.fx.Node)]
+        else:
+            todo += n.all_input_nodes
+    return live
+
+
+class _Evaluate:
+    """Values of single nodes of an exported program for a text of `length`."""
+
+    def __init__(self, ep, length, literals=None):
+        import torch
+
+        self.literals = literals or {}
+        sig = ep.graph_signature
+        # An id that no literal of the graph (a padding id, say) equals.
+        token = next(i for i in range(3, 1000) if i not in self.literals)
+        users = list(sig.user_inputs)
+        self.env = {users[0]: torch.full((1, length), token), users[1]: torch.arange(length)[None]}
+        names = {**sig.inputs_to_parameters, **sig.inputs_to_buffers, **(sig.inputs_to_lifted_tensor_constants or {})}
+        self.stored = {k: ep.state_dict[v] if v in ep.state_dict else ep.constants[v] for k, v in names.items()}
+
+    def __call__(self, node):
+        import torch
+
+        todo = [node]
+        while todo:
+            n = todo[-1]
+            missing = [i for i in n.all_input_nodes if i.name not in self.env]
+            if n.name in self.env or missing:
+                todo.pop() if n.name in self.env else todo.extend(missing)
+                continue
+            if n.op == "placeholder":
+                v = self.stored[n.name]
+                if v.numel() == 1 and not v.is_floating_point() and v.dtype != torch.bool:
+                    v = torch.full_like(v, self.literals.get(int(v), int(v)))
+                self.env[n.name] = v
+            else:
+                small = lambda x: self.literals.get(x, x) if type(x) is int else x
+                resolve = lambda x: self.env[x.name] if isinstance(x, torch.fx.Node) else small(x)
+                args = torch.fx.map_arg(n.args, lambda x: x)
+                args = torch.utils._pytree.tree_map(resolve, args, is_leaf=lambda x: isinstance(x, torch.fx.Node))
+                kwargs = torch.utils._pytree.tree_map(resolve, dict(n.kwargs), is_leaf=lambda x: isinstance(x, torch.fx.Node))
+                with torch.no_grad():
+                    self.env[n.name] = n.target(*args, **kwargs)
+            todo.pop()
+        return self.env[node.name]
+
+
+def _ancestors(node, stop=lambda n: False):
+    seen, todo = {}, [node]
+    while todo:
+        n = todo.pop()
+        if n.name not in seen:
+            seen[n.name] = n
+            if not stop(n):
+                todo += n.all_input_nodes
+    return seen.values()
+
+
+def _allowed(mask):
+    """A mask as a boolean matrix (query, key), or None when it is more than that."""
+    import torch
+
+    if mask.dtype != torch.bool:
+        if not bool(((mask == 0) | (mask < -1e9)).all()):
+            return None
+        mask = mask == 0
+    m = mask.reshape(-1, *mask.shape[-2:])
+    return m[0] if bool((m == m[0]).all()) else None
+
+
+def _window(allowed):
+    """How many tokens up to its own one each query sees: 0 for all, None when
+    the mask is not of that kind."""
+    import torch
+
+    n = allowed.shape[-1]
+    full = torch.ones(n, n, dtype=torch.bool).tril()
+    if allowed.shape != full.shape:
+        return None
+    if torch.equal(allowed, full):
+        return 0
+    w = int(allowed[-1].sum())
+    return w if torch.equal(allowed, full.triu(1 - w)) else None
+
+
+def _kv_heads(key) -> int:
+    """Heads of the keys before they were repeated for the queries (the chain
+    `unsqueeze(2), expand, [clone], view`, which the runtime leaves out)."""
+    n = key
+    for want in ("view", "clone", "expand", "unsqueeze"):
+        if n.op != "call_function" or f"aten.{want}." not in str(n.target).replace("_unsafe_view", "view"):
+            if want == "clone":
+                continue
+            return int(key.meta["val"].shape[1])
+        if want == "unsqueeze" and n.args[1] != 2:
+            return int(key.meta["val"].shape[1])
+        n = n.args[0]
+    return int(n.meta["val"].shape[1])
+
+
+def classify_attention(ep) -> dict:
+    """For each attention of the graph, by node name, what the runtime needs
+    instead of a mask of one fixed text: `is_causal`, `head_dim`, `scale` and
+    the `window` of a sliding one. Fails for every other kind of mask."""
+    import torch
+
+    masks, out = {}, {}
+
+    def window_of(mask):
+        # Windows are literals of the mask's own computation. Small numbers in
+        # place of large ones show their effect in a small mask; two choices
+        # tell which literal it is.
+        literals = set()
+        stored = _Evaluate(ep, 1).stored
+        for n in _ancestors(mask):
+            for a in torch.utils._pytree.tree_leaves((n.args, dict(n.kwargs))):
+                if type(a) is int:
+                    literals.add(a)
+            if n.name in stored and stored[n.name].numel() == 1 and not stored[n.name].is_floating_point():
+                literals.add(int(stored[n.name]))
+        large = sorted(x for x in literals if 40 < x < 2**40)
+        found = []
+        for first in (24, 27):
+            small = {x: first + 7 * i for i, x in enumerate(large)}
+            try:
+                allowed = _allowed(_Evaluate(ep, max([48, *small.values()]) + 9, small)(mask))
+            except RuntimeError:  # sizes of the model take part: no plain mask
+                return None
+            found.append((None if allowed is None else _window(allowed), small))
+        (w, small), (w2, small2) = found
+        if w is None or w2 is None:
+            return None
+        if w == w2:
+            return w
+        for x in large:
+            if w - small[x] == w2 - small2[x] and abs(w - small[x]) <= 1:
+                return x + w - small[x]
+        return None
+
+    for n in ep.graph.nodes:
+        if n.op != "call_function" or "scaled_dot_product" not in str(n.target):
+            continue
+        names = ["query", "key", "value", "attn_mask", "dropout_p", "is_causal"]
+        a = {**dict(zip(names, n.args)), **n.kwargs}
+        q, k = a["query"].meta["val"].shape, a["key"].meta["val"].shape
+        if len(q) != 4 or str(q[2]) != str(k[2]) or isinstance(q[2], int):
+            _fail(f"attention between texts of different lengths ({tuple(q)}, {tuple(k)}) is not supported")
+        mask = a.get("attn_mask")
+        if mask is None:
+            if not a.get("is_causal"):
+                _fail("the model's tokens attend to later ones: only causal decoders are supported")
+            window = 0
+        else:
+            if mask.name not in masks:
+                masks[mask.name] = window_of(mask)
+            window = masks[mask.name]
+            if window is None:
+                _fail("the model's attention uses a mask or bias other than causal or sliding-window attention, which is not supported")
+        info = {"is_causal": True, "head_dim": int(q[3]), "kv_heads": _kv_heads(a["key"])}
+        if a.get("scale") is not None:
+            info["scale"] = float(a["scale"])
+        if window:
+            info["window"] = window
+        out[n.name] = info
+    return out
+
+
+def absolute_positions(ep, sym_seq_name) -> dict:
+    """Nodes that count the text's tokens themselves (`arange(seq_len) + c`),
+    by name with their shape and `c`. Texts are run in pieces and several at
+    once, so `position_ids` has to stand in for them."""
+    import torch
+
+    inputs = set(ep.graph_signature.user_inputs)
+    only_shape = lambda n: any(k in str(n.target) for k in ("sym_size", "_like", "new_"))
+    of_length, out = set(), {}
+    for n in ep.graph.nodes:
+        if n.op != "call_function":
+            continue
+        clean = only_shape(n) or all(i.name in of_length or (i.op == "placeholder" and i.name not in inputs) for i in n.all_input_nodes)
+        if not clean:
+            continue
+        of_length.add(n.name)
+        v = n.meta.get("val")
+        if not isinstance(v, torch.Tensor) or v.is_floating_point() or v.dtype == torch.bool:
+            continue
+        if [str(d) for d in v.shape if str(d) != "1"] != [sym_seq_name]:
+            continue
+        starts = []
+        for length in (9, 14):
+            got = _Evaluate(ep, length)(n).reshape(-1)
+            starts.append(int(got[0]) if torch.equal(got - got[0], torch.arange(length)) else None)
+        if starts[0] is not None and starts[0] == starts[1]:
+            out[n.name] = ([1 if isinstance(d, int) else SYM_SEQ_LEN for d in v.shape], starts[0])
+    return out
+
+
+def check_tokens_stay_apart(ep, attention, positions, sym_seq_name) -> None:
+    """Fails when an op other than the known ones relates tokens to each other."""
+    import torch
+
+    live = _live_nodes(ep.graph, attention, positions)
+    for n in ep.graph.nodes:
+        v = n.meta.get("val")
+        if n.op == "call_function" and n.name in live and isinstance(v, torch.Tensor):
+            if sum(sym_seq_name in str(d) for d in v.shape) > 1:
+                _fail(f"the model relates tokens to each other in its own code ({n.target}), not through a supported attention or recurrence")
 
 
 # --------------------------------------------------------------------------
@@ -437,6 +698,21 @@ def _safetensor_keys(model_dir: Path) -> set[str]:
     return keys
 
 
+def _main_dtype(model_dir: Path):
+    """The floating-point type of most of the checkpoint's tensors."""
+    import torch
+    from collections import Counter
+    from safetensors import safe_open
+
+    count = Counter()
+    for p in sorted(model_dir.glob("*.safetensors")):
+        if ".ir." not in p.name:
+            with safe_open(str(p), framework="pt", device="cpu") as f:
+                count.update(f.get_slice(k).get_dtype() for k in f.keys())
+    known = {"F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32}
+    return next((known[t] for t, _ in count.most_common() if t in known), None)
+
+
 # --------------------------------------------------------------------------
 # Opaque stateful SSM primitives
 # --------------------------------------------------------------------------
@@ -452,56 +728,90 @@ def _safetensor_keys(model_dir: Path) -> set[str]:
 # never per model. Eager behaviour is unchanged (each op calls the original
 # reference implementation), and export still checks logits against eager HF.
 
-# hook global name -> (installer key)
-SSM_PRIMITIVE_HOOKS = {
+# name of the function in the modeling modules -> which primitive replaces it
+PRIMITIVE_HOOKS = {
     "causal_conv1d_fn": "causal_conv1d",
     "torch_chunk_gated_delta_rule": "gated_delta_rule",
     "torch_recurrent_gated_delta_rule": "gated_delta_rule",
+    "mamba2_chunk_scan": "mamba2_scan",
+    "mamba_selective_scan": "selective_scan",
 }
 
+_REFERENCE: dict = {}  # primitive -> transformers' own function
 
-def _install_opaque_ssm_primitives() -> list[str]:
-    """Patch every loaded transformers modeling module's SSM hooks with opaque
-    `llm::*` custom ops. Returns the list of patched `module.hook` names."""
+
+def _define_primitives() -> None:
     import torch
 
-    originals: dict[str, object] = {}
-    patched: list[str] = []
-    modules = [m for n, m in list(sys.modules.items()) if n.startswith("transformers.models.") and m is not None]
-    for mod in modules:
-        for hook in SSM_PRIMITIVE_HOOKS:
-            fn = getattr(mod, hook, None)
-            if callable(fn) and hook not in originals:
-                originals[hook] = fn
-    if not originals:
-        return patched
+    if hasattr(torch.ops.llm, "expert_linear"):
+        return
 
-    ns = "llm"
-    if not hasattr(torch.ops, ns) or not hasattr(getattr(torch.ops, ns), "causal_conv1d"):
-        conv_ref = originals.get("causal_conv1d_fn")
-        gdr_ref = originals.get("torch_chunk_gated_delta_rule") or originals.get("torch_recurrent_gated_delta_rule")
+    @torch.library.custom_op("llm::causal_conv1d", mutates_args=(), schema="(Tensor x, Tensor weight, Tensor? bias, str activation) -> Tensor")
+    def causal_conv1d(x, weight, bias, activation):
+        """x [B, C, T], weight [C, K]: causal depthwise conv (+ activation)."""
+        return _REFERENCE["causal_conv1d"](x, weight, bias, activation=activation or None).clone()
 
-        @torch.library.custom_op("llm::causal_conv1d", mutates_args=(), schema="(Tensor x, Tensor weight, Tensor? bias, str activation) -> Tensor")
-        def causal_conv1d(x, weight, bias, activation):
-            """x [B, C, T], weight [C, K]: causal depthwise conv (+ activation)."""
-            return conv_ref(x, weight, bias, activation=activation or None).clone()
+    @causal_conv1d.register_fake
+    def _(x, weight, bias, activation):
+        return torch.empty_like(x)
 
-        @causal_conv1d.register_fake
-        def _(x, weight, bias, activation):
-            return torch.empty_like(x)
+    @torch.library.custom_op("llm::gated_delta_rule", mutates_args=(), schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, bool use_qk_l2norm) -> Tensor")
+    def gated_delta_rule(q, k, v, g, beta, use_qk_l2norm):
+        """q/k [B, T, Hk, Dk], v [B, T, Hv, Dv], g/beta [B, T, Hv] -> [B, T, Hv, Dv]."""
+        out, _ = _REFERENCE["gated_delta_rule"](q, k, v, g=g, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=use_qk_l2norm)
+        return out.contiguous().clone()
 
-        @torch.library.custom_op("llm::gated_delta_rule", mutates_args=(), schema="(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, bool use_qk_l2norm) -> Tensor")
-        def gated_delta_rule(q, k, v, g, beta, use_qk_l2norm):
-            """q/k [B, T, Hk, Dk], v [B, T, Hv, Dv], g/beta [B, T, Hv] -> [B, T, Hv, Dv]."""
-            out, _ = gdr_ref(q, k, v, g=g, beta=beta, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=use_qk_l2norm)
-            return out.contiguous().clone()
+    @gated_delta_rule.register_fake
+    def _(q, k, v, g, beta, use_qk_l2norm):
+        return torch.empty(v.shape, dtype=q.dtype, device=v.device)
 
-        @gated_delta_rule.register_fake
-        def _(q, k, v, g, beta, use_qk_l2norm):
-            return torch.empty(v.shape, dtype=q.dtype, device=v.device)
+    @torch.library.custom_op("llm::linear_recurrence", mutates_args=(), schema="(Tensor a, Tensor b, Tensor decay, Tensor c) -> Tensor")
+    def linear_recurrence(a, b, decay, c):
+        """a [B, T, H, R], b/c [B, T, H, N], decay [B, T, H] or [B, T, H, N].
+        Per token: S = decay * S + a b^T; out = S c -> [B, T, H, R]."""
+        decay = decay[..., None, None] if decay.dim() == 3 else decay[..., None, :]
+        state = torch.zeros(a.shape[0], a.shape[2], a.shape[3], b.shape[3], dtype=a.dtype)
+        out = []
+        for t in range(a.shape[1]):
+            state = decay[:, t] * state + a[:, t, :, :, None] * b[:, t, :, None, :]
+            out.append((state * c[:, t, :, None, :]).sum(-1))
+        return torch.stack(out, 1)
+
+    @linear_recurrence.register_fake
+    def _(a, b, decay, c):
+        return torch.empty_like(a)
+
+    @torch.library.custom_op("llm::expert_linear", mutates_args=(), schema="(Tensor x, Tensor weight, Tensor experts, bool transposed) -> Tensor")
+    def expert_linear(x, weight, experts, transposed):
+        """x [S, in], experts [S]: each row through its own matrix of weight
+        [E, out, in], or [E, in, out] when `transposed`."""
+        out = x.new_zeros(x.shape[0], weight.shape[2 if transposed else 1])
+        for e in experts.unique().tolist():
+            rows = experts == e
+            out[rows] = x[rows] @ (weight[e] if transposed else weight[e].T)
+        return out
+
+    @expert_linear.register_fake
+    def _(x, weight, experts, transposed):
+        return x.new_empty(x.shape[0], weight.shape[2 if transposed else 1])
+
+
+def _install_opaque_primitives(model) -> list[str]:
+    """Patch every loaded transformers modeling module's recurrent hooks, and
+    the mixture-of-experts one, with opaque `llm::*` ops. Returns their names."""
+    import torch
+    import torch.nn.functional as F
+
+    _define_primitives()
 
     def conv_hook(hidden_states, weight, bias=None, activation=None, **kwargs):
-        return torch.ops.llm.causal_conv1d(hidden_states, weight, bias, activation or "")
+        # The runtime's convolution knows SiLU; others are ops of their own.
+        inside = activation if activation in ("silu", "swish") else None
+        y = torch.ops.llm.causal_conv1d(hidden_states, weight, bias, inside or "")
+        if activation is not None and inside is None:
+            from transformers.activations import ACT2FN
+            y = ACT2FN[activation](y)
+        return y
 
     def gdr_hook(query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
                  use_qk_l2norm_in_kernel=False, **kwargs):
@@ -509,13 +819,137 @@ def _install_opaque_ssm_primitives() -> list[str]:
             _fail("gated_delta_rule export expects a stateless forward (use_cache=False)")
         return torch.ops.llm.gated_delta_rule(query, key, value, g, beta, bool(use_qk_l2norm_in_kernel)), None
 
-    hooks = {"causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook}
-    for mod in modules:
-        for hook, key in SSM_PRIMITIVE_HOOKS.items():
-            if callable(getattr(mod, hook, None)):
-                setattr(mod, hook, hooks[key])
-                patched.append(f"{mod.__name__.rsplit('.', 1)[-1]}.{hook}")
-    return patched
+    def mamba2_hook(hidden_states, dt, A, B, C, chunk_size=None, D=None, dt_bias=None, initial_states=None,
+                    dt_softplus=False, dt_limit=(0.0, float("inf")), return_final_states=False, **kwargs):
+        if initial_states is not None or return_final_states:
+            _fail("mamba2_chunk_scan export expects a stateless forward (use_cache=False)")
+        heads = hidden_states.shape[2]
+        dt = dt if dt_bias is None else dt + dt_bias.to(dt.dtype)
+        dt = F.softplus(dt) if dt_softplus else dt
+        if tuple(dt_limit) != (0.0, float("inf")) or not dt_softplus:
+            dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1])
+        x, dt = hidden_states.float(), dt.float()
+        per_head = lambda t: t.float().unsqueeze(3).expand(-1, -1, -1, heads // t.shape[2], -1).flatten(2, 3)
+        y = torch.ops.llm.linear_recurrence(x * dt[..., None], per_head(B), torch.exp(A.float() * dt), per_head(C))
+        return y if D is None else y + D[..., None] * x
+
+    def selective_hook(hidden_states, dt, A, B, C, D=None, z=None, delta_bias=None, delta_softplus=False,
+                       return_last_state=False, **kwargs):
+        if return_last_state:
+            _fail("mamba_selective_scan export expects a stateless forward (use_cache=False)")
+        dt = dt if delta_bias is None else dt + delta_bias.to(dt.dtype)[..., None]
+        dt = F.softplus(dt) if delta_softplus else dt
+        # Channels are heads of width one: [B, C, T] -> [B, T, C, 1].
+        x, step = hidden_states.float().transpose(1, 2)[..., None], dt.float().transpose(1, 2)[..., None]
+        b, c = B.float().transpose(1, 2).unsqueeze(2), C.float().transpose(1, 2).unsqueeze(2)
+        c = c.expand(-1, -1, x.shape[2], -1)
+        y = torch.ops.llm.linear_recurrence(x * step, b.expand(-1, -1, x.shape[2], -1), torch.exp(A.float() * step), c)
+        y = y.squeeze(-1).transpose(1, 2)
+        y = y if D is None else y + hidden_states * D[None, :, None]
+        return (y if z is None else y * F.silu(z)).to(hidden_states.dtype)
+
+    hooks = {"causal_conv1d": conv_hook, "gated_delta_rule": gdr_hook, "mamba2_scan": mamba2_hook, "selective_scan": selective_hook}
+    patched: list[str] = []
+    for mod in [m for n, m in list(sys.modules.items()) if n.startswith("transformers.models.") and m is not None]:
+        for name, key in PRIMITIVE_HOOKS.items():
+            fn = mod.__dict__.get(name)
+            if callable(fn) and getattr(fn, "__module__", "").startswith("transformers."):
+                _REFERENCE.setdefault(key, fn)
+                setattr(mod, name, hooks[key])
+            if callable(fn):
+                patched.append(name)
+
+    # Every experts class that transformers can run in batches (their weights
+    # are 3D tensors) goes through one registry.
+    try:
+        from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+    except ImportError:
+        return sorted(set(patched))
+
+    def experts(self, hidden_states, top_k_index, top_k_weights):
+        n, k, dim = hidden_states.shape[0], top_k_index.shape[-1], hidden_states.shape[-1]
+        x = hidden_states.unsqueeze(1).expand(-1, k, -1).reshape(-1, dim)
+        ids = top_k_index.reshape(-1)
+
+        def linear(x, name):
+            y = torch.ops.llm.expert_linear(x, getattr(self, name), ids, bool(self.is_transposed))
+            return y + getattr(self, name + "_bias")[ids] if self.has_bias else y
+
+        y = self._apply_gate(linear(x, "gate_up_proj")) if self.has_gate else self.act_fn(linear(x, "up_proj"))
+        y = linear(y, "down_proj")
+        if self.has_post_expert_norm:
+            y = self.post_expert_norm(y)
+        y = y * top_k_weights.reshape(-1).unsqueeze(-1)
+        return y.view(n, k, dim).sum(dim=1).to(hidden_states.dtype)
+
+    for name in ("deepgemm", "batched_mm", "grouped_mm", "sonicmoe"):
+        ALL_EXPERTS_FUNCTIONS[name] = experts
+    for m in model.modules():
+        if hasattr(m, "_apply_gate") and hasattr(m, "is_transposed"):
+            m.config._experts_implementation = "batched_mm"
+            patched.append("experts")
+    return sorted(set(patched))
+
+
+def resolved_config(config) -> dict:
+    """The sizes of a decoder under the names of `config.json` that most models
+    use, whatever the names in this one's (`n_embd`, `d_model`, ...)."""
+    c = config.get_text_config()
+
+    def number(*names):
+        for n in names:
+            v = getattr(c, n, None)
+            if isinstance(v, (list, tuple)) and v and all(isinstance(x, (int, float)) for x in v):
+                v = max(v)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                return int(v)
+        return None
+
+    hidden = number("hidden_size", "n_embd", "d_model") or _fail("the model's config has no hidden size")
+    heads = number("num_attention_heads", "n_head", "num_heads", "n_heads") or 1
+    out = {
+        "vocab_size": number("vocab_size"),
+        "hidden_size": hidden,
+        "num_hidden_layers": number("num_hidden_layers", "n_layer", "n_layers", "num_layers") or 1,
+        "num_attention_heads": heads,
+        "num_key_value_heads": number("num_key_value_heads", "num_kv_heads") or heads,
+        "head_dim": number("head_dim") or max(hidden // heads, 1),
+        "intermediate_size": number("intermediate_size", "n_inner", "ffn_dim", "ffn_hidden_size", "d_ff") or 4 * hidden,
+        "max_position_embeddings": number("max_position_embeddings", "n_positions", "max_seq_len", "seq_length", "n_ctx"),
+    }
+    if isinstance(getattr(c, "bos_token_id", None), int):
+        out["bos_token_id"] = c.bos_token_id
+    return {k: v for k, v in out.items() if v is not None}
+
+
+@contextlib.contextmanager
+def _or_fail(what):
+    """Turns an exception of the model's own code into one line."""
+    try:
+        yield
+    except Exception as e:
+        lines = [line.strip() for line in str(e).splitlines() if line.strip()] or [""]
+        _fail(f"{what}: {type(e).__name__}: {lines[0][:300]}")
+
+
+def _eager_logits(model, wrapper, ids, positions):
+    """The logits with every attention written out, or None for a model that
+    has only one formulation of it."""
+    import torch
+
+    configs = {id(c): c for m in model.modules() for c in [getattr(m, "config", None)] if hasattr(c, "_attn_implementation")}
+    before = {i: c._attn_implementation for i, c in configs.items()}
+    try:
+        for c in configs.values():
+            c._attn_implementation = "eager"
+        with torch.no_grad():
+            return wrapper(ids, positions)
+    except Exception as e:  # not every model can switch
+        print(f"  note: no second formulation of the attention to compare with ({type(e).__name__})")
+        return None
+    finally:
+        for i, c in configs.items():
+            c._attn_implementation = before[i]
 
 
 def export_text(model_dir: Path, out_dir: Path) -> None:
@@ -551,19 +985,20 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
     except ValueError as e:
         if "scaled_dot_product_attention" not in str(e):
             raise
-        print("  note: a multimodal sub-tower rejected SDPA; loading eager and enabling SDPA on text_config...")
+        # Some models say so because of one of their options or a part other
+        # than the decoder. Whether it holds here is checked below.
+        print("  note: the model declines SDPA; trying it on the decoder...")
         model = transformers.AutoModelForCausalLM.from_pretrained(
             model_dir,
             dtype=torch.float32,
             attn_implementation="eager",
             low_cpu_mem_usage=True,
         ).eval()
-        for sub in (
-            getattr(model.config, "text_config", None),
-            getattr(getattr(getattr(model, "model", None), "language_model", None), "config", None),
-        ):
-            if sub is not None and hasattr(sub, "_attn_implementation"):
-                sub._attn_implementation = "sdpa"
+        text = model.config.get_text_config()
+        for m in model.modules():
+            c = getattr(m, "config", None)
+            if type(c) is type(text) and hasattr(c, "_attn_implementation"):
+                c._attn_implementation = "sdpa"
 
     class CausalLmWrapper(torch.nn.Module):
         def __init__(self, inner):
@@ -578,20 +1013,33 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
                 return_dict=True,
             ).logits
 
-    patched = _install_opaque_ssm_primitives()
-    if patched:
-        print(f"  opaque stateful SSM primitives: {', '.join(sorted(set(p.split('.')[-1] for p in patched)))}")
-
     wrapper = CausalLmWrapper(model).eval()
+    vocab = int(model.get_output_embeddings().weight.shape[0]) if model.get_output_embeddings() is not None else int(model.config.get_text_config().vocab_size)
+    check_ids = torch.tensor([[(i * 7919 + 11) % vocab for i in range(32)]], dtype=torch.long)
+    check_pos = torch.arange(32)[None]
+    # What the model itself computes: the plain formulation of its attention.
+    reference = _eager_logits(model, wrapper, check_ids, check_pos)
+
+    patched = _install_opaque_primitives(model)
+    if patched:
+        print(f"  opaque primitives: {', '.join(patched)}")
+    with torch.no_grad(), _or_fail("the model's attention cannot run as scaled_dot_product_attention"):
+        check_logits = wrapper(check_ids, check_pos)
+    if reference is not None:
+        off = float((check_logits - reference).abs().max()) / max(float(reference.max() - reference.min()), 1e-6)
+        if not off < 0.01:
+            _fail(f"the model's attention does more than scaled_dot_product_attention can (logits differ by {off:.0%} of their range)")
+
     probe_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
     probe_pos = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
 
-    max_pos = int(getattr(model.config, "max_position_embeddings", 8192) or 8192)
-    seq_dim = torch.export.Dim("seq_len", min=1, max=max(max_pos, 16))
-    dynamic_shapes = {"input_ids": {1: seq_dim}, "position_ids": {1: seq_dim}}
+    config = resolved_config(model.config)
+    longest = config.get("max_position_embeddings", 8192)
+    dynamic_shapes = {"input_ids": {1: torch.export.Dim.DYNAMIC}, "position_ids": {1: torch.export.Dim.DYNAMIC}}
 
     print("tracing with torch.export (dynamic seq_len)...")
-    ep = torch.export.export(wrapper, (probe_ids, probe_pos), dynamic_shapes=dynamic_shapes, strict=False)
+    with _or_fail("torch.export cannot trace this model for texts of every length"):
+        ep = torch.export.export(wrapper, (probe_ids, probe_pos), dynamic_shapes=dynamic_shapes, strict=False)
 
     # Preserve scaled_dot_product_attention so llm-rs fuses it into PagedAttention + KV cache.
     decomps = dict(core_aten_decompositions())
@@ -609,6 +1057,15 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
                 sym_seq_name = str(val.shape[1])
                 break
 
+    # Branches the trace took hold for the lengths of this range only.
+    for sym, r in ep.range_constraints.items():
+        if str(sym) == sym_seq_name and (r.lower > 2 or r.upper < longest):
+            _fail(f"the model computes differently for texts outside {r.lower}..{r.upper} tokens")
+
+    attention = classify_attention(ep)
+    positions = absolute_positions(ep, sym_seq_name)
+    check_tokens_stay_apart(ep, attention, positions, sym_seq_name)
+
     ops, outputs, extra_consts = lower_exported_program(
         ep,
         ["input_ids", "position_ids"],
@@ -616,6 +1073,8 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         strip_prefix="model.",
         reuse_weights=reuse_keys,
         sym_seq_name=sym_seq_name,
+        attention=attention,
+        positions=positions,
     )
     if len(outputs) != 1:
         _fail(f"expected 1 logits output, got {outputs}")
@@ -648,13 +1107,20 @@ def export_text(model_dir: Path, out_dir: Path) -> None:
         "meta": {
             "sym_seq_len": -1000001,
             "sdpa_layers": sdpa_count,
-            "vocab_size": int(getattr(model.config, "vocab_size", 0) or 0),
+            "vocab_size": config.get("vocab_size", 0),
+            "config": config,
             "checkpoint": checkpoint_fingerprint(model_dir),
         },
         "graph": {"ops": ops},
     }
     (out_dir / "graph.ir.json").write_text(json.dumps(ir, allow_nan=False))
     if extra_consts:
+        # Parameters that the checkpoint has under other names or in pieces:
+        # in its own precision, which is all they hold.
+        stored = _main_dtype(model_dir)
+        for name in {f"ir_const.{n.removeprefix('model.')}" for n, _ in wrapper.named_parameters()} & set(extra_consts):
+            if stored is not None and extra_consts[name].is_floating_point():
+                extra_consts[name] = extra_consts[name].to(stored)
         save_file(extra_consts, str(out_dir / "graph.ir.constants.safetensors"))
 
     targets = sorted({o["target"] for o in ops})

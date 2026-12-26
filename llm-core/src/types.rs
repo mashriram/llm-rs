@@ -242,9 +242,45 @@ pub struct ModelMeta {
     pub add_bos_token: bool,
     /// The real BOS token id this tokenizer declares, when known.
     pub bos_token_id: Option<u32>,
+    /// The attentions of a traced graph in the order they run; empty for a
+    /// native one. See [`ModelMeta::follow_trace`].
+    #[serde(default)]
+    pub traced_attention: Vec<TracedAttention>,
+}
+
+/// What a traced graph says about one of its attentions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TracedAttention {
+    pub head_dim: usize,
+    pub n_kv_heads: usize,
+    /// Tokens each one sees up to itself; `None` for all.
+    pub window: Option<usize>,
+    /// Factor on the scores, unless it is `1 / sqrt(head_dim)`.
+    pub scale: Option<f32>,
 }
 
 impl ModelMeta {
+    /// Describes the attentions of a traced graph. All other math is in the
+    /// graph itself, so whatever the config said about it is dropped here.
+    pub fn follow_trace(&mut self, mut attention: Vec<TracedAttention>) {
+        // Files of older exporters do not count the KV heads.
+        attention.iter_mut().filter(|a| a.n_kv_heads == 0).for_each(|a| a.n_kv_heads = self.n_kv_heads);
+        self.shared_kv_layers = None;
+        self.sliding_window_pattern = None;
+        self.attention_scale = None;
+        self.ple_dim = None;
+        self.n_layers = self.n_layers.max(attention.len());
+        self.traced_attention = attention;
+    }
+
+    pub fn get_n_kv_heads(&self, l_idx: usize) -> usize {
+        self.traced_attention.get(l_idx).map_or(self.n_kv_heads, |a| a.n_kv_heads)
+    }
+
+    pub fn get_attention_scale(&self, l_idx: usize) -> Option<f32> {
+        self.traced_attention.get(l_idx).map_or(self.attention_scale, |a| a.scale)
+    }
+
     pub fn is_kv_shared(&self, l_idx: usize) -> bool {
         if let Some(shared_kv_layers) = self.shared_kv_layers {
             l_idx >= self.n_layers.saturating_sub(shared_kv_layers)
@@ -280,6 +316,9 @@ impl ModelMeta {
     }
 
     pub fn get_head_dim(&self, l_idx: usize) -> usize {
+        if let Some(a) = self.traced_attention.get(l_idx) {
+            return a.head_dim;
+        }
         if self.is_swa_layer(l_idx) {
             self.key_length_swa.or(self.key_length).unwrap_or(self.head_dim)
         } else {
@@ -296,6 +335,9 @@ impl ModelMeta {
     }
 
     pub fn get_sliding_window_len(&self, l_idx: usize) -> Option<usize> {
+        if let Some(a) = self.traced_attention.get(l_idx) {
+            return a.window;
+        }
         if self.is_swa_layer(l_idx) {
             Some(self.sliding_window.unwrap_or(4096))
         } else {

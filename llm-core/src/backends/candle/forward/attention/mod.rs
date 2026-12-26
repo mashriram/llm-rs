@@ -122,7 +122,7 @@ impl CandleBackend {
             n_kv_heads,
             head_dim,
             window_len: meta.get_sliding_window_len(layer_idx),
-            softmax_scale: match meta.attention_scale {
+            softmax_scale: match meta.get_attention_scale(layer_idx) {
                 Some(s) => s,
                 None if meta.ple_dim.is_some() => 1.0,
                 None => (1.0 / (head_dim as f64).sqrt()) as f32,

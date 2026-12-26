@@ -49,7 +49,7 @@ impl CandleBackend {
 
             let scores = q_i.matmul(&k_hist.transpose(1, 2)?.contiguous()?)?;
             // f64 scale (the f32 `softmax_scale` exists for the flash kernel only).
-            let scores = if let Some(s) = meta.attention_scale {
+            let scores = if let Some(s) = meta.get_attention_scale(la.layer_idx) {
                 (scores * (s as f64))?
             } else if meta.ple_dim.is_some() {
                 scores

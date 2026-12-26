@@ -280,7 +280,7 @@ impl CandleBackend {
                 Operator::PagedAttention { .. } | Operator::ExtractQGate { .. } => self.exec_attention(&st, &mut rs, ctx, idx, op)?,
                 Operator::Activation { .. } | Operator::Mul { .. } | Operator::Add { .. } | Operator::GatedActivation { .. } | Operator::Softcap { .. } | Operator::Scale { .. } | Operator::TensorScale { .. } => self.exec_elementwise(&st, &mut rs, ctx, idx, op)?,
                 Operator::PleInput { .. } | Operator::PleLayer { .. } => self.exec_ple(&st, &mut rs, ctx, idx, op)?,
-                Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::Mamba2 { .. } => self.exec_ssm(&st, &mut rs, ctx, idx, op)?,
+                Operator::GatedDeltaNet { .. } | Operator::CausalConv1d { .. } | Operator::GatedDeltaRule { .. } | Operator::LinearRecurrence { .. } | Operator::Mamba2 { .. } => self.exec_ssm(&st, &mut rs, ctx, idx, op)?,
                 Operator::MoE { .. } => self.exec_moe(&st, &mut rs, ctx, idx, op)?,
                 Operator::AllReduce { input, output } => {
                     let tp = self.tp.as_ref().ok_or_else(|| anyhow!("AllReduce op without a tensor-parallel group"))?;

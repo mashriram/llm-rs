@@ -160,7 +160,7 @@ impl Compiler<'_> {
                 if head_dim == 0 || self.width(q) % head_dim != 0 || self.width(k) % head_dim != 0 {
                     return Err(anyhow!("layer {l}: q/k widths are not whole heads of {head_dim}"));
                 }
-                let scale = match meta.attention_scale {
+                let scale = match meta.get_attention_scale(l) {
                     Some(s) => s,
                     None => (1.0 / (head_dim as f64).sqrt()) as f32,
                 };

@@ -81,6 +81,7 @@ pub mod gpu_sampler;
 pub mod group_q4;
 pub mod linear;
 pub mod mamba2;
+pub mod recurrence;
 pub mod cpu_attention;
 pub mod cpu_experts;
 pub mod cpu_qgemv;

@@ -84,6 +84,7 @@ impl DummyBackend {
                 bos_token_str: None,
                 add_bos_token: false,
                 bos_token_id: None,
+                traced_attention: Vec::new(),
             }
         }
     }
@@ -338,6 +339,7 @@ fn test_graph_builder_softcap() {
         bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
+        traced_attention: Vec::new(),
     };
 
     let group = TensorGroupMap {
@@ -436,6 +438,7 @@ fn test_graph_builder_gemma4_ple() {
         bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
+        traced_attention: Vec::new(),
     };
 
     let layers = vec![
@@ -659,6 +662,7 @@ fn test_llama2_group_quantization() {
         bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
+        traced_attention: Vec::new(),
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::Q4_K));
 }
@@ -719,6 +723,7 @@ fn test_llama2_no_quantization() {
         bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
+        traced_attention: Vec::new(),
     };
     assert!(matches!(meta.weight_dtype, WeightDtype::F16));
 }

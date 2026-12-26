@@ -172,6 +172,18 @@ pub enum Operator {
         state_id: usize,
         output: String,
     },
+    /// `S = decay * S + a b^T`, `out = S c` per head with a state per
+    /// sequence: the `llm::linear_recurrence` primitive, the scan of Mamba 1
+    /// and 2 layers. `a` `[1, T, H, R]`, `b`/`c` `[1, T, H, C]`, `decay`
+    /// `[1, T, H]` or `[1, T, H, C]` -> `[1, T, H, R]`.
+    LinearRecurrence {
+        a: String,
+        b: String,
+        decay: String,
+        c: String,
+        state_id: usize,
+        output: String,
+    },
     /// Mamba-2 State Space Duality (SSD) recurrent mixer (e.g. Nemotron-3-Nano / Nemotron-H).
     Mamba2 {
         input: String,
@@ -395,6 +407,7 @@ impl Operator {
                 v
             }
             Operator::GatedDeltaRule { q, k, v, g, beta, .. } => vec![q.clone(), k.clone(), v.clone(), g.clone(), beta.clone()],
+            Operator::LinearRecurrence { a, b, decay, c, .. } => vec![a.clone(), b.clone(), decay.clone(), c.clone()],
             Operator::Aten { args, kwargs, .. } => {
                 let mut v = Vec::new();
                 args.iter().chain(kwargs.values()).for_each(|a| a.collect_acts(&mut v));
@@ -450,6 +463,7 @@ impl Operator {
             Operator::Aten { outputs, .. } => outputs.clone(),
             Operator::GatedActivation { output, .. }
             | Operator::CausalConv1d { output, .. }
+            | Operator::LinearRecurrence { output, .. }
             | Operator::GatedDeltaRule { output, .. } => vec![output.clone()],
             Operator::AddRmsNorm { sum_output, output, .. } => vec![sum_output.clone(), output.clone()],
         }

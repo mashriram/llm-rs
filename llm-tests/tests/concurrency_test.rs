@@ -92,6 +92,7 @@ impl LlmBackend for DummyConcurrencyBackend {
             bos_token_str: None,
             add_bos_token: false,
             bos_token_id: None,
+            traced_attention: Vec::new(),
         })
     }
 

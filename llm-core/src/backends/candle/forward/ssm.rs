@@ -126,6 +126,22 @@ impl CandleBackend {
                 let y = crate::backends::deltanet::delta_rule(&pool, seqs, &q, &k, &v, &decay, &beta, *l2norm, false)?;
                 ctx.insert(output.clone(), y.unsqueeze(0)?);
             }
+            Operator::LinearRecurrence { a, b, decay, c, state_id, output } => {
+                let get = |n: &String| -> Result<Tensor> { Ok(ctx.get(n)?.squeeze(0)?.to_dtype(DType::F32)?.contiguous()?) };
+                let (a, b, decay, c) = (get(a)?, get(b)?, get(decay)?, get(c)?);
+                let ((_, h, r), (_, _, k)) = (a.dims3()?, b.dims3()?);
+                let host_slots;
+                let seqs = match decode_seq_slots {
+                    Some(slots) => llm_kernel::ssm_conv::Seqs::Decode { slots },
+                    None => {
+                        host_slots = self.ssm_pool.lock().assign_slots(&batch.seq_ids)?;
+                        llm_kernel::ssm_conv::Seqs::Packed { slots: &host_slots, cu_seqlens: &batch.cu_seqlens }
+                    }
+                };
+                let pool = self.ssm_pool.lock().get_or_init_rec_pool(SSM_PRIMITIVE_STATE_BASE + *state_id, h, r, k, a.device())?;
+                let y = llm_kernel::recurrence::linear_recurrence(&pool, seqs, &a, &b, &decay, &c)?;
+                ctx.insert(output.clone(), y.unsqueeze(0)?);
+            }
             Operator::Mamba2 {
                 input,
                 ssm_in_weight,

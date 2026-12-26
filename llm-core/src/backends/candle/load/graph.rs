@@ -70,7 +70,8 @@ impl CandleBackend {
             export_aten_ir(path)?;
         }
 
-        let load_and_fuse_ir = |ir_file: &Path,
+        let mut traced = None;
+        let mut load_and_fuse_ir = |ir_file: &Path,
                                 weights_map: &mut HashMap<String, Tensor>,
                                 dev: &Device,
                                 meta_ref: &ModelMeta|
@@ -119,7 +120,8 @@ impl CandleBackend {
                     }
                 }
             }
-            let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref);
+            let stats = crate::graph::aten_fuse::fuse_causal_lm(&mut ir, meta_ref)?;
+            traced = Some(stats.attention);
             if stats.sdpa_fused > 0 || stats.matmul_fused > 0 {
                 println!(
                     "  [aten-ir] fused universal HF graph '{}': {} -> {} ops ({} PagedAttention, {} SSM primitives, {} RoPE, {} MatMul, {} RMSNorm, {} LayerNorm, {} SiLU, {} GeLU, {} Embed)",
@@ -153,6 +155,9 @@ impl CandleBackend {
             g
         };
         let mut graph = graph;
+        if let Some(attention) = traced {
+            meta.follow_trace(attention);
+        }
         if let Some(plan) = &self.tp_plan {
             let weight_len = |name: &str| -> Option<usize> {
                 weights

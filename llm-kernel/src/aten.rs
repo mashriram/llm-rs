@@ -61,6 +61,10 @@ pub enum AtenArg {
     OptActs(Vec<Option<AtenArg>>),
     Int(i64),
     Ints(Vec<i64>),
+    /// `[a, b]`: `a * sequence length + b`.
+    SymInt([i64; 2]),
+    /// A list of those.
+    SymInts(Vec<[i64; 2]>),
     Float(#[serde(with = "serde_f64_nonfinite")] f64),
     Floats(Vec<f64>),
     Bool(bool),
@@ -342,7 +346,68 @@ fn slice(x: &Tensor, dim: usize, start: Option<i64>, end: Option<i64>, step: i64
     }
     let idx: Vec<i64> = (s..e).step_by(step as usize).collect();
     let idx = Tensor::new(idx.as_slice(), x.device())?;
-    Ok(x.index_select(&idx, dim)?)
+    Ok(x.contiguous()?.index_select(&idx, dim)?)
+}
+
+/// Where integer index tensors for the leading dimensions of `x` point in it,
+/// counted in entries of the remaining ones: the places, the shape they
+/// broadcast to, and the number of entries.
+fn linear_index(x: &Tensor, used: &[(usize, Tensor)]) -> Result<(Tensor, Vec<usize>, usize)> {
+    let mut shape: Vec<usize> = Vec::new();
+    for (_, t) in used {
+        shape = broadcast_shape(&shape, t.dims())?;
+    }
+    let n = shape.iter().product::<usize>();
+    let mut places = vec![0i64; n];
+    let mut stride = 1i64;
+    for (dim, (_, t)) in used.iter().enumerate().rev() {
+        let size = x.dim(dim)? as i64;
+        let at: Vec<i64> = t.broadcast_as(shape.as_slice())?.to_dtype(DType::I64)?.flatten_all()?.to_vec1()?;
+        for (place, i) in places.iter_mut().zip(at) {
+            if i < -size || i >= size {
+                bail!("aten: index {i} is out of range for a dimension of {size}");
+            }
+            *place += (if i < 0 { i + size } else { i }) * stride;
+        }
+        stride *= size;
+    }
+    let places: Vec<u32> = places.into_iter().map(|p| p as u32).collect();
+    Ok((Tensor::from_vec(places, n, x.device())?, shape, stride as usize))
+}
+
+/// Each row of `x` `[S, in]` through its own matrix of `weight` `[E, out, in]`
+/// (`[E, in, out]` when `transposed`), chosen by `experts` `[S]`.
+fn expert_linear(x: &Tensor, weight: &Tensor, experts: &Tensor, transposed: bool) -> Result<Tensor> {
+    let (rows, _) = x.dims2()?;
+    let (n_experts, d1, d2) = weight.dims3()?;
+    let dtype = promote(x.dtype(), weight.dtype());
+    let x = x.to_dtype(dtype)?.contiguous()?;
+    let ids: Vec<i64> = experts.flatten_all()?.to_dtype(DType::I64)?.to_vec1()?;
+    if ids.len() != rows || ids.iter().any(|&e| e < 0 || e as usize >= n_experts) {
+        bail!("expert_linear: {} expert ids for {rows} rows and {n_experts} experts", ids.len());
+    }
+    if rows == 0 {
+        return Ok(Tensor::zeros((0, if transposed { d2 } else { d1 }), dtype, x.device())?);
+    }
+    // Rows of one expert next to each other, and back afterwards.
+    let mut order: Vec<u32> = (0..rows as u32).collect();
+    order.sort_by_key(|&r| ids[r as usize]);
+    let mut back = vec![0u32; rows];
+    for (at, &r) in order.iter().enumerate() {
+        back[r as usize] = at as u32;
+    }
+    let sorted = x.index_select(&Tensor::from_vec(order.clone(), rows, x.device())?, 0)?;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < rows {
+        let e = ids[order[at] as usize];
+        let len = order[at..].iter().take_while(|&&r| ids[r as usize] == e).count();
+        let w = weight.narrow(0, e as usize, 1)?.squeeze(0)?.to_dtype(dtype)?;
+        let w = if transposed { w } else { w.t()? };
+        out.push(sorted.narrow(0, at, len)?.matmul(&w.contiguous()?)?);
+        at += len;
+    }
+    Ok(Tensor::cat(&out, 0)?.index_select(&Tensor::from_vec(back, rows, x.device())?, 0)?)
 }
 
 fn full(shape: &[usize], v: f64, dtype: DType, dev: &Device) -> Result<Tensor> {
@@ -403,6 +468,8 @@ where
                     .map(|&x| if x == SYM_SEQ_LEN { sym_seq_len } else { x })
                     .collect(),
             ),
+            AtenArg::SymInt([a, b]) => V::I(a * sym_seq_len + b),
+            AtenArg::SymInts(v) => V::Is(v.iter().map(|[a, b]| a * sym_seq_len + b).collect()),
             AtenArg::Float(f) => V::F(*f),
             AtenArg::Floats(v) => V::Fs(v.clone()),
             AtenArg::Bool(b) => V::B(*b),
@@ -423,6 +490,12 @@ where
             .map(|(k, a)| Ok((k.as_str(), resolve(a, tensors, sym_seq_len, &mut get_weight)?)))
             .collect::<Result<_>>()?,
     };
+    if target == "llm.expert_linear.default" {
+        let y = expert_linear(&c.t(0, "x")?, &c.t(1, "weight")?, &c.t(2, "experts")?, c.b(3, "transposed", false)?)?;
+        let out = outputs.first().ok_or_else(|| anyhow!("{target}: no output"))?;
+        tensors.insert(out.clone(), y);
+        return Ok(());
+    }
     let op = target.strip_prefix("aten.").unwrap_or(target);
     let (name, overload) = op.split_once('.').unwrap_or((op, "default"));
 
@@ -911,15 +984,15 @@ where
             let flat = idx.flatten_all()?.to_dtype(DType::U32)?;
             let mut shape = idx.dims().to_vec();
             shape.push(w.dim(1)?);
-            single(w.index_select(&flat, 0)?.reshape(shape)?)
+            single(w.contiguous()?.index_select(&flat, 0)?.reshape(shape)?)
         }
         "index_select" => {
             let x = c.t(0, "self")?;
             let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
-            single(x.index_select(&c.t(2, "index")?.to_dtype(DType::U32)?, d)?)
+            single(x.contiguous()?.index_select(&c.t(2, "index")?.to_dtype(DType::U32)?.contiguous()?, d)?)
         }
         "index" => {
-            let x = c.t(0, "self")?;
+            let x = c.t(0, "self")?.contiguous()?;
             let idx = match c.get(1, "indices") {
                 Some(V::OptTs(v)) => v.clone(),
                 Some(V::Ts(v)) => v.iter().cloned().map(Some).collect(),
@@ -975,34 +1048,91 @@ where
                 if used.iter().enumerate().any(|(i, (d, t))| *d != i || t.dtype() == DType::U8) {
                     bail!("{target}: multi-tensor indexing requires contiguous integer tensors from dim 0");
                 }
-                // Broadcast all index tensors to common shape
-                let mut bcast_shape: Vec<usize> = Vec::new();
-                for (_, t) in &used {
-                    bcast_shape = broadcast_shape(&bcast_shape, t.dims())?;
-                }
-                let n_elem: usize = bcast_shape.iter().product::<usize>().max(1);
-                let mut linear = vec![0i64; n_elem];
-                let mut stride = 1i64;
-                for dim_idx in (0..k).rev() {
-                    let d_sz = x.dim(dim_idx)? as i64;
-                    let idx_t = used[dim_idx].1.broadcast_as(bcast_shape.as_slice())?.to_dtype(DType::I64)?;
-                    let vals: Vec<i64> = idx_t.flatten_all()?.to_vec1()?;
-                    for (acc, v) in linear.iter_mut().zip(vals) {
-                        let norm_v = if v < 0 { v + d_sz } else { v };
-                        *acc += norm_v * stride;
-                    }
-                    stride *= d_sz;
-                }
-                let flat_u32: Vec<u32> = linear.into_iter().map(|v| v as u32).collect();
-                let flat_idx = Tensor::from_vec(flat_u32, n_elem, x.device())?;
+                let (flat_idx, bcast_shape, stride) = linear_index(&x, &used)?;
                 let tail = &x.dims()[k..];
-                let mut flat_x_shape = vec![stride as usize];
+                let mut flat_x_shape = vec![stride];
                 flat_x_shape.extend_from_slice(tail);
                 let picked = x.reshape(flat_x_shape)?.index_select(&flat_idx, 0)?;
                 let mut out_shape = bcast_shape;
                 out_shape.extend_from_slice(tail);
                 single(picked.reshape(out_shape)?)
             }
+        }
+        "index_put" => {
+            let x = c.t(0, "self")?.contiguous()?;
+            let used: Vec<(usize, Tensor)> = match c.get(1, "indices") {
+                Some(V::OptTs(v)) => v.iter().cloned().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))).collect(),
+                Some(V::Ts(v)) => v.iter().cloned().enumerate().collect(),
+                other => bail!("{target}: bad indices {other:?}"),
+            };
+            let values = c.t(2, "values")?.to_dtype(x.dtype())?;
+            let add = c.b(3, "accumulate", false)?;
+            if used.iter().enumerate().any(|(i, (d, _))| *d != i) || used.is_empty() {
+                bail!("{target}: only indices of the leading dimensions are implemented");
+            }
+            if used.len() == 1 && used[0].1.dtype() == DType::U8 {
+                if values.elem_count() != 1 || add {
+                    bail!("{target}: a boolean mask takes one value for all its places");
+                }
+                let mut mask = used[0].1.clone();
+                while mask.rank() < x.rank() {
+                    mask = mask.unsqueeze(mask.rank())?;
+                }
+                single(mask.broadcast_as(x.dims())?.where_cond(&values.reshape(())?.broadcast_as(x.dims())?, &x)?)
+            } else if used.iter().any(|(_, t)| t.dtype() == DType::U8) {
+                bail!("{target}: boolean and integer indices together are not implemented");
+            } else {
+                let (at, mut shape, rows) = linear_index(&x, &used)?;
+                let tail = &x.dims()[used.len()..];
+                shape.extend_from_slice(tail);
+                let width = tail.iter().product::<usize>();
+                let n = at.elem_count();
+                let values = values.broadcast_as(shape)?.reshape((n, width))?;
+                let at = at.unsqueeze(1)?.broadcast_as((n, width))?.contiguous()?;
+                let flat = x.reshape((rows, width))?;
+                let y = if add { flat.scatter_add(&at, &values, 0)? } else { flat.scatter(&at, &values, 0)? };
+                single(y.reshape(x.dims())?)
+            }
+        }
+        "scatter" | "scatter_add" => {
+            let x = c.t(0, "self")?.contiguous()?;
+            let d = norm_dim(c.i(1, "dim", None)?, x.rank())?;
+            let at = c.t(2, "index")?.to_dtype(DType::U32)?.contiguous()?;
+            let src = match c.get(3, "src").or_else(|| c.get(3, "value")) {
+                Some(V::T(t)) if t.rank() == at.rank() => {
+                    let mut t = t.to_dtype(x.dtype())?;
+                    for (dim, &n) in at.dims().iter().enumerate() {
+                        t = t.narrow(dim, 0, n)?;
+                    }
+                    t.contiguous()?
+                }
+                Some(v @ (V::I(_) | V::F(_) | V::B(_))) => full(at.dims(), scalar_val(v)?, x.dtype(), x.device())?,
+                other => bail!("{target}: bad source {other:?}"),
+            };
+            if c.kwargs.contains_key("reduce") {
+                bail!("{target}: `reduce` is not implemented");
+            }
+            // Backends scatter into floats only.
+            let dt = if is_float(x.dtype()) { x.dtype() } else { DType::F32 };
+            let (xf, src) = (x.to_dtype(dt)?, src.to_dtype(dt)?);
+            let y = if name == "scatter" { xf.scatter(&at, &src, d)? } else { xf.scatter_add(&at, &src, d)? };
+            single(y.to_dtype(x.dtype())?)
+        }
+        "topk" | "sort" => {
+            let x = c.t(0, "self")?;
+            let topk = name == "topk";
+            let d = norm_dim(c.i(if topk { 2 } else { 1 }, "dim", Some(-1))?, x.rank())?;
+            let descending = if topk { c.b(3, "largest", true)? } else { c.b(2, "descending", false)? };
+            let last = x.rank() - 1;
+            let (values, at) = x.transpose(d, last)?.contiguous()?.sort_last_dim(!descending)?;
+            let k = if topk { c.i(1, "k", None)? as usize } else { x.dim(d)? };
+            let back = |t: Tensor| -> Result<Tensor> { Ok(t.narrow(last, 0, k)?.transpose(d, last)?.contiguous()?) };
+            vec![back(values)?, back(at)?.to_dtype(DType::I64)?]
+        }
+        "repeat" => {
+            let x = c.t(0, "self")?;
+            let times: Vec<usize> = c.is(1, "repeats")?.iter().map(|&n| n as usize).collect();
+            single(x.repeat(times)?)
         }
         "gather" => {
             let x = c.t(0, "self")?;

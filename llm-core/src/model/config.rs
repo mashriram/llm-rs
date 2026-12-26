@@ -15,6 +15,22 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
 
     let val: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|e| anyhow!("Failed to parse config.json: {}", e))?;
+    parse_value(&val, path)
+}
+
+/// The metadata of a model that runs by a traced graph, from the sizes the
+/// exporter wrote into it: `config.json` may name them in its own way. How the
+/// model computes is in the graph, not here. `path` is that `config.json`; the
+/// tokenizer files beside it are read too.
+pub fn parse_traced(sizes: &serde_json::Value, path: &Path) -> Result<ModelMeta> {
+    let mut val = sizes.clone();
+    let fields = val.as_object_mut().ok_or_else(|| anyhow!("the traced graph has no sizes of the model"))?;
+    // The one activation function that the parser insists on; unused.
+    fields.insert("hidden_act".into(), "silu".into());
+    parse_value(&val, path)
+}
+
+fn parse_value(val: &serde_json::Value, path: &Path) -> Result<ModelMeta> {
 
     // Real multimodal HF configs (LLaVA-style, Qwen2-VL, Gemma3/Gemma4, ...)
     // commonly nest the actual text-decoder dimensions under a `text_config`
@@ -36,7 +52,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         val.get(key).filter(set).or_else(|| text_config.and_then(|tc| tc.get(key)).filter(set))
     };
     // `None`: not run by the native graph, whose loader refuses it.
-    let arch = Arch::of_config(&val).ok();
+    let arch = Arch::of_config(val).ok();
 
     let vocab_size = lookup("vocab_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("vocab_size missing from config"))? as usize;
     let hidden_size = lookup("hidden_size").and_then(|v| v.as_u64()).ok_or_else(|| anyhow!("hidden_size missing from config"))? as usize;
@@ -485,6 +501,7 @@ pub fn parse_config(path: &Path) -> Result<ModelMeta> {
         bos_token_str: token_text("bos_token"),
         add_bos_token,
         bos_token_id,
+        traced_attention: Vec::new(),
     })
 }
 
