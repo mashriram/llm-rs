@@ -91,6 +91,8 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
         .route("/v1/chat/completions", post(crate::chat::chat_completions))
         .route("/v1/load_lora_adapter", post(load_lora_adapter))
         .route("/v1/unload_lora_adapter", post(unload_lora_adapter))
+        .route("/v1/adapters/blends", get(blends).post(define_blend))
+        .route("/v1/adapters/blends/{name}", axum::routing::delete(remove_blend))
         .route("/metrics", get(metrics))
         .route("/dashboard", get(crate::dashboard::page))
         .route("/dashboard/frame", get(crate::dashboard::frame))
@@ -267,10 +269,13 @@ pub async fn models(
         created: 1686935002,
         owned_by: "llm-rs".to_string(),
         parent: None,
+        adapters: None,
         capabilities,
         max_model_len: state.meta.max_seq_len,
     }];
-    data.extend(state.engine.adapter_names().into_iter().map(|id| ModelObject {
+    let blends = state.engine.blends().into_iter().map(|(name, parts)| (name, Some(parts.into_iter().collect())));
+    data.extend(state.engine.adapter_names().into_iter().map(|name| (name, None)).chain(blends).map(|(id, adapters)| ModelObject {
+        adapters,
         sampling,
         id,
         object: "model".to_string(),
@@ -353,6 +358,41 @@ pub async fn load_lora_adapter(
         )),
         Ok(Err(e)) => bad_request_json(&format!("{e:#}"), "invalid_request_error"),
         Err(e) => bad_request_json(&format!("adapter load task failed: {e}"), "server_error"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlendRequest {
+    pub name: String,
+    pub parts: std::collections::BTreeMap<String, f32>,
+}
+
+async fn blends(Extension(state): Extension<Arc<AppState>>) -> Json<serde_json::Value> {
+    let parts = |parts: Vec<(String, f32)>| parts.into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let all: Vec<_> = state.engine.blends().into_iter().map(|(name, p)| json!({ "name": name, "parts": parts(p) })).collect();
+    Json(json!({ "blends": all }))
+}
+
+async fn define_blend(Extension(state): Extension<Arc<AppState>>, Json(req): Json<BlendRequest>) -> axum::response::Response {
+    if req.name == state.model_name {
+        return bad_request_json("this is the name of the served model", "invalid_request_error");
+    }
+    let engine = Arc::clone(&state.engine);
+    let made = tokio::task::spawn_blocking(move || {
+        let parts: Vec<_> = req.parts.into_iter().collect();
+        engine.define_blend(&req.name, &parts).map(|()| req.name)
+    });
+    match made.await {
+        Ok(Ok(name)) => axum::response::IntoResponse::into_response(Json(json!({ "status": "ok", "name": name }))),
+        Ok(Err(e)) => bad_request_json(&format!("{e:#}"), "invalid_request_error"),
+        Err(e) => bad_request_json(&format!("blend task failed: {e}"), "server_error"),
+    }
+}
+
+async fn remove_blend(Extension(state): Extension<Arc<AppState>>, axum::extract::Path(name): axum::extract::Path<String>) -> axum::response::Response {
+    match state.engine.remove_blend(&name) {
+        Ok(()) => axum::response::IntoResponse::into_response(Json(json!({ "status": "ok", "name": name }))),
+        Err(e) => bad_request_json(&format!("{e:#}"), "invalid_request_error"),
     }
 }
 

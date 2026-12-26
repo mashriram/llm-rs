@@ -362,7 +362,7 @@ Subcommands share `--tokenizer <path>` (optional if `tokenizer.json` is next to 
 | Delete a model, measure its speed | `llm rm`, `llm bench` |
 | Instructions, temperature, top-p, top-k, repetition penalty, answer length | `llm chat` options, or the same fields of an API request |
 | Attach images and sound, or record your voice | `llm run --image FILE --audio FILE`, `/image` and `/audio` in `llm chat` |
-| Choose a fine-tuning adapter | `llm serve --lora-dir`, then its name as `model` in a request |
+| Choose fine-tuning adapters and blend them | `llm chat --adapter legal=0.7 --adapter french=0.3`, also for `llm run`; `llm serve --lora NAME=PATH --blend mix=legal:0.7,french:0.3` |
 | Saved chats | `llm chats list`, `show`, `rm` |
 | Tools for models (MCP) | `llm tools list`, `add`, `on`, `off`, `rm` |
 | Metrics, this computer | `llm dashboard`, `llm devices` |

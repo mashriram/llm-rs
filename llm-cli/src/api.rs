@@ -120,6 +120,10 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+    /// Loaded adapters to blend for this request, by name, with their weights.
+    /// Not in OpenAI's API. `model` then names the base model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapters: Option<std::collections::BTreeMap<String, f32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,6 +203,9 @@ pub struct ModelObject {
     /// For an adapter: the base model it applies to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// For a blend: its adapters and their weights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapters: Option<std::collections::BTreeMap<String, f32>>,
     pub capabilities: Capabilities,
     /// Tokens one conversation can hold; 0 if unknown.
     pub max_model_len: usize,

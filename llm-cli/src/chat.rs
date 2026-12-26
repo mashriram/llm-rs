@@ -151,12 +151,12 @@ async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json
         ));
     }
 
-    // `model` naming a loaded adapter selects it. Without adapters any name
-    // means the one served model (clients commonly send arbitrary names);
-    // once adapters are served, an unknown name (e.g. an unloaded adapter)
-    // is refused instead of silently answered by the base model.
-    let adapter = state.engine.adapter_id(&req.model);
-    if adapter.is_none() && state.engine.adapter_serving() && !req.model.is_empty() && req.model != state.model_name {
+    // `model` naming a loaded adapter or a blend selects it. Without adapters
+    // any name means the one served model (clients commonly send arbitrary
+    // names); once adapters are served, an unknown name (e.g. an unloaded
+    // adapter) is refused instead of silently answered by the base model.
+    let named = state.engine.named_mix(&req.model);
+    if named.is_none() && state.engine.adapter_serving() && !req.model.is_empty() && req.model != state.model_name {
         return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": {
@@ -167,7 +167,19 @@ async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json
         )
             .into_response());
     }
-    let model = if adapter.is_some() { req.model.clone() } else { state.model_name.clone() };
+    let model = if named.is_some() { req.model.clone() } else { state.model_name.clone() };
+    let adapters = match (named, &req.adapters) {
+        (Some(_), Some(_)) => {
+            let message = format!("model {model:?} already chooses the adapters; send either it or `adapters`");
+            return Err(bad_request_json(&message, "invalid_request_error"));
+        }
+        (Some(mix), None) => mix,
+        (None, Some(parts)) => {
+            let parts: Vec<_> = parts.iter().map(|(name, w)| (name.clone(), *w)).collect();
+            state.engine.mix_of(&parts).map_err(|e| bad_request_json(&format!("{e:#}"), "invalid_request_error"))?
+        }
+        (None, None) => Default::default(),
+    };
 
     let infer_req = InferRequest {
         seq_id,
@@ -182,7 +194,7 @@ async fn admit(state: &AppState, usual: crate::models::Sampling, raw: serde_json
         },
         max_new_tokens,
         media,
-        adapter,
+        adapters,
     };
 
     // Dedicated O(1) per-sequence channel (immune to broadcast lag) + RAII cancel guard.

@@ -1074,6 +1074,7 @@ async fn test_openai_v1_completions() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app
@@ -1400,7 +1401,7 @@ fn test_completion() {
         max_new_tokens: 16,
         sample_params: SampleParams::default(),
         media: Default::default(),
-        adapter: None,
+        adapters: Default::default(),
     };
     assert!(!request.prompt_tokens.is_empty());
 }
@@ -1573,7 +1574,7 @@ fn test_engine_basic() {
         max_new_tokens: 3,
         sample_params: SampleParams::default(),
         media: Default::default(),
-        adapter: None,
+        adapters: Default::default(),
     });
     scheduler.add_request(InferRequest {
         seq_id: 2,
@@ -1581,7 +1582,7 @@ fn test_engine_basic() {
         max_new_tokens: 2,
         sample_params: SampleParams::default(),
         media: Default::default(),
-        adapter: None,
+        adapters: Default::default(),
     });
 
     assert_eq!(scheduler.waiting_tasks(), 2);
@@ -1609,7 +1610,7 @@ async fn test_async_engine() {
         max_new_tokens: 4,
         sample_params: SampleParams::default(),
         media: Default::default(),
-        adapter: None,
+        adapters: Default::default(),
     };
     engine.add_request(req).unwrap();
 

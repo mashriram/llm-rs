@@ -136,6 +136,40 @@ pub fn resolve(given: &str) -> Result<String> {
     Ok(find(&folders(Vec::new())?, given)?.path.to_string_lossy().to_string())
 }
 
+/// `NAME[=WEIGHT]` or `PATH[=WEIGHT]` of a fine-tuning adapter on this computer.
+fn adapter_spec(spec: &str, known: &[(String, PathBuf)]) -> Result<(PathBuf, f32)> {
+    let weighted = spec.rsplit_once('=').and_then(|(a, w)| Some((a, w.parse::<f32>().ok()?)));
+    let (given, weight) = weighted.filter(|_| !Path::new(spec).exists()).unwrap_or((spec, 1.0));
+    if Path::new(given).exists() {
+        return Ok((given.into(), weight));
+    }
+    match known.iter().find(|(name, _)| name == given) {
+        Some((_, path)) => Ok((path.clone(), weight)),
+        None => bail!("no adapter called {given:?}; `llm list` shows those on this computer"),
+    }
+}
+
+/// Loads the adapters of `--adapter` options and blends them.
+pub async fn load_adapters(engine: &std::sync::Arc<llm_scheduler::engine::ServingEngine>, specs: &[String]) -> Result<llm_core::adapter::AdapterMix> {
+    if specs.is_empty() {
+        return Ok(Default::default());
+    }
+    let known = adapters(&folders(Vec::new())?);
+    let parts = specs.iter().map(|s| adapter_spec(s, &known)).collect::<Result<Vec<_>>>()?;
+    let engine = engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut mix = Vec::new();
+        for (id, (path, weight)) in (1..).zip(parts) {
+            engine.load_adapter(id, path)?;
+            mix.push((id, weight));
+        }
+        let mix = llm_core::adapter::AdapterMix::new(mix)?;
+        engine.check_adapters(&mix)?;
+        Ok(mix)
+    })
+    .await?
+}
+
 /// Files that come with a model when it is downloaded.
 fn comes_along(name: &str) -> bool {
     const NAMES: &[&str] = &[
@@ -244,6 +278,21 @@ mod tests {
         assert!(get("two").is_err_and(|e| e.to_string().contains("b.gguf")));
         assert_eq!(Path::new(&get("hf")?), d.join("hf"));
         assert_eq!(Path::new(&get("two/a.gguf")?), d.join("two/a.gguf"));
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn adapters_are_named_with_a_weight() -> Result<()> {
+        let d = at("adapter", &["a=1/x", "b/x"])?;
+        let known = [("legal".to_string(), PathBuf::from("/x/legal"))];
+        let get = |s: &str| adapter_spec(s, &known);
+        assert_eq!(get("legal")?, ("/x/legal".into(), 1.0));
+        assert_eq!(get("legal=0.3")?, ("/x/legal".into(), 0.3));
+        let (a, b) = (d.join("a=1"), d.join("b"));
+        assert_eq!(get(&a.to_string_lossy())?, (a.clone(), 1.0));
+        assert_eq!(get(&format!("{}=-0.5", b.display()))?, (b.clone(), -0.5));
+        assert!(get("french").is_err());
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }

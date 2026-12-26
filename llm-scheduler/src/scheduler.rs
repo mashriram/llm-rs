@@ -42,8 +42,8 @@ pub struct ActiveSequence {
     /// blocks are not cached (media prompt, cache off, or its prefix was
     /// cached concurrently by another sequence).
     pub cache_chain: Option<CacheChain>,
-    /// Fine-tuning adapter this sequence generates with.
-    pub adapter: Option<llm_core::adapter::AdapterId>,
+    /// Fine-tuning adapters this sequence generates with.
+    pub adapters: llm_core::adapter::AdapterMix,
 }
 
 /// How far a sequence's full blocks have been offered to the prefix cache.
@@ -133,7 +133,7 @@ fn register_blocks(cache: &mut PrefixCache, alloc: &mut BlockAllocator, seq: &mu
     while (chain.registered + 1) * bs <= seq.kv_len {
         let i = chain.registered;
         let Some(&block) = seq.block_table.get(i) else { break };
-        match cache.register(chain.parent, seq.adapter.unwrap_or(0), &seq.token_history[i * bs..(i + 1) * bs], block) {
+        match cache.register(chain.parent, &seq.adapters, &seq.token_history[i * bs..(i + 1) * bs], block) {
             Registered::Inserted => alloc.increment_ref(block)?,
             Registered::AlreadyCached => {}
             Registered::Duplicate => return Ok(()),
@@ -260,10 +260,19 @@ impl Scheduler {
                 continue;
             }
 
+            // An adapter may have been unloaded since the request named it.
+            // Refused here: in the forward pass it would fail the whole batch.
+            if let Err(e) = self.backend.check_adapters(&req.adapters) {
+                let seq_id = req.seq_id;
+                self.waiting_queue.pop_front();
+                admission_results.push(StepOutcome::Error { seq_id, message: format!("{e:#}") });
+                continue;
+            }
+
             // Leading full blocks already cached for this prompt (a media
             // prompt's placeholder tokens don't identify its content).
             let hits = match self.prefix_cache.as_mut() {
-                Some(c) if req.media.is_empty() => c.lookup(&req.prompt_tokens, self.block_size, req.adapter.unwrap_or(0)),
+                Some(c) if req.media.is_empty() => c.lookup(&req.prompt_tokens, self.block_size, &req.adapters),
                 _ => Vec::new(),
             };
             for &b in &hits {
@@ -313,7 +322,7 @@ impl Scheduler {
                     prefill_pos: cached_tokens,
                     kv_len: cached_tokens,
                     cache_chain,
-                    adapter: req.adapter,
+                    adapters: req.adapters,
                 };
                 self.running_queue.push(active_seq);
             } else {
@@ -397,8 +406,8 @@ impl Scheduler {
                     if p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
                 })
                 .collect(),
-            adapters: if in_batch.iter().any(|s| s.adapter.is_some()) {
-                in_batch.iter().map(|s| s.adapter).collect()
+            adapters: if in_batch.iter().any(|s| !s.adapters.is_empty()) {
+                in_batch.iter().map(|s| s.adapters.clone()).collect()
             } else {
                 Vec::new()
             },
@@ -567,8 +576,8 @@ impl Scheduler {
         match path {
             Some(p) => self.backend.load_adapter(id, p),
             None => {
-                let busy = self.running_queue.iter().filter(|s| s.adapter == Some(id)).count()
-                    + self.waiting_queue.iter().filter(|r| r.adapter == Some(id)).count();
+                let busy = self.running_queue.iter().filter(|s| s.adapters.uses(id)).count()
+                    + self.waiting_queue.iter().filter(|r| r.adapters.uses(id)).count();
                 if busy > 0 {
                     return Err(anyhow!("adapter is in use by {busy} request(s)"));
                 }
@@ -576,6 +585,11 @@ impl Scheduler {
                 Ok(())
             }
         }
+    }
+
+    /// See [`LlmBackend::check_adapters`].
+    pub fn check_adapters(&self, mix: &llm_core::adapter::AdapterMix) -> Result<()> {
+        self.backend.check_adapters(mix)
     }
 
     pub fn cancel_sequence(&mut self, seq_id: SeqId) {

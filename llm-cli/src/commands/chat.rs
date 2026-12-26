@@ -51,6 +51,11 @@ pub struct ChatArgs {
     #[arg(long = "mmproj", alias = "mmproj-path")]
     pub mmproj_path: Option<PathBuf>,
 
+    /// Fine-tuning adapter to use, by name (see `llm list`) or path, with a
+    /// weight if it is not 1: `--adapter legal=0.7 --adapter french=0.3`.
+    #[arg(long = "adapter", value_name = "ADAPTER[=WEIGHT]")]
+    pub adapters: Vec<String>,
+
     /// System prompt (optional).
     #[arg(long)]
     pub system_prompt: Option<String>,
@@ -177,6 +182,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
 
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
     let engine = Arc::new(ServingEngine::new(backend, 2048));
+    let adapters = llm_cli::models::load_adapters(&engine, &args.adapters).await?;
     let meta = Arc::new(meta);
 
     let mut conversation: Vec<ChatMessage> = Vec::new();
@@ -284,7 +290,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
                 ignore_eos: false,
             },
             media: turn_media,
-            adapter: None,
+            adapters: adapters.clone(),
         };
 
         // Subscribe to events BEFORE adding the request

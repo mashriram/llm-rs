@@ -5,6 +5,7 @@
 //! graph's all-reduces; rank 0's logits are the result.
 
 use anyhow::{anyhow, bail, Context, Result};
+use llm_core::adapter::AdapterMix;
 use llm_core::backend::LlmBackend;
 use llm_core::types::{
     BatchInput, BatchOutput, BlockId, KvCacheConfig, MediaInputs, MediaSource, ModelMeta, SampleParams, SeqId,
@@ -168,12 +169,10 @@ fn encode_batch(e: &mut Enc, b: &BatchInput) {
     b.penalty_tokens.iter().for_each(|t| e.u32s(t));
     e.len(b.adapters.len());
     for a in &b.adapters {
-        match a {
-            None => e.u8(0),
-            Some(id) => {
-                e.u8(1);
-                e.u32(*id);
-            }
+        e.len(a.parts().len());
+        for &(id, w) in a.parts() {
+            e.u32(id);
+            e.f32(w);
         }
     }
 }
@@ -211,7 +210,10 @@ fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
     let penalty_tokens = (0..n).map(|_| d.u32s()).collect::<Result<Vec<Vec<TokenId>>>>()?;
     let n = d.len()?;
     let adapters = (0..n)
-        .map(|_| Ok(if d.u8()? == 0 { None } else { Some(d.u32()?) }))
+        .map(|_| {
+            let n = d.len()?;
+            AdapterMix::new((0..n).map(|_| Ok((d.u32()?, d.f32()?))).collect::<Result<Vec<_>>>()?)
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(BatchInput {
         seq_ids,
@@ -415,6 +417,10 @@ impl LlmBackend for TpLeader {
         self.mirrored(CMD_LOAD_ADAPTER, &e.0, || self.inner.load_adapter(id, path))
     }
 
+    fn check_adapters(&self, mix: &AdapterMix) -> Result<()> {
+        self.inner.check_adapters(mix)
+    }
+
     fn unload_adapter(&self, id: llm_core::adapter::AdapterId) {
         self.mirrored_quiet(CMD_UNLOAD_ADAPTER, &id.to_le_bytes(), || self.inner.unload_adapter(id));
     }
@@ -489,7 +495,7 @@ mod tests {
             need_logits: vec![false, true],
             sampling: vec![None, Some(SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, repetition_penalty: 1.1, max_new_tokens: 5, ignore_eos: false })],
             penalty_tokens: vec![vec![], vec![4, 4]],
-            adapters: vec![Some(3), None],
+            adapters: vec![AdapterMix::new([(3, 0.7), (1, -0.2)])?, AdapterMix::default()],
         };
         let mut e = Enc::default();
         encode_batch(&mut e, &b);

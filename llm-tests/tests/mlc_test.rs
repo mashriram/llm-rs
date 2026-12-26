@@ -1169,6 +1169,7 @@ async fn test_http_chat_completions_returns_200() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app
@@ -1223,6 +1224,7 @@ async fn test_http_chat_completions_response_has_choices() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app

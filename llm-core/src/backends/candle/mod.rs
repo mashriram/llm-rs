@@ -393,7 +393,7 @@ impl LlmBackend for CandleBackend {
         // The Vulkan device program keeps its own KV pages and has only base
         // weights. A sequence must stay on one side for life, so a batch that
         // mixes base and adapted sequences runs as one step for each.
-        let adapted = |i: &usize| batch.adapters.get(*i).is_some_and(Option::is_some);
+        let adapted = |i: &usize| batch.adapters.get(*i).is_some_and(|m| !m.is_empty());
         let n = batch.seq_ids.len();
         let mixed = (0..n).any(|i| adapted(&i)) && !(0..n).all(|i| adapted(&i));
         if self.vk_resident.is_none() || !mixed || batch.cu_seqlens.len() != n + 1 {
@@ -501,6 +501,10 @@ impl LlmBackend for CandleBackend {
 
     fn load_adapter(&self, id: crate::adapter::AdapterId, path: &Path) -> Result<()> {
         self.load_adapter_impl(id, path)
+    }
+
+    fn check_adapters(&self, mix: &crate::adapter::AdapterMix) -> Result<()> {
+        self.check_adapters_impl(mix)
     }
 
     fn unload_adapter(&self, id: crate::adapter::AdapterId) {

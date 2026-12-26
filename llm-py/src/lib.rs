@@ -330,7 +330,7 @@ impl LLM {
                     ignore_eos: false,
                 },
                 media: Default::default(),
-                adapter: None,
+                adapters: Default::default(),
             });
         }
 

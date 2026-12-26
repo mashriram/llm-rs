@@ -73,6 +73,14 @@ pub trait LlmBackend: Send + Sync {
         Err(anyhow::anyhow!("backend {} does not support fine-tuning adapters", self.name()))
     }
 
+    /// Whether a sequence can generate with `mix`: every adapter is loaded.
+    fn check_adapters(&self, mix: &crate::adapter::AdapterMix) -> Result<()> {
+        if mix.is_empty() {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!("backend {} does not support fine-tuning adapters", self.name()))
+    }
+
     /// Drops adapter `id` (no-op if unknown).
     fn unload_adapter(&self, _id: crate::adapter::AdapterId) {}
 

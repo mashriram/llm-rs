@@ -93,6 +93,11 @@ pub struct ServeArgs {
     #[arg(long = "lora", value_name = "NAME=PATH")]
     pub lora: Vec<String>,
 
+    /// Blend of `--lora` adapters with their weights, chosen like an adapter:
+    /// `--blend legal-fr=legal:0.7,french:0.3`. Repeatable.
+    #[arg(long = "blend", value_name = "NAME=ADAPTER:WEIGHT,...")]
+    pub blend: Vec<String>,
+
     /// Directory clients may load adapters from at run time through
     /// `POST /v1/load_lora_adapter` (disabled when unset).
     #[arg(long)]
@@ -106,6 +111,14 @@ pub struct ServeArgs {
     /// Run on the CPU even if there is a GPU.
     #[arg(long)]
     pub cpu: bool,
+}
+
+/// `NAME=ADAPTER:WEIGHT,...`
+fn parse_blend(spec: &str) -> anyhow::Result<(String, Vec<(String, f32)>)> {
+    let part = |p: &str| p.split_once(':').and_then(|(name, w)| Some((name.trim().to_string(), w.trim().parse().ok()?)));
+    spec.split_once('=')
+        .and_then(|(name, parts)| Some((name.to_string(), parts.split(',').map(part).collect::<Option<Vec<_>>>()?)))
+        .ok_or_else(|| anyhow::anyhow!("--blend expects NAME=ADAPTER:WEIGHT,ADAPTER:WEIGHT, got {spec:?}"))
 }
 
 pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
@@ -242,6 +255,12 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("--lora {name}={shown}: {e:#}"))?;
         info!("Adapter {name} loaded from {shown}");
     }
+    for spec in &args.blend {
+        let (name, parts) = parse_blend(spec)?;
+        let eng = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || eng.define_blend(&name, &parts)).await?.map_err(|e| anyhow::anyhow!("--blend {spec}: {e:#}"))?;
+        info!("Blend {spec} is ready");
+    }
     let model_name = path.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("llama-model")
@@ -320,4 +339,18 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("shutdown signal received, draining in-flight requests...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_blend;
+
+    #[test]
+    fn blends_are_written_as_name_and_weights() {
+        let want = ("mix".to_string(), vec![("a.b".to_string(), 0.7), ("c".to_string(), -0.3)]);
+        assert_eq!(parse_blend("mix=a.b:0.7, c:-0.3").ok(), Some(want));
+        for bad in ["mix", "mix=", "mix=a", "mix=a:x", "mix=a:1,"] {
+            assert!(parse_blend(bad).is_err(), "{bad}");
+        }
+    }
 }

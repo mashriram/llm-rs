@@ -147,6 +147,7 @@ async fn test_chat_completions_non_streaming() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app
@@ -193,6 +194,7 @@ async fn test_chat_completions_streaming() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app
@@ -234,6 +236,7 @@ async fn test_max_tokens_over_limit_is_rejected() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app
@@ -279,6 +282,7 @@ async fn test_oversized_request_body_is_rejected() {
         stop: None,
         tools: None,
         tool_choice: None,
+        adapters: None,
     };
 
     let response = app

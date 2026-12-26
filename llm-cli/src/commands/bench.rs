@@ -192,7 +192,7 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
                         ignore_eos,
                     },
                     media: Default::default(),
-                    adapter: None,
+                    adapters: Default::default(),
                 };
                 engine.add_request(req)?;
 

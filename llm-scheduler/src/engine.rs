@@ -7,6 +7,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use anyhow::{anyhow, Result};
 use tracing::{info, error};
 
+use llm_core::adapter::{AdapterId, AdapterMix};
 use llm_core::backend::LlmBackend;
 use llm_core::types::{InferRequest, TokenId, SeqId};
 use crate::scheduler::{Scheduler, StepOutcome};
@@ -91,8 +92,13 @@ enum EngineCommand {
     Cancel(SeqId),
     /// Load (`Some(path)`) or unload (`None`) a fine-tuning adapter.
     Adapter {
-        id: llm_core::adapter::AdapterId,
+        id: AdapterId,
         path: Option<std::path::PathBuf>,
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    /// Whether requests could use this mix of adapters.
+    CheckAdapters {
+        mix: AdapterMix,
         reply: std::sync::mpsc::Sender<Result<()>>,
     },
     Shutdown,
@@ -108,10 +114,37 @@ pub struct ServingEngine {
     event_tx: broadcast::Sender<TokenEvent>,
     metrics: Arc<EngineMetrics>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Loaded fine-tuning adapters by name. Ids are never reused, so prefix
-    /// cache entries of an unloaded adapter can never match another one.
-    adapters: std::sync::Mutex<(HashMap<String, llm_core::adapter::AdapterId>, llm_core::adapter::AdapterId)>,
+    adapters: std::sync::Mutex<Adapters>,
     adapter_serving: std::sync::atomic::AtomicBool,
+}
+
+/// What a request can name besides the base model.
+#[derive(Default)]
+struct Adapters {
+    loaded: HashMap<String, AdapterId>,
+    /// Named blends of loaded adapters.
+    blends: HashMap<String, AdapterMix>,
+    /// Ids are never reused, so prefix cache entries of an unloaded adapter
+    /// can never match another one.
+    last_id: AdapterId,
+}
+
+impl Adapters {
+    fn mix(&self, parts: &[(String, f32)]) -> Result<AdapterMix> {
+        let id = |name: &String| self.loaded.get(name).copied().ok_or_else(|| anyhow!("adapter {name:?} is not loaded"));
+        AdapterMix::new(parts.iter().map(|(name, w)| Ok((id(name)?, *w))).collect::<Result<Vec<_>>>()?)
+    }
+
+    fn name_of(&self, id: AdapterId) -> Option<&String> {
+        self.loaded.iter().find(|(_, i)| **i == id).map(|(name, _)| name)
+    }
+}
+
+fn valid_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err(anyhow!("adapter name {name:?} must be 1-64 characters of letters, digits, '.', '_' or '-'"));
+    }
+    Ok(())
 }
 
 impl Drop for ServingEngine {
@@ -166,7 +199,7 @@ impl ServingEngine {
             event_tx,
             metrics,
             worker: std::sync::Mutex::new(worker),
-            adapters: std::sync::Mutex::new((HashMap::new(), 0)),
+            adapters: Default::default(),
             adapter_serving: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -210,34 +243,85 @@ impl ServingEngine {
         }
     }
 
+    fn registry(&self) -> Result<std::sync::MutexGuard<'_, Adapters>> {
+        self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))
+    }
+
     /// Loads the adapter at `path` under `name` (letters, digits, `._-`,
     /// at most 64). Blocks until loaded; call from a blocking context.
-    pub fn load_named_adapter(&self, name: &str, path: std::path::PathBuf) -> Result<llm_core::adapter::AdapterId> {
-        if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-            return Err(anyhow!("adapter name {name:?} must be 1-64 characters of letters, digits, '.', '_' or '-'"));
-        }
+    pub fn load_named_adapter(&self, name: &str, path: std::path::PathBuf) -> Result<AdapterId> {
+        valid_name(name)?;
         let id = {
-            let mut g = self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))?;
-            if g.0.contains_key(name) {
+            let mut g = self.registry()?;
+            if g.loaded.contains_key(name) || g.blends.contains_key(name) {
                 return Err(anyhow!("adapter {name:?} is already loaded"));
             }
-            g.1 += 1;
-            g.1
+            g.last_id += 1;
+            g.last_id
         };
         self.load_adapter(id, path)?;
-        let mut g = self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))?;
-        g.0.insert(name.to_string(), id);
+        self.registry()?.loaded.insert(name.to_string(), id);
         self.enable_adapter_serving();
         Ok(id)
     }
 
-    /// Unloads adapter `name`; fails while a request uses it.
+    /// Unloads adapter `name`; fails while a request or a named blend uses it.
     pub fn unload_named_adapter(&self, name: &str) -> Result<()> {
-        let id = self.adapter_id(name).ok_or_else(|| anyhow!("adapter {name:?} is not loaded"))?;
+        let id = {
+            let g = self.registry()?;
+            let id = *g.loaded.get(name).ok_or_else(|| anyhow!("adapter {name:?} is not loaded"))?;
+            if let Some((blend, _)) = g.blends.iter().find(|(_, m)| m.uses(id)) {
+                return Err(anyhow!("adapter {name:?} is part of blend {blend:?}; remove the blend first"));
+            }
+            id
+        };
         self.unload_adapter(id)?;
-        let mut g = self.adapters.lock().map_err(|_| anyhow!("adapter registry poisoned"))?;
-        g.0.remove(name);
+        self.registry()?.loaded.remove(name);
         Ok(())
+    }
+
+    /// Names a blend of loaded adapters, or gives a named one new parts;
+    /// requests already accepted keep the old ones. Blocks like
+    /// [`Self::load_named_adapter`].
+    pub fn define_blend(&self, name: &str, parts: &[(String, f32)]) -> Result<()> {
+        valid_name(name)?;
+        let mix = {
+            let g = self.registry()?;
+            if g.loaded.contains_key(name) {
+                return Err(anyhow!("{name:?} is the name of a loaded adapter"));
+            }
+            g.mix(parts)?
+        };
+        if mix.is_empty() {
+            return Err(anyhow!("a blend needs at least one adapter with a weight other than 0"));
+        }
+        self.check_adapters(&mix)?;
+        self.registry()?.blends.insert(name.to_string(), mix);
+        Ok(())
+    }
+
+    pub fn remove_blend(&self, name: &str) -> Result<()> {
+        self.registry()?.blends.remove(name).map(|_| ()).ok_or_else(|| anyhow!("there is no blend {name:?}"))
+    }
+
+    /// The adapters `name` stands for: a loaded adapter or a named blend.
+    pub fn named_mix(&self, name: &str) -> Option<AdapterMix> {
+        let g = self.registry().ok()?;
+        g.loaded.get(name).map(|&id| AdapterMix::one(id)).or_else(|| g.blends.get(name).cloned())
+    }
+
+    /// Loaded adapters by name, with their weights.
+    pub fn mix_of(&self, parts: &[(String, f32)]) -> Result<AdapterMix> {
+        self.registry()?.mix(parts)
+    }
+
+    /// Whether requests can use `mix`. Blocks until the engine thread answers.
+    pub fn check_adapters(&self, mix: &AdapterMix) -> Result<()> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.request_tx
+            .send(EngineCommand::CheckAdapters { mix: mix.clone(), reply })
+            .map_err(|_| anyhow!("engine thread is not running"))?;
+        rx.recv().map_err(|_| anyhow!("engine thread exited"))?
     }
 
     /// Marks this engine as serving adapters: from now on a request's
@@ -254,28 +338,33 @@ impl ServingEngine {
         self.adapter_serving.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn adapter_id(&self, name: &str) -> Option<llm_core::adapter::AdapterId> {
-        self.adapters.lock().ok().and_then(|g| g.0.get(name).copied())
+    pub fn adapter_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.registry().map(|g| g.loaded.keys().cloned().collect()).unwrap_or_default();
+        v.sort();
+        v
     }
 
-    pub fn adapter_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.adapters.lock().map(|g| g.0.keys().cloned().collect()).unwrap_or_default();
-        v.sort();
+    /// Named blends with their parts.
+    pub fn blends(&self) -> Vec<(String, Vec<(String, f32)>)> {
+        let Ok(g) = self.registry() else { return Vec::new() };
+        let parts = |m: &AdapterMix| m.parts().iter().filter_map(|&(id, w)| Some((g.name_of(id)?.clone(), w))).collect();
+        let mut v: Vec<_> = g.blends.iter().map(|(name, m)| (name.clone(), parts(m))).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
 
     /// Loads a fine-tuning adapter under `id` (blocks until the engine
     /// thread has loaded it; call from a blocking context).
-    pub fn load_adapter(&self, id: llm_core::adapter::AdapterId, path: std::path::PathBuf) -> Result<()> {
+    pub fn load_adapter(&self, id: AdapterId, path: std::path::PathBuf) -> Result<()> {
         self.adapter_command(id, Some(path))
     }
 
     /// Unloads adapter `id`; fails while a queued or running request uses it.
-    pub fn unload_adapter(&self, id: llm_core::adapter::AdapterId) -> Result<()> {
+    pub fn unload_adapter(&self, id: AdapterId) -> Result<()> {
         self.adapter_command(id, None)
     }
 
-    fn adapter_command(&self, id: llm_core::adapter::AdapterId, path: Option<std::path::PathBuf>) -> Result<()> {
+    fn adapter_command(&self, id: AdapterId, path: Option<std::path::PathBuf>) -> Result<()> {
         let (reply, rx) = std::sync::mpsc::channel();
         self.request_tx
             .send(EngineCommand::Adapter { id, path, reply })
@@ -377,6 +466,9 @@ impl ServingEngine {
                     Ok(EngineCommand::Adapter { id, path, reply }) => {
                         let _ = reply.send(scheduler.adapter_command(id, path.as_deref()));
                     }
+                    Ok(EngineCommand::CheckAdapters { mix, reply }) => {
+                        let _ = reply.send(scheduler.check_adapters(&mix));
+                    }
                     Ok(EngineCommand::Shutdown) | Err(_) => break,
                 }
             } else {
@@ -397,6 +489,9 @@ impl ServingEngine {
                         }
                         EngineCommand::Adapter { id, path, reply } => {
                             let _ = reply.send(scheduler.adapter_command(id, path.as_deref()));
+                        }
+                        EngineCommand::CheckAdapters { mix, reply } => {
+                            let _ = reply.send(scheduler.check_adapters(&mix));
                         }
                         EngineCommand::Shutdown => {
                             shutdown_requested = true;

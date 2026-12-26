@@ -1,6 +1,7 @@
 # Fine-tuned adapters as a flagship feature: plan
 
-Status: planned 2026-12-25, not started. The goal is one base model in memory
+Status: step 1 (blends) done 2026-12-26, except the 4-bit cache check; the rest is
+planned. The goal is one base model in memory
 with many fine-tuned behaviours on top, loaded, combined, routed and replaced
 while the server runs, on any model and any supported device.
 
@@ -11,6 +12,10 @@ while the server runs, on any model and any supported device.
 - LoRA, rsLoRA, DoRA, AdaLoRA, VeRA, LoHa, LoKr, IA3, embedding LoRA, saved
   modules, and llama.cpp GGUF LoRA. Checked against PEFT 0.22.
 - The web page lists the adapters in its model folders, loads one and uses it.
+- Blends: weights per request (`"adapters": {"legal": 0.7, "french": 0.3}`),
+  named blends (`/v1/adapters/blends`, `--blend`), `--adapter NAME=WEIGHT` for
+  `llm run` and `llm chat`, and weights in the page. All methods blend with each
+  other.
 - One batch mixes requests that use different adapters or none. The prefix
   cache keeps them apart, and tensor-parallel ranks each hold their share.
 
@@ -18,7 +23,6 @@ while the server runs, on any model and any supported device.
 
 | Gap | Effect today |
 |---|---|
-| A request can name only one adapter | No blending and no mixture of adapters |
 | Captured CUDA graphs, merged matmuls and the Vulkan program carry base weights only | Every step with an adapter takes the slower path |
 | Each adapter in a batch runs its own kernels, layer by layer | Cost grows with the number of different adapters in the batch |
 | Every loaded adapter stays in device memory, in F32 | No way to keep hundreds ready |
@@ -51,7 +55,9 @@ of rebuilding graphs, and a batch with many adapters costs one pair of
 multiplies.
 
 **Methods that are not low rank.** A blend is defined as the base output plus
-the weighted sum of each adapter's *change* to that output. LoRA, rsLoRA,
+the weighted sum of each adapter's *change* to that output, always measured from
+the unadapted output. (PEFT chains several active DoRA or IA3 adapters instead, so
+its result depends on their order; for LoRA the two are the same.) LoRA, rsLoRA,
 AdaLoRA and VeRA fit the bank exactly. DoRA, LoHa, LoKr, IA3 and replaced layers
 keep today's path, with the same definition of a blend. Where a method cannot
 follow that definition, the request is refused with the reason. It is never

@@ -59,6 +59,11 @@ pub struct RunArgs {
     #[arg(long = "audio", value_name = "FILE")]
     pub audio: Vec<std::path::PathBuf>,
 
+    /// Fine-tuning adapter to use, by name (see `llm list`) or path, with a
+    /// weight if it is not 1: `--adapter legal=0.7 --adapter french=0.3`.
+    #[arg(long = "adapter", value_name = "ADAPTER[=WEIGHT]")]
+    pub adapters: Vec<String>,
+
     /// Maximum number of tokens to generate.
     #[arg(short = 'n', long, default_value_t = 128)]
     pub max_new_tokens: usize,
@@ -115,6 +120,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
     let engine = Arc::new(ServingEngine::new(backend, 1024));
+    let adapters = llm_cli::models::load_adapters(&engine, &args.adapters).await?;
     let mut rx = engine.subscribe();
 
     let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);
@@ -141,7 +147,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
             ignore_eos: false,
         },
         media,
-        adapter: None,
+        adapters,
     };
 
     println!("Sending inference request...");

@@ -25,8 +25,71 @@ use candle_core::{DType, Device, Tensor, D};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Adapter id carried by a request (`None` = base model).
+/// A loaded adapter.
 pub type AdapterId = u32;
+
+/// The adapters a sequence generates with and their weights; empty = the base
+/// model. The blended model is the base plus `weight · (adapted − base)` summed
+/// over the adapters, for every method.
+///
+/// Sorted by id, each id once, no zero weight: equal blends compare equal
+/// however they were written down.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterMix(std::sync::Arc<[(AdapterId, f32)]>);
+
+impl AdapterMix {
+    pub fn new(parts: impl IntoIterator<Item = (AdapterId, f32)>) -> Result<Self> {
+        let mut sum = std::collections::BTreeMap::new();
+        for (id, w) in parts {
+            *sum.entry(id).or_insert(0f32) += w;
+        }
+        if let Some((_, w)) = sum.iter().find(|(_, w)| !w.is_finite()) {
+            bail!("adapter weight {w} is not a finite number");
+        }
+        Ok(Self(sum.into_iter().filter(|(_, w)| *w != 0.0).collect()))
+    }
+
+    /// One adapter, as trained.
+    pub fn one(id: AdapterId) -> Self {
+        Self([(id, 1.0)].into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn parts(&self) -> &[(AdapterId, f32)] {
+        &self.0
+    }
+
+    pub fn uses(&self, id: AdapterId) -> bool {
+        self.0.iter().any(|p| p.0 == id)
+    }
+
+    /// At most one adapter, at full weight.
+    pub fn is_plain(&self) -> bool {
+        matches!(*self.0, [] | [(_, 1.0)])
+    }
+
+    fn bits(&self) -> impl Iterator<Item = (AdapterId, u32)> + '_ {
+        self.0.iter().map(|&(id, w)| (id, w.to_bits()))
+    }
+}
+
+impl PartialEq for AdapterMix {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits().eq(other.bits())
+    }
+}
+
+impl Eq for AdapterMix {}
+
+impl std::hash::Hash for AdapterMix {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        self.bits().for_each(|p| p.hash(state));
+    }
+}
 
 /// `W x` replaced for one linear layer by
 /// `post ⊙ (out ⊙ (W (x ⊙ in) + s·B A (x ⊙ in) + ΔW (x ⊙ in)) + bias)`

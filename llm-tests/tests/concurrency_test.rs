@@ -138,7 +138,7 @@ async fn run_concurrency_test(num_concurrent_users: usize) {
                     ignore_eos: false,
                 },
                 media: Default::default(),
-                adapter: None,
+                adapters: Default::default(),
             };
 
             engine_clone.add_request(req).expect("Failed to add request");
