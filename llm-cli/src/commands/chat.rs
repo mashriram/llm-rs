@@ -6,7 +6,7 @@ use llm_core::types::{InferRequest, MediaInputs, MediaSource, SampleParams};
 use llm_scheduler::engine::ServingEngine;
 use clap::Args;
 use llm_cli::{
-    load_candle_backend, log_compiled_backend_support, maybe_prepend_bos, render_prompt,
+    encode_prompt, load_candle_backend, log_compiled_backend_support, render_prompt,
     resolve_eos_token_ids, resolve_tokenizer_path, ChatMessage, AUDIO_MARKER, IMAGE_MARKER,
 };
 
@@ -60,11 +60,6 @@ pub struct ChatArgs {
     #[arg(long)]
     pub system_prompt: Option<String>,
 }
-
-// Chat-template rendering (render_prompt/try_jinja_render/manual_format) and
-// Gemma BOS handling (maybe_prepend_bos) now live in llm_cli (lib.rs) as the
-// single shared implementation also used by the HTTP server's
-// chat_completions handler — see audit findings #7/#9/#10.
 
 /// The path at the start of `rest`, quoted or not, and what follows it. An
 /// unquoted path may hold spaces if it names something that exists.
@@ -256,10 +251,9 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
         conversation.push(ChatMessage { role: "user".to_string(), content: msg_content });
 
         // Render the full conversation to tokens
-        let prompt_str = render_prompt(&conversation, &meta);
-        let prompt_str = match llm_cli::expand_media_placeholders(
-            &prompt_str, &tokenizer, &media_tokens,
-        ) {
+        let prompt_str = match render_prompt(&conversation, &meta)
+            .and_then(|p| llm_cli::expand_media_placeholders(&p, &tokenizer, &media_tokens))
+        {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[chat] {e:#}");
@@ -267,8 +261,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
                 continue;
             }
         };
-        let mut prompt_tokens = tokenizer.encode(&prompt_str, true)?;
-        maybe_prepend_bos(&mut prompt_tokens, &meta);
+        let prompt_tokens = encode_prompt(&prompt_str, &tokenizer, &meta)?;
         if let Err(e) = llm_core::media::check_placeholders(&prompt_tokens, &media_tokens) {
             eprintln!("[chat] {e:#}");
             conversation.pop();

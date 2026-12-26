@@ -81,6 +81,7 @@ impl DummyBackend {
                 arch: "dummy".to_string(),
                 chat_template: None,
                 eos_token_str: None,
+                bos_token_str: None,
                 add_bos_token: false,
                 bos_token_id: None,
             }
@@ -334,6 +335,7 @@ fn test_graph_builder_softcap() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     };
@@ -431,6 +433,7 @@ fn test_graph_builder_gemma4_ple() {
         arch: "gemma4".to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     };
@@ -653,6 +656,7 @@ fn test_llama2_group_quantization() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     };
@@ -712,6 +716,7 @@ fn test_llama2_no_quantization() {
         arch: "llama".to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     };
@@ -1068,6 +1073,7 @@ async fn test_openai_v1_completions() {
         temperature: Some(0.5),
         top_p: Some(0.9),
         max_tokens: Some(5),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,

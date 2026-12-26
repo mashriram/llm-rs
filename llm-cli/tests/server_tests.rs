@@ -64,6 +64,7 @@ fn mock_meta(arch: &str) -> ModelMeta {
         arch: arch.to_string(),
         chat_template: None,
         eos_token_str: None,
+        bos_token_str: None,
         add_bos_token: false,
         bos_token_id: None,
     }
@@ -141,6 +142,7 @@ async fn test_chat_completions_non_streaming() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,
@@ -188,6 +190,7 @@ async fn test_chat_completions_streaming() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,
@@ -230,6 +233,7 @@ async fn test_max_tokens_over_limit_is_rejected() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(999_999_999),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,
@@ -276,6 +280,7 @@ async fn test_oversized_request_body_is_rejected() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         max_tokens: Some(10),
+        max_completion_tokens: None,
         top_k: None,
         repetition_penalty: None,
         ignore_eos: false,
@@ -306,7 +311,7 @@ async fn test_oversized_request_body_is_rejected() {
 fn test_gemma_arch_uses_gemma_format_not_chatml() {
     let meta = mock_meta("gemma4");
     let messages = vec![ChatMessage { role: "user".to_string(), content: "hi".to_string() }];
-    let rendered = llm_cli::render_prompt(&messages, &meta);
+    let rendered = llm_cli::render_prompt(&messages, &meta).unwrap();
 
     assert!(rendered.contains("<|turn>user"), "expected gemma4 turn format, got: {}", rendered);
     assert!(!rendered.contains("<|im_start|>"), "gemma4 must not use hardcoded ChatML format, got: {}", rendered);
@@ -318,7 +323,7 @@ fn test_gemma_arch_uses_gemma_format_not_chatml() {
 fn test_qwen_arch_uses_chatml_format() {
     let meta = mock_meta("qwen2");
     let messages = vec![ChatMessage { role: "user".to_string(), content: "hi".to_string() }];
-    let rendered = llm_cli::render_prompt(&messages, &meta);
+    let rendered = llm_cli::render_prompt(&messages, &meta).unwrap();
     assert!(rendered.contains("<|im_start|>user"), "expected ChatML format, got: {}", rendered);
 }
 
@@ -493,4 +498,89 @@ async fn test_empty_messages_and_dashboard() {
         let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains(want), "{uri} lacks {want}");
     }
+}
+
+async fn ask(app: &axum::Router, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri("/v1/chat/completions")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+/// The mock engine and its fields, with `extra` added to a small request.
+async fn ask_with(app: &axum::Router, extra: Value) -> (StatusCode, String) {
+    let mut body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2});
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let (status, answer) = ask(app, body).await;
+    (status, answer["error"]["message"].as_str().unwrap_or_default().to_string())
+}
+
+#[tokio::test]
+async fn parameters_are_honoured_or_refused() {
+    use serde_json::json;
+    let app = create_router(build_state("mock", 10));
+    for fine in [
+        json!({}),
+        json!({"n": 1, "frequency_penalty": 0, "presence_penalty": 0.0, "logit_bias": {}, "logprobs": false, "seed": 7, "user": "u"}),
+        json!({"response_format": {"type": "text"}, "tool_choice": "auto", "stream": null, "temperature": null, "stop": null}),
+        json!({"temperature": 0, "top_p": 1}),
+        json!({"max_tokens": null}),
+        json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}, {"role": "assistant", "content": null}]}),
+    ] {
+        assert_eq!(ask_with(&app, fine.clone()).await, (StatusCode::OK, String::new()), "{fine}");
+    }
+    for (bad, says) in [
+        (json!({"n": 2}), "n=2"),
+        (json!({"frequency_penalty": 0.5}), "frequency_penalty"),
+        (json!({"logit_bias": {"5": 1}}), "logit_bias"),
+        (json!({"logprobs": true}), "logprobs"),
+        (json!({"response_format": {"type": "json_object"}}), "response_format"),
+        (json!({"tool_choice": "required"}), "tool_choice"),
+        (json!({"max_completion_tokens": 11}), "limit of 10"),
+        (json!({"max_completion_tokens": 0}), "at least 1"),
+        (json!({"temperature": -1}), "temperature"),
+        (json!({"temperature": 1e39}), "temperature"),
+        (json!({"top_p": 1.5}), "top_p"),
+        (json!({"repetition_penalty": 0}), "repetition_penalty"),
+        (json!({"stop": vec!["a"; 65]}), "stop"),
+        (json!({"messages": [{"role": "user", "content": [{"type": "video_url"}]}]}), "video_url"),
+        (json!({"messages": [{"role": "user", "content": [{"type": "text"}]}]}), "text"),
+        (json!({"messages": [{"role": "user", "content": 5}]}), "content"),
+        (json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg=="}}]}]}), "does not accept audio"),
+    ] {
+        let (status, message) = ask_with(&app, bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(message.contains(says), "{bad}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn long_requests_get_past_the_body_limit_and_hit_the_context() {
+    let app = create_router(build_state("mock", 100));
+    // 3 MB: under this server's limit, over axum's own.
+    let (status, answer) = ask(&app, serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "a ".repeat(1_500_000)}]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The pool of 16 blocks of 4 tokens holds less than the model's 2048.
+    assert!(answer["error"]["message"].as_str().is_some_and(|m| m.contains("context window (64)")), "{answer}");
+    let (status, _) = ask_with(&app, serde_json::json!({"max_tokens": 64})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_template_that_refuses_is_an_error() {
+    let engine = Arc::new(ServingEngine::new(Box::new(MockBackend), 16));
+    let tokenizer = Arc::new(llm_core::tokenizer::LlmTokenizer::from_file(tokenizer_path()).unwrap());
+    let template = "{% if messages[0].role == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{{ bos_token + messages[0].content }}";
+    let meta = Arc::new(ModelMeta { chat_template: Some(template.to_string()), ..mock_meta("mock") });
+    let app = create_router(Arc::new(AppState { engine, model_name: "m".to_string(), tokenizer, meta, max_tokens_limit: 10 }));
+    assert_eq!(ask_with(&app, serde_json::json!({})).await.0, StatusCode::OK);
+    let (status, message) = ask_with(&app, serde_json::json!({"messages": [{"role": "system", "content": "x"}]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.contains("System role not supported"), "{message}");
 }

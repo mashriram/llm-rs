@@ -30,7 +30,7 @@ use llm_scheduler::engine::{ServingEngine, TokenEvent};
 // Reuse the exact same chat-template rendering `llm-cli`'s HTTP server and
 // chat TUI use, rather than a third independent (and, per a prior audit,
 // inevitably drifting) copy of this logic.
-use llm_cli::{maybe_prepend_bos, render_prompt, ChatMessage};
+use llm_cli::{encode_prompt, render_prompt, ChatMessage};
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() > n {
@@ -299,21 +299,16 @@ impl LLM {
         let mut requests: Vec<InferRequest> = Vec::with_capacity(prompts.len());
         let mut prompt_lens: HashMap<SeqId, usize> = HashMap::new();
         for prompt in &prompts {
-            let rendered = if apply_chat_template {
+            let prompt_tokens = if apply_chat_template {
                 let messages = [ChatMessage {
                     role: "user".to_string(),
                     content: prompt.clone(),
                 }];
-                render_prompt(&messages, &self.meta)
+                render_prompt(&messages, &self.meta).and_then(|p| encode_prompt(&p, tokenizer, &self.meta))
             } else {
-                prompt.clone()
-            };
-            let mut prompt_tokens = tokenizer.encode(&rendered, true).map_err(|e| {
-                PyRuntimeError::new_err(format!("failed to tokenize prompt: {e:#}"))
-            })?;
-            if apply_chat_template {
-                maybe_prepend_bos(&mut prompt_tokens, &self.meta);
+                tokenizer.encode(prompt, true)
             }
+            .map_err(|e| PyRuntimeError::new_err(format!("failed to tokenize prompt: {e:#}")))?;
             let seq_id = self.next_seq_id.fetch_add(1, Ordering::Relaxed);
             order.push(seq_id);
             prompt_lens.insert(seq_id, prompt_tokens.len());

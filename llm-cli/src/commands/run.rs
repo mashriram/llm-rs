@@ -5,7 +5,7 @@ use llm_core::types::{InferRequest, SampleParams};
 use clap::Args;
 use llm_cli::{
     AUDIO_MARKER, ChatMessage, IMAGE_MARKER, consume_generation, expand_media_placeholders, load_candle_backend, log_compiled_backend_support,
-    maybe_prepend_bos, print_gen_stats, render_prompt, resolve_eos_token_ids,
+    encode_prompt, print_gen_stats, render_prompt, resolve_eos_token_ids,
     resolve_tokenizer_path,
 };
 
@@ -125,10 +125,9 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);
     let content = markers(IMAGE_MARKER, media.images.len()) + &markers(AUDIO_MARKER, media.audio.len()) + &user_prompt;
-    let prompt = render_prompt(&[ChatMessage { role: "user".to_string(), content }], &meta);
+    let prompt = render_prompt(&[ChatMessage { role: "user".to_string(), content }], &meta)?;
     let prompt = expand_media_placeholders(&prompt, &tokenizer, &media_tokens)?;
-    let mut prompt_tokens = tokenizer.encode(&prompt, true)?;
-    maybe_prepend_bos(&mut prompt_tokens, &meta);
+    let prompt_tokens = encode_prompt(&prompt, &tokenizer, &meta)?;
     llm_core::media::check_placeholders(&prompt_tokens, &media_tokens)?;
     let prompt_len = prompt_tokens.len();
     println!("Prompt ({} tokens): \"{}\"", prompt_len, user_prompt);

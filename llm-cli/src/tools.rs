@@ -265,7 +265,7 @@ impl Splitter {
                 let (open, close) = self.format.tool[i].clone();
                 let block = std::mem::take(&mut self.held);
                 // A quote that never ended had hidden the end of the call.
-                match block.split_once(close.as_str()).filter(|_| parse_call(&block, &[]).is_none()) {
+                match block.split_once(close.as_str()).filter(|_| parse_call(&block, &[], false).is_none()) {
                     Some((call, rest)) => {
                         self.finish_call(&open, call, &close, &mut out);
                         self.mode = Mode::Answer;
@@ -281,7 +281,7 @@ impl Splitter {
                 for b in &BARE[2..] {
                     inner = inner.strip_prefix(b).unwrap_or(inner);
                 }
-                match parse_call(inner.trim().trim_end_matches("```"), self.tools.as_deref().unwrap_or(&[])) {
+                match parse_call(inner.trim().trim_end_matches("```"), self.tools.as_deref().unwrap_or(&[]), false) {
                     Some(calls) => out.extend(calls),
                     None => out.push(Piece::Answer(text)),
                 }
@@ -293,7 +293,7 @@ impl Splitter {
 
     /// Text that is no readable call is shown, not dropped.
     fn finish_call(&mut self, open: &str, block: &str, close: &str, out: &mut Vec<Piece>) {
-        match parse_call(block, self.tools.as_deref().unwrap_or(&[])) {
+        match parse_call(block, self.tools.as_deref().unwrap_or(&[]), !close.is_empty()) {
             Some(calls) => out.extend(calls),
             None => out.push(Piece::Answer(format!("{open}{block}{close}"))),
         }
@@ -301,7 +301,8 @@ impl Splitter {
     }
 }
 
-fn parse_call(block: &str, tools: &[Value]) -> Option<Vec<Piece>> {
+/// `ended`: the marker after the call was seen, so nothing of it is missing.
+fn parse_call(block: &str, tools: &[Value], ended: bool) -> Option<Vec<Piece>> {
     let block = block.trim();
     // Some templates show the format with doubled braces, and models copy it.
     let single = block.strip_prefix("{{").and_then(|b| b.strip_suffix('}')).map(|b| format!("{{{b}"));
@@ -314,7 +315,7 @@ fn parse_call(block: &str, tools: &[Value]) -> Option<Vec<Piece>> {
         return calls.filter(|c| !c.is_empty());
     }
     if block.contains("<function=") {
-        return block.split("<function=").skip(1).map(|f| tagged_call(f, tools)).collect();
+        return block.split("<function=").skip(1).map(|f| tagged_call(f, tools, ended)).collect();
     }
     let call = block.strip_prefix("call:").unwrap_or(block);
     let brace = call.find('{')?;
@@ -337,15 +338,19 @@ fn json_call(v: &Value) -> Option<Piece> {
 }
 
 /// `name>` then `<parameter=key>value</parameter>` pairs. The values carry no
-/// types; the tool's own schema says which are plain text.
-fn tagged_call(f: &str, tools: &[Value]) -> Option<Piece> {
+/// types; the tool's own schema says which are plain text. A call that breaks
+/// off is refused: run with part of a value it could do harm.
+fn tagged_call(f: &str, tools: &[Value], ended: bool) -> Option<Piece> {
+    if !ended && !f.contains("</function>") {
+        return None;
+    }
     let (name, body) = f.split_once('>')?;
     let name = name.trim();
     let properties = tools.iter().map(|t| t.get("function").unwrap_or(t)).find(|t| t["name"] == name).map(|t| &t["parameters"]["properties"]);
     let mut arguments = Map::new();
     for p in body.split("<parameter=").skip(1) {
         let (key, value) = p.split_once('>')?;
-        let value = value.split("</parameter>").next()?;
+        let (value, _) = value.split_once("</parameter>")?;
         let value = value.strip_prefix('\n').unwrap_or(value);
         let value = value.strip_suffix('\n').unwrap_or(value);
         let text = properties.is_some_and(|p| p[key]["type"] == "string");
@@ -489,6 +494,19 @@ mod tests {
         assert_eq!((t.as_str(), a.as_str(), c.len()), ("plan", "Let me look.", 2));
         let (t, _, c) = split("I will call <tool_call>{\"name\":\"f\"}</tool_call>", true, Some(&tools));
         assert_eq!((t.as_str(), c.len()), ("I will call", 1));
+    }
+
+    #[test]
+    fn a_call_that_breaks_off_is_not_run() {
+        let whole = "<tool_call>\n<function=rm>\n<parameter=path>\n/tmp/a\n</parameter>\n<parameter=all>\nno\n</parameter>\n</function>\n</tool_call>";
+        let done = whole.find("</function>").unwrap() + "</function>".len();
+        for end in "<tool_call>".len()..whole.len() {
+            let (_, answer, calls) = split(&whole[..end], false, Some(&[]));
+            assert_eq!(calls.len(), usize::from(end >= done), "{}", &whole[..end]);
+            assert!(!calls.is_empty() || answer.contains("<tool_call>"), "the text is still shown");
+        }
+        let json = "<tool_call>{\"name\": \"rm\", \"arguments\": {\"path\": \"/tmp/a\"}}";
+        assert!((11..json.len()).all(|end| split(&json[..end], false, Some(&[])).2.is_empty()));
     }
 
     /// What each template shows, and the markers read off it.

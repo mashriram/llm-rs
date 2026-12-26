@@ -25,14 +25,15 @@ pub fn inspect(media: &MediaInputs, meta: &ModelMeta) -> Result<MediaTokens> {
     let refused = |kind: &str| anyhow!("this model does not accept {kind} input (no {kind} encoder loaded)");
     let mut tokens = MediaTokens::default();
     for (k, src) in media.images.iter().enumerate() {
-        let img = crate::backends::vision::decode_image(src).with_context(|| format!("image #{k}"))?;
+        // Asked first: nothing is decoded for a model that cannot use it.
         let sizing = meta.image_sizing.ok_or_else(|| refused("image"))?;
+        let img = crate::backends::vision::decode_image(src).with_context(|| format!("image #{k}"))?;
         tokens.images.push(sizing.tokens(img.width() as usize, img.height() as usize));
     }
     for (k, src) in media.audio.iter().enumerate() {
+        let fixed = meta.audio_token_count.ok_or_else(|| refused("audio"))?;
         let pcm = crate::backends::audio::decode_pcm(src)
             .map_err(|e| anyhow!("audio #{k} ({}) could not be decoded: {e:#}", src.describe()))?;
-        let fixed = meta.audio_token_count.ok_or_else(|| refused("audio"))?;
         tokens.audio.push(if meta.audio_tokens_follow_length {
             match crate::backends::audio::conformer_tokens(pcm.len()) {
                 0 => anyhow::bail!("audio #{k} ({}) is too short ({} ms)", src.describe(), pcm.len() / 16),
