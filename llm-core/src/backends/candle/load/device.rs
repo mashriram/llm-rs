@@ -113,6 +113,13 @@ impl CandleBackend {
             }
             crate::profile::BackendChoice::Cpu => Device::Cpu,
         };
+        // Every candle GPU starts from the same fixed seed: each server start
+        // would sample the same "random" tokens. (The host draws from a
+        // generator the OS seeds, and greedy decoding draws nothing.) 32 bits:
+        // Metal takes no more.
+        if !dev.is_cpu() {
+            dev.set_seed(u64::from(rand::random::<u32>()))?;
+        }
         self.device = dev.clone();
         // Activation dtype: BF16 wherever the device computes BF16 correctly
         // (F32 exponent range - no F16 overflow - and no per-op casts around
