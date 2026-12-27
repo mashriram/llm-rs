@@ -44,8 +44,11 @@ fn logits(b: &dyn LlmBackend, adapter: AdapterMix) -> Result<Vec<f32>> {
     out?.logits.and_then(|l| l.into_iter().next()).ok_or_else(|| anyhow!("no logits"))
 }
 
+/// Up to the rounding of a GPU, which computes in BF16. This test is about
+/// ranks that fail; `llm-core/tests/tp_tests.rs` checks the math closely.
 fn close(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3)
+    let scale = b.iter().fold(1f32, |m, x| m.max(x.abs()));
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 4e-2 * scale)
 }
 
 /// A DoRA adapter for the first layer's `down_proj`, `width` wide.

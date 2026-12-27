@@ -72,7 +72,7 @@ fn check(name: &str, s: Shape, world: usize) -> Result<()> {
                 continue;
             }
             assert!(
-                max <= if cfg!(any(feature = "cuda", feature = "metal")) { 2e-2 } else { 1e-4 } * scale.max(1.0),
+                max <= if cfg!(any(feature = "cuda", feature = "metal")) { 2e-2 } else if cfg!(feature = "vulkan") { 4e-3 } else { 1e-4 } * scale.max(1.0),
                 "{name}: rank {r} step {step}: logits differ by {max} (scale {scale})"
             );
         }

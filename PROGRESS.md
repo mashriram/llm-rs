@@ -26,6 +26,13 @@
 - `llm-ffi/examples/answer.c` run on the CPU with a GGUF and a Hugging Face model and with an adapter.
 - Open: no chat template, images or seed through C; the example is not built in CI.
 
+## The tests on GPUs, 2026-12-27
+
+- Run in full on CUDA and on Vulkan (NVIDIA) before a merge, as GitHub has no GPU. Failures found, all older:
+- Two threads that started Vulkan at the same moment crashed in the system's Vulkan loader. It is now started once.
+- In-process tensor parallelism (tests only) waited forever for a rank that had stopped. It is an error now.
+- Three tests held GPUs, which round to BF16 or F16, to the limits of the CPU.
+
 ## Answers in a fixed form (structured output), 2026-12-27
 
 - JSON Schema, any JSON object, regular expression, list of choices and GBNF grammars, asked for as in
