@@ -12,7 +12,7 @@
 //! models, so [`StepTimes`] measures it, and each step uses the source and the
 //! number of guesses that are expected to be fastest, or none.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use llm_core::types::TokenId;
 
@@ -26,6 +26,9 @@ const FIRST: usize = 4;
 const GAIN: f64 = 1.1;
 /// Steps without a guess after a wrong one, doubled each time up to this.
 const LONGEST_REST: usize = 64;
+
+/// Steps with guesses after which one without is timed again.
+const PLAIN_AGAIN: usize = 50;
 
 /// Where the guesses of a step come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,17 +168,35 @@ const LENGTHS: usize = 5;
 #[derive(Debug, Default)]
 struct Times {
     /// A step without guesses.
-    plain: Option<f64>,
+    plain: Latest,
+    /// Steps with guesses since the last one without.
+    since_plain: usize,
     /// A step that checks guesses, by how many there are for each sequence.
-    check: [Option<f64>; LENGTHS],
+    check: [Latest; LENGTHS],
     /// The small model writing one token for each sequence.
-    round: Option<f64>,
+    round: Latest,
 }
 
-/// Slow steps count less than fast ones: the first of a kind also sets up what
-/// later ones reuse.
-fn average(t: &mut Option<f64>, seconds: f64) {
-    *t = Some(t.map_or(seconds, |t| t + if seconds < t { 0.5 } else { 0.2 } * (seconds - t)));
+/// The latest times of one kind of work. Their median: the first ones also set
+/// up what later ones reuse, and may take several times as long.
+#[derive(Debug, Default)]
+struct Latest(VecDeque<f64>);
+
+impl Latest {
+    const KEPT: usize = 5;
+
+    fn add(&mut self, seconds: f64) {
+        if self.0.len() == Self::KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back(seconds);
+    }
+
+    fn median(&self) -> Option<f64> {
+        let mut t: Vec<f64> = self.0.iter().copied().collect();
+        t.sort_by(f64::total_cmp);
+        t.get(t.len().saturating_sub(1) / 2).copied()
+    }
 }
 
 /// How long the parts of a step take, by the size of the batch.
@@ -195,14 +216,22 @@ impl StepTimes {
     /// The model took `seconds` for `sequences` that only decode, with so many
     /// guesses in all.
     pub fn took(&mut self, sequences: usize, guesses: usize, seconds: f64) {
+        eprintln!("T check {guesses} {:.1}", seconds*1e3);
         let t = self.of(sequences);
-        average(if guesses == 0 { &mut t.plain } else { &mut t.check[Self::length(sequences, guesses)] }, seconds);
+        if guesses == 0 {
+            t.plain.add(seconds);
+            t.since_plain = 0;
+        } else {
+            t.check[Self::length(sequences, guesses)].add(seconds);
+            t.since_plain += 1;
+        }
     }
 
     /// The small model took `seconds` to write `rounds` tokens for each sequence.
     pub fn wrote(&mut self, sequences: usize, rounds: usize, seconds: f64) {
+        eprintln!("T write {rounds} {:.1}", seconds*1e3);
         if rounds > 0 {
-            average(&mut self.of(sequences).round, seconds / rounds as f64);
+            self.of(sequences).round.add(seconds / rounds as f64);
         }
     }
 
@@ -210,28 +239,32 @@ impl StepTimes {
     /// clearly faster than a step without guesses.
     pub fn best(&mut self, sequences: usize, ways: &[Way]) -> Option<Way> {
         let times = self.of(sequences);
-        let plain = times.plain?;
+        // Everything is compared with this, so it has to be known well and to
+        // stay so.
+        if times.plain.0.len() < Latest::KEPT || times.since_plain >= PLAIN_AGAIN {
+            return None;
+        }
+        let plain = times.plain.median()?;
+        let check: [Option<f64>; LENGTHS] = std::array::from_fn(|l| times.check[l].median());
+        let round = times.round.median().unwrap_or(0.0);
         let n = sequences as f64;
         let mut best = (None, GAIN * n / plain);
         for &way in ways.iter().filter(|w| w.guesses > 0) {
             // What was not measured yet is taken to be fast, and so gets tried.
             let l = Self::length(sequences, way.guesses);
-            let known = times.check[..=l].iter().rev().chain(&times.check[l + 1..]).find_map(|t| *t);
-            let time = known.unwrap_or(plain) + way.rounds as f64 * times.round.unwrap_or(0.0);
-            let speed = (n + way.right) / time;
+            let known = check[..=l].iter().rev().chain(&check[l + 1..]).find_map(|t| *t);
+            let speed = (n + way.right) / (known.unwrap_or(plain) + way.rounds as f64 * round);
             if speed > best.1 {
                 best = (Some(way), speed);
             }
         }
-        // Forget slowly, or one slow step would end a way for good.
+        // Forget slowly, or a few slow steps would end a way for good.
         let used = best.0.map(|w| Self::length(sequences, w.guesses));
         for (_, t) in times.check.iter_mut().enumerate().filter(|(l, _)| Some(*l) != used) {
-            if let Some(t) = t {
-                *t += 0.005 * (plain - *t);
-            }
+            t.0.iter_mut().for_each(|t| *t += 0.005 * (plain - *t));
         }
-        if let Some(t) = times.round.as_mut().filter(|_| best.0.is_none_or(|w| w.rounds == 0)) {
-            *t *= 0.998;
+        if best.0.is_none_or(|w| w.rounds == 0) {
+            times.round.0.iter_mut().for_each(|t| *t *= 0.998);
         }
         best.0
     }
@@ -274,13 +307,16 @@ mod tests {
         let is = |w: Option<Way>| w.map(|w| w.source);
         let mut t = StepTimes::default();
         assert_eq!(is(t.best(8, &[repeats(32, 9.0)])), None, "nothing to compare with");
-        t.took(8, 0, 0.010);
+        t.took(8, 0, 0.5); // the first sets things up
+        (0..4).for_each(|_| t.took(8, 0, 0.010));
         assert_eq!(is(t.best(8, &[repeats(32, 2.0)])), Some(Source::Repeats), "not tried");
         // A step of 8 with guesses takes a third longer: worth 2.7 more tokens.
         t.took(8, 32, 0.0133);
         assert_eq!(is(t.best(8, &[repeats(32, 1.0)])), None);
         assert_eq!(is(t.best(8, &[repeats(32, 5.0)])), Some(Source::Repeats));
         assert!((0..2000).any(|_| t.best(8, &[repeats(32, 1.0)]).is_some()), "never tried again");
+        (0..PLAIN_AGAIN).for_each(|_| t.took(8, 32, 0.0133));
+        assert_eq!(is(t.best(8, &[repeats(32, 32.0)])), None, "how long a step without guesses takes now");
     }
 
     /// Asks for as many tokens as pay, given how fast the small model is and
@@ -289,7 +325,7 @@ mod tests {
     fn a_small_model_writes_as_far_ahead_as_pays() {
         let rounds = |round: f64, rate: f64| {
             let mut t = StepTimes::default();
-            t.took(1, 0, 0.018);
+            (0..5).for_each(|_| t.took(1, 0, 0.018));
             (1..=16).for_each(|n| t.took(1, n, 0.020));
             t.wrote(1, 1, round);
             let d = Drafter { rate };
