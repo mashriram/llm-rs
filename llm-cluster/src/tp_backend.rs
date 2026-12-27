@@ -27,6 +27,7 @@ const CMD_SHUTDOWN: u8 = 6;
 const CMD_LOAD_ADAPTER: u8 = 7;
 const CMD_UNLOAD_ADAPTER: u8 = 8;
 const CMD_SETTLE: u8 = 9;
+const CMD_REWIND: u8 = 10;
 const READY: u8 = 0xAA;
 /// Longest control message: a batch with the images of its requests.
 const MAX_MESSAGE: usize = 1 << 30;
@@ -179,6 +180,8 @@ fn encode_batch(e: &mut Enc, b: &BatchInput) {
             e.f32(w);
         }
     }
+    e.len(b.guesses.len());
+    b.guesses.iter().for_each(|&g| e.u64(g as u64));
 }
 
 fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
@@ -219,7 +222,10 @@ fn decode_batch(d: &mut Dec<'_>) -> Result<BatchInput> {
             AdapterMix::new((0..n).map(|_| Ok((d.u32()?, d.f32()?))).collect::<Result<Vec<_>>>()?)
         })
         .collect::<Result<Vec<_>>>()?;
+    let n = d.len()?;
+    let guesses = (0..n).map(|_| Ok(d.u64()? as usize)).collect::<Result<Vec<_>>>()?;
     Ok(BatchInput {
+        guesses,
         seq_ids,
         token_ids,
         cu_seqlens,
@@ -466,6 +472,17 @@ impl LlmBackend for TpLeader {
         self.mirrored(CMD_BEGIN, &e.0, || self.inner.begin_sequence(seq_id, cached_tokens))
     }
 
+    fn supports_rewind(&self) -> bool {
+        self.inner.supports_rewind()
+    }
+
+    fn rewind(&self, seq_id: SeqId, tokens: usize) -> Result<()> {
+        let mut e = Enc::default();
+        e.u64(seq_id);
+        e.u64(tokens as u64);
+        self.mirrored(CMD_REWIND, &e.0, || self.inner.rewind(seq_id, tokens))
+    }
+
     fn release_blocks(&self, blocks: &[BlockId]) {
         let mut e = Enc::default();
         e.u32s(blocks);
@@ -562,6 +579,11 @@ pub fn run_worker(loaded: Result<(Box<dyn LlmBackend>, ModelMeta)>, group: Arc<T
                 let seq = d.u64()?;
                 let cached = d.u64()? as usize;
                 backend.begin_sequence(seq, cached)
+            })(),
+            CMD_REWIND => (|| {
+                let seq = d.u64()?;
+                let tokens = d.u64()? as usize;
+                backend.rewind(seq, tokens)
             })(),
             CMD_CLEAR => d.u64().map(|s| backend.clear_sequence(s)),
             CMD_RELEASE => d.u32s().map(|b| backend.release_blocks(&b)),

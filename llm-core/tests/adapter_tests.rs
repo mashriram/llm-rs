@@ -96,6 +96,7 @@ fn run_mixes(b: &CandleBackend, adapters: &[AdapterMix]) -> Result<Vec<Vec<Vec<f
             need_logits: vec![true; n],
             sampling: vec![],
             penalty_tokens: vec![],
+            guesses: Vec::new(),
             adapters: adapters.to_vec(),
         };
         let o = b.forward_pass(&batch)?;
@@ -490,6 +491,7 @@ fn a_base_sequence_keeps_its_history_when_an_adapted_one_joins() -> Result<()> {
             need_logits: vec![true; rows.len()],
             sampling: vec![],
             penalty_tokens: vec![],
+            guesses: Vec::new(),
             adapters: rows.iter().map(|r| r.2.map(AdapterMix::one).unwrap_or_default()).collect(),
         })?;
         Ok(o.logits.ok_or_else(|| anyhow!("no logits"))?.swap_remove(0))
@@ -616,6 +618,7 @@ fn real_peft_adapters_match_peft() -> Result<()> {
                 need_logits: vec![step == 0],
                 sampling: vec![],
                 penalty_tokens: vec![],
+                guesses: Vec::new(),
                 adapters: vec![mix.clone()],
             };
             let o = b.forward_pass(&batch)?;

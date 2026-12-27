@@ -5,6 +5,7 @@ use tracing::error;
 use llm_core::backend::LlmBackend;
 use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
+use crate::guess::Guesser;
 use crate::prefix_cache::{PrefixCache, Registered};
 
 /// Typed per-sequence outcome from a single scheduler step.
@@ -51,6 +52,8 @@ pub struct ActiveSequence {
     pub admitted: u64,
     /// What the answer has to look like, and how far it is.
     pub constraint: Option<Box<llm_core::constraint::Constraint>>,
+    /// Whether guessing its next tokens pays off.
+    pub guesser: Guesser,
 }
 
 impl ActiveSequence {
@@ -103,6 +106,15 @@ fn prefill_budget(tokens_per_sec: Option<f64>, decoding: bool) -> usize {
     tokens_per_sec.map_or(MIN, |r| ((r * bound_secs) as usize).clamp(MIN, MAX))
 }
 
+/// Tokens guessed at once, at most.
+pub const MOST_GUESSES: usize = 16;
+
+/// `LLM_GUESS_TOKENS`: the most tokens to guess at once, 0 for none.
+fn guesses_wanted() -> usize {
+    let asked = std::env::var("LLM_GUESS_TOKENS").ok().and_then(|v| v.parse().ok());
+    asked.unwrap_or(MOST_GUESSES).min(MOST_GUESSES)
+}
+
 pub struct Scheduler {
     backend: Box<dyn LlmBackend>,
     block_allocator: BlockAllocator,
@@ -127,6 +139,11 @@ pub struct Scheduler {
     /// Block-level prefix cache; `None` when the backend can't start a
     /// sequence on shared blocks or `LLM_PREFIX_CACHE=0`.
     prefix_cache: Option<PrefixCache>,
+    /// The most tokens to guess at once; 0 when the backend cannot take
+    /// wrong ones back.
+    most_guesses: usize,
+    guessed: u64,
+    guessed_right: u64,
     prompt_tokens_seen: u64,
     prompt_tokens_cached: u64,
 }
@@ -207,7 +224,11 @@ impl Scheduler {
             tracing::info!("prefix cache off: backend {} keeps per-sequence state outside KV blocks", backend.name());
             None
         };
+        let most_guesses = if backend.supports_rewind() { guesses_wanted() } else { 0 };
         Ok(Self {
+            most_guesses,
+            guessed: 0,
+            guessed_right: 0,
             backend,
             block_allocator: BlockAllocator::new(block_pool_size),
             prefix_cache,
@@ -223,6 +244,17 @@ impl Scheduler {
             undelivered: Vec::new(),
             prefill_rate: None,
         })
+    }
+
+    /// Guesses at most `n` tokens at once from now on (0: none), if the backend
+    /// can take wrong ones back.
+    pub fn set_guesses(&mut self, n: usize) {
+        self.most_guesses = if self.backend.supports_rewind() { n.min(MOST_GUESSES) } else { 0 };
+    }
+
+    /// Tokens guessed so far, and how many of them the model said.
+    pub fn guess_stats(&self) -> (u64, u64) {
+        (self.guessed, self.guessed_right)
     }
 
     /// Add a new inference request to the scheduler's waiting queue.
@@ -333,6 +365,7 @@ impl Scheduler {
                         cache_chain,
                         adapters: req.adapters,
                         constraint: req.constraint,
+                        guesser: Guesser::default(),
                     });
                 }
             }
@@ -372,8 +405,22 @@ impl Scheduler {
             parts.push((qi, seq.prefill_pos, take, seq.prefill_pos + take == seq.token_history.len()));
         }
 
+        // Guesses go after the last token, as far as the sequence's blocks reach.
+        let guesses: Vec<Vec<TokenId>> = parts
+            .iter()
+            .map(|&(qi, ..)| {
+                let seq = &mut self.running_queue[qi];
+                if seq.is_prefill || seq.constraint.is_some() {
+                    return Vec::new();
+                }
+                let room = (seq.block_table.len() * self.block_size).saturating_sub(seq.token_history.len());
+                let left = seq.max_new_tokens.saturating_sub(seq.tokens_generated + 1);
+                seq.guesser.guess(&seq.token_history, self.most_guesses.min(room).min(left)).to_vec()
+            })
+            .collect();
+
         let mut curr_offset = 0;
-        for &(qi, start, len, _) in &parts {
+        for (&(qi, start, len, _), guess) in parts.iter().zip(&guesses) {
             let seq = &self.running_queue[qi];
             seq_ids.push(seq.seq_id);
             block_tables.push(seq.block_table.clone());
@@ -382,7 +429,8 @@ impl Scheduler {
                 media.push(if seq.splices_media() { seq.media.clone() } else { no_media.clone() });
             }
             token_ids.extend_from_slice(&seq.token_history[start..start + len]);
-            curr_offset += len as u32;
+            token_ids.extend_from_slice(guess);
+            curr_offset += (len + guess.len()) as u32;
             cu_seqlens.push(curr_offset);
         }
         let in_batch: Vec<&ActiveSequence> = parts.iter().map(|p| &self.running_queue[p.0]).collect();
@@ -414,6 +462,7 @@ impl Scheduler {
             } else {
                 Vec::new()
             },
+            guesses: if guesses.iter().any(|g| !g.is_empty()) { guesses.iter().map(Vec::len).collect() } else { Vec::new() },
         };
 
         // Nothing to run this step (e.g. every prefill chunk deferred).
@@ -476,14 +525,24 @@ impl Scheduler {
             .map(|s| (s.seq_id, s))
             .collect();
         let mut rows = std::mem::take(&mut batch_output.logits).unwrap_or_default();
-        let constrained: Vec<_> = batch_output.seq_ids.iter().zip(&mut rows).filter_map(|(id, row)| Some((waiting.remove(id)?, row))).collect();
+        let outputs = batch_input.output_rows();
+        anyhow::ensure!(
+            batch_output.next_tokens.len() == outputs.len(),
+            "the backend returned {} tokens for {} rows", batch_output.next_tokens.len(), outputs.len()
+        );
+        // Constrained sequences have a single row: they are not guessed.
+        let constrained: Vec<_> = outputs.iter().zip(&mut rows).filter_map(|((i, _), row)| Some((waiting.remove(&batch_input.seq_ids[*i])?, row))).collect();
         let backend = self.backend.as_ref();
         let mut constrained: HashMap<SeqId, Result<(TokenId, bool)>> = constrained
             .into_par_iter()
             .map(|(seq, row)| (seq.seq_id, draw_constrained(backend, seq, row)))
             .collect();
 
-        for (i, seq_id) in batch_output.seq_ids.iter().enumerate() {
+        let mut first_row = 0;
+        for (i, seq_id) in batch_input.seq_ids.iter().enumerate() {
+            let guess = &guesses[i];
+            let first = first_row;
+            first_row += guess.len() + 1;
             // Find the active sequence in our running queue
             let Some(&pos) = index.get(seq_id) else { continue };
             let seq = &mut self.running_queue[pos];
@@ -496,59 +555,71 @@ impl Scheduler {
                 }
             }
 
-            // Sampling (or any other per-sequence post-processing) failing
-            // for ONE sequence must never take down every other concurrent
-            // request being served in this batch. Isolate the failure to
-            // just this sequence: log it, send it a terminal event, abort
-            // only it, and keep processing the rest of the batch normally.
-            let row = rows.get(i).filter(|r| !r.is_empty());
-            let drawn = match (row, constrained.remove(seq_id)) {
-                (_, Some(drawn)) => drawn,
-                (Some(row), None) => self.backend.sample(row, &seq.sample_params, &seq.token_history).map(|token| (token, false)),
-                (None, None) if seq.constraint.is_some() => Err(anyhow::anyhow!("this backend returned no logits, which a constrained answer needs")),
-                (None, None) => Ok((batch_output.next_tokens[i], false)),
-            };
-            let (next_token, complete) = match drawn {
-                Ok(d) => d,
-                Err(e) => {
-                    let msg = format!("Sampling failed for seq {}: {:#}", seq_id, e);
-                    error!("{} (isolating failure to this sequence only)", msg);
-                    step_results.push(StepOutcome::Error {
-                        seq_id: *seq_id,
-                        message: msg,
-                    });
-                    finished_seqs.push(*seq_id);
-                    continue;
+            // Each row holds what the model says after the tokens before it, so
+            // it counts only while the guesses before it were what it said.
+            let mut right = 0;
+            let mut sound = true;
+            let mut ended = loop {
+                // Sampling (or any other per-sequence post-processing) failing
+                // for ONE sequence must never take down every other concurrent
+                // request being served in this batch. Isolate the failure to
+                // just this sequence: log it, send it a terminal event, abort
+                // only it, and keep processing the rest of the batch normally.
+                let at = first + right;
+                let row = rows.get(at).filter(|r| !r.is_empty());
+                let drawn = match (row, constrained.remove(seq_id)) {
+                    (_, Some(drawn)) => drawn,
+                    (Some(row), None) => self.backend.sample(row, &seq.sample_params, &seq.token_history).map(|token| (token, false)),
+                    (None, None) if seq.constraint.is_some() => Err(anyhow::anyhow!("this backend returned no logits, which a constrained answer needs")),
+                    (None, None) => Ok((batch_output.next_tokens[at], false)),
+                };
+                let (next_token, complete) = match drawn {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let msg = format!("Sampling failed for seq {}: {:#}", seq_id, e);
+                        error!("{} (isolating failure to this sequence only)", msg);
+                        step_results.push(StepOutcome::Error { seq_id: *seq_id, message: msg });
+                        sound = false;
+                        break true;
+                    }
+                };
+                // Append next token to history
+                seq.token_history.push(next_token);
+                seq.tokens_generated += 1;
+
+                let is_eos = complete || (!seq.sample_params.ignore_eos && self.eos_token_ids.contains(&next_token));
+                let reached_max = seq.tokens_generated >= seq.max_new_tokens;
+                let ends = is_eos || reached_max;
+                step_results.push(StepOutcome::Token {
+                    seq_id: *seq_id,
+                    token_id: next_token,
+                    is_eos: ends,
+                    finish_reason: ends.then(|| if is_eos { "stop" } else { "length" }.to_string()),
+                });
+                seq.is_prefill &= ends;
+                let hit = guess.get(right) == Some(&next_token);
+                right += usize::from(hit);
+                if ends || !hit {
+                    break ends;
                 }
             };
-            // A token could be drawn, so the KV before it is sound: offer its
+            self.guessed += guess.len() as u64;
+            self.guessed_right += right as u64;
+            seq.guesser.learn(guess.len(), right);
+            seq.kv_len += right;
+            // Tokens could be drawn, so the KV before them is sound: offer its
             // newly full blocks to other requests.
-            if let Some(cache) = self.prefix_cache.as_mut() {
+            if let Some(cache) = self.prefix_cache.as_mut().filter(|_| sound) {
                 register_blocks(cache, &mut self.block_allocator, seq, self.block_size)?;
             }
-            // Append next token to history
-            seq.token_history.push(next_token);
-            seq.tokens_generated += 1;
-
-            let is_eos = complete || (!seq.sample_params.ignore_eos && self.eos_token_ids.contains(&next_token));
-            let reached_max = seq.tokens_generated >= seq.max_new_tokens;
-
-            if is_eos || reached_max {
-                step_results.push(StepOutcome::Token {
-                    seq_id: *seq_id,
-                    token_id: next_token,
-                    is_eos: true,
-                    finish_reason: Some(if is_eos { "stop" } else { "length" }.to_string()),
-                });
+            if !ended && right < guess.len() {
+                if let Err(e) = self.backend.rewind(*seq_id, seq.kv_len) {
+                    step_results.push(StepOutcome::Error { seq_id: *seq_id, message: format!("{e:#}") });
+                    ended = true;
+                }
+            }
+            if ended {
                 finished_seqs.push(*seq_id);
-            } else {
-                seq.is_prefill = false;
-                step_results.push(StepOutcome::Token {
-                    seq_id: *seq_id,
-                    token_id: next_token,
-                    is_eos: false,
-                    finish_reason: None,
-                });
             }
         }
 
@@ -650,12 +721,13 @@ impl Scheduler {
                 self.backend.clear_sequence(seq.seq_id);
                 if alone {
                     tracing::warn!("sequence {seq_id} ends after {} tokens: it fills all {} KV blocks", seq.tokens_generated, self.block_allocator.capacity());
-                    for r in results.iter_mut() {
-                        if let StepOutcome::Token { seq_id: id, is_eos, finish_reason, .. } = r {
-                            if *id == seq_id {
-                                (*is_eos, *finish_reason) = (true, Some("length".to_string()));
-                            }
-                        }
+                    // Only its last token ends it.
+                    let last = results.iter_mut().rev().find_map(|r| match r {
+                        StepOutcome::Token { seq_id: id, is_eos, finish_reason, .. } if *id == seq_id => Some((is_eos, finish_reason)),
+                        _ => None,
+                    });
+                    if let Some((is_eos, finish_reason)) = last {
+                        (*is_eos, *finish_reason) = (true, Some("length".to_string()));
                     }
                 } else {
                     self.pause(seq);

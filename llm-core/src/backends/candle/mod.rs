@@ -436,16 +436,18 @@ impl LlmBackend for CandleBackend {
             return self.run_step(batch);
         }
         let (with, without): (Vec<usize>, Vec<usize>) = (0..n).partition(adapted);
-        let mut next_tokens = vec![0; n];
+        let outputs = batch.output_rows();
+        let mut next_tokens = vec![0; outputs.len()];
         let mut logits: Option<Vec<Vec<f32>>> = None;
         for rows in [with, without] {
             let out = self.run_step(&batch.select(&rows))?;
-            for (&i, t) in rows.iter().zip(out.next_tokens) {
+            let at: Vec<usize> = (0..outputs.len()).filter(|&r| rows.contains(&outputs[r].0)).collect();
+            for (&i, t) in at.iter().zip(out.next_tokens) {
                 next_tokens[i] = t;
             }
             if let Some(l) = out.logits {
-                let all = logits.get_or_insert_with(|| vec![Vec::new(); n]);
-                for (&i, row) in rows.iter().zip(l) {
+                let all = logits.get_or_insert_with(|| vec![Vec::new(); outputs.len()]);
+                for (&i, row) in at.iter().zip(l) {
                     all[i] = row;
                 }
             }
@@ -529,6 +531,29 @@ impl LlmBackend for CandleBackend {
         self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
         let kv_cache = self.kv_cache.as_ref().ok_or_else(|| anyhow!("KV cache not initialized"))?;
         kv_cache.lock().set_seq_len(seq_id, cached_tokens);
+        Ok(())
+    }
+
+    fn supports_rewind(&self) -> bool {
+        self.prefix_reuse
+    }
+
+    fn rewind(&self, seq_id: SeqId, tokens: usize) -> Result<()> {
+        if !self.prefix_reuse {
+            bail!("sequence {seq_id}: this model keeps recurrent state, which cannot be taken back");
+        }
+        let kv_cache = self.kv_cache.as_ref().ok_or_else(|| anyhow!("KV cache not initialized"))?;
+        let mut kv_cache = kv_cache.lock();
+        let len = kv_cache.get_seq_len(seq_id);
+        if tokens > len {
+            bail!("sequence {seq_id} has {len} tokens and cannot go back to {tokens}");
+        }
+        kv_cache.set_seq_len(seq_id, tokens);
+        for ((seq, _), history) in self.kv_history_cache.lock().iter_mut() {
+            if *seq == seq_id {
+                history.truncate(tokens);
+            }
+        }
         Ok(())
     }
 
@@ -631,6 +656,7 @@ mod tests {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            guesses: Vec::new(),
             adapters: Vec::new(),
         };
 
@@ -656,6 +682,7 @@ mod tests {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            guesses: Vec::new(),
             adapters: Vec::new(),
         };
         let err = backend.forward_pass(&batch).expect_err(

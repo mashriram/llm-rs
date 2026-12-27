@@ -119,6 +119,7 @@ pub(crate) fn update_block_tensor(
 ///
 /// Views returned earlier stay valid after an append (rows they cover are
 /// never rewritten); after a growth they keep pointing at the old buffer.
+/// After [`KvHistory::truncate`] later appends write over the dropped rows.
 pub(crate) struct KvHistory {
     k: Tensor,
     v: Tensor,
@@ -169,6 +170,11 @@ impl KvHistory {
         self.v.slice_set(&prep(v_new)?, 0, self.len)?;
         self.len += t;
         Ok(())
+    }
+
+    /// Drops all but the first `len` rows.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
     }
 
     /// `[len, n_kv, head_dim]` contiguous views of the valid rows.

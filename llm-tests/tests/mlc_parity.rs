@@ -1370,6 +1370,7 @@ fn test_engine_generate() {
         need_logits: Vec::new(),
         sampling: Vec::new(),
         penalty_tokens: Vec::new(),
+        guesses: Vec::new(),
         adapters: Vec::new(),
     };
     let res = backend.forward_pass(&input).unwrap();

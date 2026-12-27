@@ -211,6 +211,7 @@ impl CandleBackend {
                 need_logits: vec![true],
                 sampling: vec![],
                 penalty_tokens: vec![],
+                guesses: Vec::new(),
                 adapters: vec![],
             };
             logits = self.forward_pass(&batch)?.logits.and_then(|mut l| l.pop()).unwrap_or_default();

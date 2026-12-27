@@ -82,6 +82,7 @@ fn sequences_of_a_batch_do_not_mix() -> Result<()> {
                     need_logits: vec![true; which.len()],
                     sampling: vec![],
                     penalty_tokens: vec![],
+                    guesses: Vec::new(),
                     adapters: vec![],
                 };
                 out.extend(b.forward_pass(&batch)?.logits.context("no logits")?);

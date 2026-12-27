@@ -29,6 +29,7 @@ fn run(backend: &CandleBackend) -> Result<Vec<Vec<f32>>> {
             need_logits: vec![true],
             sampling: vec![],
             penalty_tokens: vec![],
+            guesses: Vec::new(),
             adapters: vec![],
         };
         let out = backend.forward_pass(&batch)?;

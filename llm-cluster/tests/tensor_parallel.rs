@@ -37,6 +37,7 @@ fn logits(b: &dyn LlmBackend, adapter: AdapterMix) -> Result<Vec<f32>> {
         need_logits: vec![true],
         sampling: vec![],
         penalty_tokens: vec![],
+        guesses: Vec::new(),
         adapters: vec![adapter],
     });
     b.clear_sequence(1);

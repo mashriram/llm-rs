@@ -63,6 +63,18 @@ pub trait LlmBackend: Send + Sync {
         }
     }
 
+    /// Whether [`Self::rewind`] works and a batch may carry guesses. Like
+    /// prefix reuse it needs all state of a sequence to be in the KV blocks.
+    fn supports_rewind(&self) -> bool {
+        false
+    }
+
+    /// Forgets all but the first `tokens` tokens of `seq_id`; its next step
+    /// goes on from there.
+    fn rewind(&self, seq_id: SeqId, _tokens: usize) -> Result<()> {
+        Err(anyhow::anyhow!("backend {} cannot take back tokens of sequence {seq_id}", self.name()))
+    }
+
     /// KV blocks the scheduler returned to its free pool: their contents
     /// will not be read again and may be dropped.
     fn release_blocks(&self, _blocks: &[BlockId]) {}

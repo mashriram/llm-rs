@@ -304,7 +304,7 @@ impl CandleBackend {
         Ok((spec, (embed_weight.clone(), hidden, vocab)))
     }
 
-    /// One step on the device program: `(1, sequences, vocab)` logits.
+    /// One step on the device program: `(1, output rows, vocab)` logits.
     /// Positions come from the host KV bookkeeping (`seq_len_before`).
     pub(super) fn resident_logits(&self, res: &mut Resident, batch: &BatchInput, seq_len_before: &[usize]) -> Result<Tensor> {
         let num_seqs = batch.seq_ids.len();
@@ -318,7 +318,6 @@ impl CandleBackend {
         }
         let mut positions = Vec::with_capacity(total);
         let mut token_seq = Vec::with_capacity(total);
-        let mut last = Vec::with_capacity(num_seqs);
         for i in 0..num_seqs {
             let (a, b) = (batch.cu_seqlens[i], batch.cu_seqlens[i + 1]);
             if b <= a {
@@ -328,8 +327,8 @@ impl CandleBackend {
                 positions.push(seq_len_before[i] as u32 + off);
                 token_seq.push(i as u32);
             }
-            last.push(b - 1);
         }
+        let last: Vec<u32> = batch.output_rows().iter().map(|o| o.1).collect();
         let out = res.program.run(&StepInput {
             input: &input,
             positions: &positions,
@@ -337,6 +336,6 @@ impl CandleBackend {
             last_token: &last,
             block_tables: &batch.block_tables,
         })?;
-        Ok(Tensor::from_vec(out, (1, num_seqs, res.vocab), &self.device)?)
+        Ok(Tensor::from_vec(out, (1, last.len(), res.vocab), &self.device)?)
     }
 }

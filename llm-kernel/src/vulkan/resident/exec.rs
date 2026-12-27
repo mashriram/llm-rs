@@ -369,7 +369,7 @@ impl Program {
         if t > MAX_GROUPS as usize {
             return Err(anyhow!("device step: {t} tokens exceed the {MAX_GROUPS}-token step limit"));
         }
-        if step.token_seq.len() != t || step.input.len() != t * in_w || s > seqs {
+        if step.token_seq.len() != t || step.input.len() != t * in_w || s > t {
             return Err(anyhow!(
                 "device step: {t} positions, {} token->seq, {} input values (want {}), {} block tables, {s} last tokens",
                 step.token_seq.len(),

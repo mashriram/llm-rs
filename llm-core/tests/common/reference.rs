@@ -49,6 +49,7 @@ pub fn difference(b: &CandleBackend, e: &Expected, mix: &AdapterMix) -> Result<f
             need_logits: vec![true],
             sampling: vec![],
             penalty_tokens: vec![],
+            guesses: Vec::new(),
             adapters: vec![mix.clone()],
         };
         let out = b.forward_pass(&batch)?.logits.ok_or_else(|| anyhow!("no logits"))?;

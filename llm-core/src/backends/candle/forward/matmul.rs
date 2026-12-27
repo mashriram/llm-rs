@@ -13,7 +13,7 @@ impl CandleBackend {
         idx: usize,
         op: &Operator,
     ) -> Result<()> {
-        let Step { batch, num_seqs, merged, adapters, .. } = *st;
+        let Step { batch, outputs, merged, adapters, .. } = *st;
         let RangeState { merged_pending, .. } = rs;
         match op {
             Operator::MatMul { input, weight, bias, output } => {
@@ -45,23 +45,21 @@ impl CandleBackend {
                     return Ok(());
                 }
                 let mut in_t = ctx.get(input)?;
-                // Prefill optimization: `lm_head` only needs the LAST token's hidden
-                // state per sequence (not all `total_tokens` during prefill). Slicing
+                // Prefill optimization: `lm_head` only needs the hidden states
+                // of the output rows (not all `total_tokens` during prefill). Slicing
                 // before the `[S, hidden] @ [hidden, vocab]` projection cuts prefill
                 // lm_head compute and VRAM by up to 750x (e.g. 750-token audio prefill).
                 if (output == "logits" || output == "raw_logits")
                     && in_t.rank() == 3
-                    && in_t.dim(1)? > num_seqs
+                    && in_t.dim(1)? > outputs.len()
                 {
-                    let last_indices: Vec<u32> = (0..num_seqs)
-                        .map(|i| batch.cu_seqlens[i + 1].saturating_sub(1))
-                        .collect();
-                    let idx_t = Tensor::from_vec(last_indices, num_seqs, in_t.device())?;
+                    let last_indices: Vec<u32> = outputs.iter().map(|o| o.1).collect();
+                    let idx_t = Tensor::from_vec(last_indices, outputs.len(), in_t.device())?;
                     in_t = in_t.contiguous()?.index_select(&idx_t, 1)?.contiguous()?;
                 }
                 let adapter_in = (!adapters.is_empty()).then(|| in_t.clone());
                 if let Some(x) = &adapter_in {
-                    in_t = self.adapter_prescale(adapters, weight, x, batch.token_ids.len(), num_seqs)?;
+                    in_t = self.adapter_prescale(adapters, weight, x, batch.token_ids.len(), outputs.len())?;
                 }
                 let mut out = self.base_matmul(st, rs, idx, weight, &in_t)?;
                 let bias_t = match bias {
@@ -81,7 +79,7 @@ impl CandleBackend {
                     } else {
                         out.clone()
                     };
-                    out = self.adapter_linear(adapters, weight, x, &base, out, bias_t.as_ref(), batch.token_ids.len(), num_seqs)?;
+                    out = self.adapter_linear(adapters, weight, x, &base, out, bias_t.as_ref(), batch.token_ids.len(), outputs.len())?;
                 }
 
                 ctx.insert(output.clone(), out);

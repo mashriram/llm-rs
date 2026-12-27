@@ -485,9 +485,24 @@ pub struct BatchInput {
     /// Per-sequence fine-tuning adapters, aligned with `seq_ids`. Empty = no
     /// adapters in this batch.
     pub adapters: Vec<crate::adapter::AdapterMix>,
+    /// Per sequence: how many of its last tokens are guesses at what the model
+    /// will say. The output has a row for the token before the first guess and
+    /// for each guess. Empty = no guesses.
+    pub guesses: Vec<usize>,
 }
 
 impl BatchInput {
+    /// `(sequence, token)` of every row of the output, both as indices into
+    /// this batch: the last token of each sequence, and those before its guesses.
+    pub fn output_rows(&self) -> Vec<(usize, u32)> {
+        let ends = self.cu_seqlens.iter().skip(1).enumerate();
+        ends.flat_map(|(i, &end)| {
+            let guesses = self.guesses.get(i).copied().unwrap_or(0) as u32;
+            (end.saturating_sub(guesses + 1)..end).map(move |t| (i, t))
+        })
+        .collect()
+    }
+
     /// The batch reduced to the sequences at `rows`, in that order.
     pub fn select(&self, rows: &[usize]) -> Self {
         fn pick<T: Clone>(v: &[T], rows: &[usize]) -> Vec<T> {
@@ -511,6 +526,7 @@ impl BatchInput {
             sampling: pick(&self.sampling, rows),
             penalty_tokens: pick(&self.penalty_tokens, rows),
             adapters: pick(&self.adapters, rows),
+            guesses: pick(&self.guesses, rows),
         }
     }
 }
@@ -519,7 +535,9 @@ impl BatchInput {
 #[derive(Debug, Clone)]
 pub struct BatchOutput {
     pub seq_ids: Vec<SeqId>,
-    pub next_tokens: Vec<TokenId>,     // one per sequence
+    /// One per row of [`BatchInput::output_rows`]: one per sequence, and one
+    /// more for each guess.
+    pub next_tokens: Vec<TokenId>,
     /// Raw logits of the rows the caller asked for (the others are empty). A
     /// row without a single number is always here: its `next_tokens` entry
     /// means nothing, and sampling it reports the error.
