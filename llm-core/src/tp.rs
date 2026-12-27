@@ -527,13 +527,15 @@ struct LocalState {
     result: Option<Arc<Vec<f32>>>,
     taken: usize,
     generation: u64,
+    /// A rank has stopped: what the others wait for never comes.
+    left: bool,
 }
 
 impl LocalGroup {
     pub fn new(world: usize) -> Arc<Self> {
         Arc::new(Self {
             world,
-            state: Mutex::new(LocalState { slots: vec![None; world], result: None, taken: 0, generation: 0 }),
+            state: Mutex::new(LocalState { slots: vec![None; world], result: None, taken: 0, generation: 0, left: false }),
             cv: Condvar::new(),
         })
     }
@@ -541,11 +543,27 @@ impl LocalGroup {
     pub fn member(self: &Arc<Self>, rank: usize) -> Arc<dyn Collective> {
         Arc::new(LocalMember { group: self.clone(), rank })
     }
+
+    fn wait<'a>(&self, st: std::sync::MutexGuard<'a, LocalState>) -> Result<std::sync::MutexGuard<'a, LocalState>> {
+        if st.left {
+            bail!("tensor parallel: another rank of the group has stopped");
+        }
+        self.cv.wait(st).map_err(|_| anyhow!("tensor parallel: local group poisoned"))
+    }
 }
 
 struct LocalMember {
     group: Arc<LocalGroup>,
     rank: usize,
+}
+
+impl Drop for LocalMember {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.group.state.lock() {
+            st.left = true;
+        }
+        self.group.cv.notify_all();
+    }
 }
 
 impl Collective for LocalMember {
@@ -560,7 +578,7 @@ impl Collective for LocalMember {
         let mut st = g.state.lock().map_err(|_| anyhow!("tensor parallel: local group poisoned"))?;
         // Wait until the previous reduction has been fully collected.
         while st.result.is_some() {
-            st = g.cv.wait(st).map_err(|_| anyhow!("tensor parallel: local group poisoned"))?;
+            st = g.wait(st)?;
         }
         let gen = st.generation;
         st.slots[self.rank] = Some(buf.to_vec());
@@ -579,7 +597,7 @@ impl Collective for LocalMember {
             g.cv.notify_all();
         }
         while st.result.is_none() || st.generation != gen {
-            st = g.cv.wait(st).map_err(|_| anyhow!("tensor parallel: local group poisoned"))?;
+            st = g.wait(st)?;
         }
         let res = st.result.clone().ok_or_else(|| anyhow!("tensor parallel: result vanished"))?;
         buf.copy_from_slice(&res);
@@ -644,6 +662,16 @@ mod tests {
         // unaligned column cut is refused
         assert!(slice_quantized_bytes(&bytes, &[8, 512], 1, &[0..16], GgmlDType::Q8_0, "w").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_rank_that_stops_does_not_keep_the_others_waiting() {
+        let g = LocalGroup::new(2);
+        let (a, b) = (g.member(0), g.member(1));
+        let waits = std::thread::spawn(move || a.all_reduce_sum(&mut [1.0]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(b);
+        assert!(waits.join().is_ok_and(|r| r.is_err()));
     }
 
     #[test]
