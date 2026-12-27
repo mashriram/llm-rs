@@ -541,7 +541,11 @@ async fn parameters_are_honoured_or_refused() {
         (json!({"frequency_penalty": 0.5}), "frequency_penalty"),
         (json!({"logit_bias": {"5": 1}}), "logit_bias"),
         (json!({"logprobs": true}), "logprobs"),
-        (json!({"response_format": {"type": "json_object"}}), "response_format"),
+        // This tokenizer does not say how its tokens are written.
+        (json!({"response_format": {"type": "json_object"}}), "cannot be constrained"),
+        (json!({"response_format": {"type": "json_object"}, "guided_regex": "a"}), "more than one way"),
+        (json!({"response_format": {"type": "json_object"}, "tools": [{}]}), "tools"),
+        (json!({"structured_outputs": {"structural_tag": "a"}}), "structural_tag"),
         (json!({"tool_choice": "required"}), "tool_choice"),
         (json!({"max_completion_tokens": 11}), "limit of 10"),
         (json!({"max_completion_tokens": 0}), "at least 1"),

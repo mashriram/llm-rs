@@ -118,6 +118,7 @@ Reproduce: start any engine's server, then
 | **Paged KV + FlashAttention + Chunked Prefill** | ✅ Yes | Partial (continuous batching, no paged flash-attn) | ✅ Yes |
 | **CUDA Graphs** | ✅ Whole-graph for dense models, image models' text and ATen IR; SSM and DeltaNet layers decode without | ✅ Yes | ✅ Yes |
 | **OpenAI-compatible HTTP server** | ✅ Built-in (`llm serve`: auth, SSE, `/metrics`, SIGTERM) | ✅ Built-in | ✅ Built-in |
+| **Structured output** | ✅ JSON Schema, regular expression, choices, GBNF grammar | ✅ Yes | ✅ Yes |
 
 ## Live-Verified Models & Benchmarks (RTX 2000 Ada Laptop GPU, 8 GB VRAM)
 
@@ -357,6 +358,9 @@ line. At most 1024 requests wait at once (`--max-waiting`); further ones get
 status 429 and can be sent again later. Fields of a request the server does not
 support are refused with status 400, not ignored. `/health` and `/ready` answer
 503 with the reason when the engine cannot go on.
+
+Answers can be held to a JSON Schema, a regular expression or a grammar: see
+[Answers in a fixed form](docs/server.md#answers-in-a-fixed-form).
 
 To split a model over several GPUs or machines, see [docs/several-gpus.md](docs/several-gpus.md).
 

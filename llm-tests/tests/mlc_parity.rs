@@ -1413,6 +1413,7 @@ fn test_completion() {
         sample_params: SampleParams::default(),
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     assert!(!request.prompt_tokens.is_empty());
 }
@@ -1586,6 +1587,7 @@ fn test_engine_basic() {
         sample_params: SampleParams::default(),
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     });
     scheduler.add_request(InferRequest {
         seq_id: 2,
@@ -1594,6 +1596,7 @@ fn test_engine_basic() {
         sample_params: SampleParams::default(),
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     });
 
     assert_eq!(scheduler.waiting_tasks(), 2);
@@ -1622,6 +1625,7 @@ async fn test_async_engine() {
         sample_params: SampleParams::default(),
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     engine.add_request(req).unwrap();
 

@@ -48,6 +48,7 @@ fn a_nan_sequence_fails_alone() -> Result<()> {
             max_new_tokens: 5,
             media: Default::default(),
             adapters: Default::default(),
+            constraint: None,
         });
     }
     let (mut tokens, mut errors) = ([0usize; 5], Vec::new());
@@ -81,6 +82,7 @@ fn a_nan_sequence_fails_alone() -> Result<()> {
                 max_new_tokens: 2,
                 media: Default::default(),
                 adapters: Default::default(),
+                constraint: None,
             });
             while s.running_tasks() + s.waiting_tasks() > 0 {
                 s.step_events()?;

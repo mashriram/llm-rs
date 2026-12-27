@@ -452,6 +452,8 @@ pub struct InferRequest {
     pub media: MediaInputs,
     /// Fine-tuning adapters to generate with (empty = base model).
     pub adapters: crate::adapter::AdapterMix,
+    /// What the answer has to look like, if anything.
+    pub constraint: Option<Box<crate::constraint::Constraint>>,
 }
 
 // `SampleParams` is re-exported from `llm_kernel` above.

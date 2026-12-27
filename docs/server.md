@@ -50,9 +50,42 @@ print(answer.choices[0].message.content)
 `reasoning_content`; `"chat_template_kwargs": {"enable_thinking": false}` switches
 thinking off for models that allow it.
 
-Not supported yet: structured output (`response_format`, `guided_json` and the
-like), `logprobs`, `logit_bias`, `n` above 1, and frequency or presence penalties. A
+Not supported yet: `logprobs`, `logit_bias`, `n` above 1, and frequency or presence penalties. A
 request that asks for one of these gets status 400. It is not ignored.
+
+## Answers in a fixed form
+
+A request can say what the answer has to look like. Text that breaks the rule is
+ruled out while the model writes, so this works with every model on every kind of
+hardware. Send one of these:
+
+| Field | The answer is |
+|---|---|
+| `response_format: {"type": "json_schema", "json_schema": {"schema": …}}` | JSON that fits the schema |
+| `response_format: {"type": "json_object"}` | Any JSON object |
+| `guided_json`, `guided_regex`, `guided_choice`, `guided_grammar` | JSON for a schema, text a regular expression matches as a whole, one of a list, or text of a grammar (as in vLLM) |
+| `structured_outputs: {"json": …}`, also `regex`, `choice`, `grammar` | The same, as newer vLLM versions name it |
+| `json_schema`, `grammar` | A schema or a grammar (as in llama.cpp) |
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer your-secret" -H "Content-Type: application/json" -d '{
+  "model": "local", "messages": [{"role": "user", "content": "Invent a person. Answer in JSON with name and age."}],
+  "response_format": {"type": "json_schema", "json_schema": {"name": "person", "schema": {
+    "type": "object", "required": ["name", "age"], "additionalProperties": false,
+    "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}}}}}'
+```
+
+- Say in the prompt what you want, too. The model does not see the rule.
+- An answer that reaches `max_tokens` is cut off there and does not fit. Its
+  `finish_reason` is `length`.
+- A model that thinks does so freely first. The rule holds for the answer.
+- Grammars are GBNF, with the first rule named `root`. In grammars whose rules
+  contain themselves, the longest match wins where two parts meet.
+- A schema with a keyword that cannot be enforced gets status 400, as does a rule
+  together with `tools`.
+- On the command line: `llm run MODEL PROMPT --json-schema person.json`, or
+  `--grammar-file list.gbnf`.
 
 ## Limits
 

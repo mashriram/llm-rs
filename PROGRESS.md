@@ -1,5 +1,26 @@
 # Progress
 
+## Answers in a fixed form (structured output), 2026-12-27
+
+- JSON Schema, any JSON object, regular expression, list of choices and GBNF grammars, asked for as in
+  OpenAI, vLLM or llama.cpp, and with `llm run --json-schema` or `--grammar-file`. See `docs/server.md`.
+- `llm-core/src/constraint`: before each token is drawn, those that break the rule are ruled out. The
+  scheduler does it, so there is no code per model or backend, and it holds across pauses. `llguidance`
+  (MIT, Rust) runs the rules; the bytes of each token are read off the tokenizer's own decoder, and GBNF is
+  translated here. A tokenizer with another kind of decoder is refused by name.
+- Thinking models think freely first, if that is what they would do anyway.
+- Only constrained requests copy their logits to the host. Speed next to a free answer, Qwen2.5-0.5B on
+  CUDA: 254 and 220 tok/s; Radeon 55 and 64; Gemma-4-2B on CUDA 84 and 79 (single runs). The first such
+  request also reads the vocabulary, about half a second.
+- 32 at once on CUDA (Qwen2.5-0.5B): 1171 and 1593 tok/s, free answers 3958 and 4061. The scores of all
+  151k tokens are copied to the host for each answer. Open: apply the mask on the GPU.
+- Checked: noise instead of a model still writes JSON that fits; hostile rules (deep nesting, long chains,
+  doubling) return an error; real models on the CPU, CUDA, and Vulkan on NVIDIA and Radeon, eight at once.
+- Fixed on the way: rounding could make the CPU sampler return a token with probability 0.
+- Open: not together with `tools`; not in the C and Python APIs or the page yet. Not tested on Metal.
+
+Next: gaps of the C API (top_k, repetition penalty, adapters, readable errors, constraints).
+
 ## Requests are paused, not cut, when the KV cache is full, 2026-12-27
 
 - The request admitted last gives up its blocks and later computes its history again, from the prefix

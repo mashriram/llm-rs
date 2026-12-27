@@ -141,6 +141,7 @@ async fn run_concurrency_test(num_concurrent_users: usize) {
                 },
                 media: Default::default(),
                 adapters: Default::default(),
+                constraint: None,
             };
 
             engine_clone.add_request(req).expect("Failed to add request");

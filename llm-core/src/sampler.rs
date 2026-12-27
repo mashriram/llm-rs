@@ -108,6 +108,10 @@ pub fn sample_logits(
     if local_logits.iter().any(|l| l.is_nan()) && !NAN_WARNED.swap(true, AtomicOrdering::Relaxed) {
         tracing::warn!("NaN logits in sampler — numerical bug upstream; NaN tokens treated as zero-probability");
     }
+    // Where most tokens are ruled out, sorting them would take most of the time.
+    if probs.iter().any(|(p, _)| *p > 0.0) {
+        probs.retain(|(p, _)| *p > 0.0);
+    }
     probs.sort_unstable_by(cmp_desc_prob);
 
     // 6. Apply Top-K
@@ -154,8 +158,9 @@ pub fn sample_logits(
         }
     }
 
-    // Fallback in case of rounding errors
-    Ok(probs.last().map(|(_, idx)| *idx as u32).unwrap_or(0))
+    // Rounding left a gap: the least likely token that is possible at all.
+    let last = probs.iter().rev().find(|(p, _)| *p > 0.0);
+    last.map(|(_, idx)| *idx as u32).ok_or_else(|| anyhow::anyhow!("no token has a probability above 0"))
 }
 
 /// Helper to apply repetition penalty in-place.

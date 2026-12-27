@@ -64,6 +64,14 @@ pub struct RunArgs {
     #[arg(long = "adapter", value_name = "ADAPTER[=WEIGHT]")]
     pub adapters: Vec<String>,
 
+    /// Answer with JSON that fits this schema (the schema itself or its file).
+    #[arg(long, value_name = "JSON|FILE", conflicts_with = "grammar_file")]
+    pub json_schema: Option<String>,
+
+    /// Answer with text that this grammar allows (GBNF, as in llama.cpp).
+    #[arg(long, value_name = "FILE")]
+    pub grammar_file: Option<std::path::PathBuf>,
+
     /// Maximum number of tokens to generate.
     #[arg(short = 'n', long, default_value_t = 128)]
     pub max_new_tokens: usize,
@@ -77,6 +85,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     if !model_path.exists() {
         anyhow::bail!("model file not found at {}: pass a valid model path", args.model_path);
     }
+    let rule = llm_cli::structured::rule_from_options(args.json_schema.as_deref(), args.grammar_file.as_deref())?;
     let tokenizer_path = match args.tokenizer_path {
         Some(p) => std::path::PathBuf::from(p),
         None => resolve_tokenizer_path(model_path)?,
@@ -125,6 +134,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);
     let content = markers(IMAGE_MARKER, media.images.len()) + &markers(AUDIO_MARKER, media.audio.len()) + &user_prompt;
     let prompt = render_prompt(&[ChatMessage { role: "user".to_string(), content }], &meta)?;
+    let constraint = rule.map(|r| llm_cli::structured::constraint(&engine, &tokenizer, &meta, &prompt, &r)).transpose()?;
     let prompt = expand_media_placeholders(&prompt, &tokenizer, &media_tokens)?;
     let prompt_tokens = encode_prompt(&prompt, &tokenizer, &meta)?;
     llm_core::media::check_placeholders(&prompt_tokens, &media_tokens)?;
@@ -146,6 +156,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         },
         media,
         adapters,
+        constraint,
     };
 
     println!("Sending inference request...");

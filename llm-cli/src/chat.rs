@@ -36,6 +36,9 @@ const MAX_STOP_BYTES: usize = 1024;
 /// Decoding a file can take a few hundred MB.
 static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// A large schema can take a second of one core and a few hundred MB.
+static RULES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 const ENGINE_STOPPED: &str = "inference engine stopped before completing the request";
 
 pub async fn chat_completions(
@@ -85,6 +88,7 @@ async fn admit(state: &Arc<AppState>, usual: crate::models::Sampling, raw: serde
     if let Some(what) = crate::api::unsupported(&raw) {
         return Err(refuse(&format!("this server does not support {what}")));
     }
+    let rule = crate::structured::rule_of(&raw).map_err(|e| refuse(&e))?;
     // Media first (borrows the raw body), then the typed request.
     let media = extract_request_media(&raw).map_err(|e| refuse(&e.to_string()))?;
     let extras = ChatExtras::of(&raw);
@@ -122,19 +126,21 @@ async fn admit(state: &Arc<AppState>, usual: crate::models::Sampling, raw: serde
     let ChatCompletionRequest { messages, tools, tool_choice, .. } = &req;
     let tools = tools.clone().filter(|t| !t.is_empty() && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none"));
     let (messages, shared) = (messages.clone(), Arc::clone(state));
+    let _turn = if rule.is_some() { RULES.acquire().await.ok() } else { None };
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let (meta, tokenizer) = (&shared.meta, &shared.tokenizer);
         let prompt = render_chat(&messages, tools.as_deref(), &extras, meta)?;
         let format = output_format(meta);
         let skip = tokenizer.special_ids(&format.markers());
         let opened = format.opens_thinking(&prompt);
+        let constraint = rule.map(|r| crate::structured::constraint(&shared.engine, tokenizer, meta, &prompt, &r)).transpose()?;
         let splitter = Splitter::new(format, opened, tools.as_deref());
         let prompt = expand_media_placeholders(&prompt, tokenizer, &media_tokens)?;
         let prompt_tokens = encode_prompt(&prompt, tokenizer, meta)?;
         llm_core::media::check_placeholders(&prompt_tokens, &media_tokens)?;
-        Ok((prompt_tokens, splitter, skip))
+        Ok((prompt_tokens, splitter, skip, constraint))
     });
-    let (prompt_tokens, splitter, skip) = match prepared.await {
+    let (prompt_tokens, splitter, skip, constraint) = match prepared.await {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => return Err(refuse(&format!("{e:#}"))),
         Err(e) => {
@@ -191,6 +197,7 @@ async fn admit(state: &Arc<AppState>, usual: crate::models::Sampling, raw: serde
         max_new_tokens,
         media,
         adapters,
+        constraint,
     };
 
     // Dedicated O(1) per-sequence channel (immune to broadcast lag) + RAII cancel guard.

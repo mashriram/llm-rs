@@ -70,6 +70,21 @@ impl LlmTokenizer {
         added.iter().filter(|(_, t)| t.special && !keep.contains(&t.content.as_str())).map(|(id, _)| *id).collect()
     }
 
+    /// Texts of the ordinary tokens.
+    pub(crate) fn vocab(&self) -> std::collections::HashMap<String, u32> {
+        self.tokenizer.get_vocab(false).into_iter().collect()
+    }
+
+    /// Text of each added token, and whether it is a special one.
+    pub(crate) fn added(&self) -> std::collections::HashMap<u32, (String, bool)> {
+        self.tokenizer.get_added_tokens_decoder().into_iter().map(|(id, t)| (id, (t.content, t.special))).collect()
+    }
+
+    /// How tokens turn into text, as `tokenizer.json` describes it.
+    pub(crate) fn decoder(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.tokenizer.get_decoder())?)
+    }
+
     /// Get the vocabulary size of the tokenizer.
     pub fn vocab_size(&self) -> usize {
         self.tokenizer.get_vocab_size(true)

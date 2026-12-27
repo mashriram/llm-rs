@@ -67,7 +67,7 @@ fn engine_that_breaks(broken: Arc<AtomicBool>) -> (ServingEngine, Arc<Mutex<()>>
 
 fn request(seq_id: u64, token: TokenId, max_new_tokens: usize) -> InferRequest {
     let sample_params = SampleParams { temperature: 0.0, top_p: 1.0, top_k: 0, repetition_penalty: 1.0, max_new_tokens, ignore_eos: true };
-    InferRequest { seq_id, prompt_tokens: vec![token], sample_params, max_new_tokens, media: Default::default(), adapters: Default::default() }
+    InferRequest { seq_id, prompt_tokens: vec![token], sample_params, max_new_tokens, media: Default::default(), adapters: Default::default(), constraint: None }
 }
 
 fn wait_until(what: &str, done: impl Fn() -> bool) -> Result<()> {

@@ -10,3 +10,4 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }

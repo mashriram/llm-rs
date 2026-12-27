@@ -179,6 +179,7 @@ fn request(seq_id: u64, prompt: Vec<TokenId>, max_new_tokens: usize) -> InferReq
         max_new_tokens,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     }
 }
 
@@ -276,6 +277,7 @@ fn test_scheduler_orchestration() {
         max_new_tokens: 3,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
 
     scheduler.add_request(req1);
@@ -318,6 +320,7 @@ fn test_oom_preemption_sends_terminal_event() {
         max_new_tokens: 50, // far more than the pool can ever support
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     scheduler.add_request(req);
 
@@ -354,6 +357,7 @@ fn test_oversized_request_rejected_without_blocking_queue() {
         max_new_tokens: 5,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     let normal_req = InferRequest {
         seq_id: 2,
@@ -362,6 +366,7 @@ fn test_oversized_request_rejected_without_blocking_queue() {
         max_new_tokens: 3,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
 
     scheduler.add_request(oversized_req);
@@ -397,6 +402,7 @@ fn test_zero_max_new_tokens_rejected_upfront() {
         max_new_tokens: 0,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     scheduler.add_request(req);
 
@@ -459,6 +465,7 @@ fn test_one_bad_sequence_does_not_abort_other_concurrent_sequences() {
         max_new_tokens: 5,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     let bad_req = InferRequest {
         seq_id: 200,
@@ -467,6 +474,7 @@ fn test_one_bad_sequence_does_not_abort_other_concurrent_sequences() {
         max_new_tokens: 5,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
 
     scheduler.add_request(good_req);
@@ -529,6 +537,7 @@ fn admission_rejections_survive_a_failed_step() {
         max_new_tokens,
         media: Default::default(),
         adapters: Default::default(),
+        constraint: None,
     };
     scheduler.add_request(req(1, 0)); // rejected at admission
     scheduler.add_request(req(2, 8)); // admitted; its forward pass fails
