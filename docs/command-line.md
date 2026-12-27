@@ -94,6 +94,8 @@ llm run [OPTIONS] <MODEL> [PROMPT]
 | `--image <FILE>` | Image to show the model (JPEG or PNG). Repeatable |
 | `--audio <FILE>` | Clip for the model to hear (WAV, MP3 or M4A, up to 30 s). Repeatable |
 | `--adapter <ADAPTER[=WEIGHT]>` | Fine-tuning adapter to use, by name (see `llm list`) or path, with a weight if it is not 1: `--adapter legal=0.7 --adapter french=0.3` |
+| `--json-schema <JSON\|FILE>` | Answer with JSON that fits this schema (the schema itself or its file) |
+| `--grammar-file <FILE>` | Answer with text that this grammar allows (GBNF, as in llama.cpp) |
 | `-n, --max-new-tokens <MAX_NEW_TOKENS>` | Maximum number of tokens to generate [default: 128] |
 
 ## llm pull

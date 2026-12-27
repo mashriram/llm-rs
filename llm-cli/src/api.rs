@@ -149,14 +149,10 @@ pub(crate) fn unsupported(raw: &serde_json::Value) -> Option<String> {
         _ => false,
     };
     let absent = [
-        "logit_bias", "logprobs", "functions", "function_call", "guided_json", "guided_regex", "guided_choice", "guided_grammar",
-        "structured_outputs", "json_schema", "grammar", "audio",
+        "logit_bias", "logprobs", "functions", "function_call", "guided_whitespace_pattern", "audio",
     ];
     if let Some(key) = absent.iter().find(|key| !empty(&raw[**key])) {
         return Some(key.to_string());
-    }
-    if raw["response_format"]["type"].as_str().is_some_and(|t| t != "text") {
-        return Some(format!("response_format {}", raw["response_format"]["type"]));
     }
     if raw["modalities"].as_array().is_some_and(|m| m.iter().any(|m| m != "text")) {
         return Some("output other than text".to_string());

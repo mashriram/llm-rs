@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, ensure, Result};
 use llm_core::backend::LlmBackend;
+use llm_core::constraint::{Grammars, Rule};
+use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::*;
 use llm_scheduler::scheduler::{Scheduler, StepOutcome};
 
@@ -30,7 +32,7 @@ impl LlmBackend for Remembers {
     }
     fn forward_pass(&self, input: &BatchInput) -> Result<BatchOutput> {
         let mut s = self.state.lock().map_err(|_| anyhow!("poisoned"))?;
-        let mut next_tokens = Vec::new();
+        let (mut next_tokens, mut rows) = (Vec::new(), Vec::new());
         for (i, id) in input.seq_ids.iter().enumerate() {
             let tokens = &input.token_ids[input.cu_seqlens[i] as usize..input.cu_seqlens[i + 1] as usize];
             let table = &input.block_tables[i];
@@ -51,11 +53,14 @@ impl LlmBackend for Remembers {
                 sum = sum.wrapping_mul(31).wrapping_add(t);
             }
             next_tokens.push(100 + sum % 1000);
+            // A liking for each token that depends on all before it, too.
+            let row = |t: u32| (sum.wrapping_mul(2 * t + 1) % 1009) as f32;
+            rows.push(if input.need_logits[i] { (0..40).map(row).collect() } else { Vec::new() });
         }
-        Ok(BatchOutput { seq_ids: input.seq_ids.clone(), next_tokens, logits: None })
+        Ok(BatchOutput { seq_ids: input.seq_ids.clone(), next_tokens, logits: Some(rows) })
     }
-    fn sample(&self, _: &[f32], _: &SampleParams, _: &[TokenId]) -> Result<TokenId> {
-        bail!("not used")
+    fn sample(&self, row: &[f32], params: &SampleParams, history: &[TokenId]) -> Result<TokenId> {
+        llm_core::sampler::sample_logits(row, params, history)
     }
     fn kv_cache_config(&self) -> KvCacheConfig {
         KvCacheConfig { n_layers: 1, n_kv_heads: 1, head_dim: 8, block_size: BLOCK, dtype: KvDtype::F16 }
@@ -83,7 +88,7 @@ impl LlmBackend for Remembers {
 
 fn request(seq_id: SeqId, prompt_tokens: Vec<TokenId>, max_new_tokens: usize) -> InferRequest {
     let sample_params = SampleParams { temperature: 0.0, top_p: 1.0, top_k: 0, repetition_penalty: 1.0, max_new_tokens, ignore_eos: true };
-    InferRequest { seq_id, prompt_tokens, sample_params, max_new_tokens, media: Default::default(), adapters: Default::default() }
+    InferRequest { seq_id, prompt_tokens, sample_params, max_new_tokens, media: Default::default(), adapters: Default::default(), constraint: None }
 }
 
 type Answers = BTreeMap<SeqId, (Vec<TokenId>, String)>;
@@ -132,6 +137,40 @@ fn requests_that_take_turns_answer_as_they_do_alone() -> Result<()> {
             assert_eq!(got, alone, "{blocks} blocks, prefix cache {reuse}");
             assert!((pauses > 0) == (blocks < 50) || blocks == 50, "{pauses} pauses with {blocks} blocks");
             assert!(pauses < 200, "{pauses} pauses with {blocks} blocks");
+        }
+    }
+    Ok(())
+}
+
+/// The letters `a` to `z` and `,` as the tokens 0 to 26.
+fn letters() -> Result<LlmTokenizer> {
+    let vocab: Vec<String> = ('a'..='z').chain([',']).enumerate().map(|(i, c)| format!("\"{c}\":{i}")).collect();
+    LlmTokenizer::from_str(&format!(
+        r#"{{"version":"1.0","added_tokens":[],"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},"model":{{"type":"BPE","merges":[],"vocab":{{{}}}}}}}"#,
+        vocab.join(",")
+    ))
+}
+
+#[test]
+fn a_pause_does_not_loosen_what_an_answer_has_to_look_like() -> Result<()> {
+    let rule = Grammars::new(&letters()?, &[])?.constraint(&Rule::Regex("([a-f]{3},){7}[x-z]".into()), &Default::default())?;
+    let requests: Vec<_> = (0..6u32)
+        .map(|i| {
+            let mut r = request(i.into(), vec![i, 1, 2], 40);
+            r.constraint = (i % 3 != 0).then(|| Box::new(rule.clone()));
+            r
+        })
+        .collect();
+    let (alone, none) = answers(&requests, true, 1000)?;
+    let (tight, pauses) = answers(&requests, true, 20)?;
+    assert!(none == 0 && pauses > 0, "{pauses} pauses");
+    assert_eq!(tight, alone);
+    for (id, (tokens, end)) in &tight {
+        if id % 3 != 0 {
+            assert_eq!((tokens.len(), end.as_str()), (29, "stop"));
+            assert!(tokens.iter().enumerate().all(|(i, t)| if i == 28 { (23..26).contains(t) } else if i % 4 == 3 { *t == 26 } else { *t < 6 }), "{tokens:?}");
+        } else {
+            assert_eq!((tokens.len(), end.as_str()), (40, "length"));
         }
     }
     Ok(())

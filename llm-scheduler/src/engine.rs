@@ -9,6 +9,8 @@ use tracing::{info, error};
 
 use llm_core::adapter::{AdapterId, AdapterMix};
 use llm_core::backend::LlmBackend;
+use llm_core::constraint::Grammars;
+use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::{InferRequest, TokenId, SeqId};
 use crate::scheduler::{Scheduler, StepOutcome};
 
@@ -167,6 +169,10 @@ pub struct ServingEngine {
     /// Held while adapters or blends change, so that no change sees half of
     /// another. `adapters` itself is never locked while the engine works.
     changing: std::sync::Mutex<()>,
+    /// Tokens that end an answer, by the model's own account.
+    end_tokens: Vec<TokenId>,
+    /// Made when the first request needs it.
+    grammars: std::sync::OnceLock<std::result::Result<Grammars, String>>,
 }
 
 /// What a request can name besides the base model.
@@ -230,6 +236,7 @@ impl ServingEngine {
         metrics.kv_blocks_capacity.store(block_pool_size, Ordering::Relaxed);
 
         let pool_tokens = block_pool_size.saturating_mul(backend.kv_cache_config().block_size);
+        let end_tokens = backend.eos_token_ids();
         let weak_tx = event_tx.downgrade();
         let metrics_clone = Arc::clone(&metrics);
         let spawn_res = std::thread::Builder::new()
@@ -265,12 +272,21 @@ impl ServingEngine {
             adapters: Default::default(),
             adapter_serving: std::sync::atomic::AtomicBool::new(false),
             changing: Default::default(),
+            end_tokens,
+            grammars: Default::default(),
         }
     }
 
     /// Requests beyond this many waiting ones are refused with [`QueueFull`].
     pub fn set_max_waiting(&self, n: usize) {
         self.max_waiting.store(n.max(1), Ordering::Relaxed);
+    }
+
+    /// What turns a rule for the answer into a constraint on this model's
+    /// tokens. The first call reads the whole vocabulary of `tokenizer`.
+    pub fn grammars(&self, tokenizer: &LlmTokenizer) -> Result<&Grammars> {
+        let made = self.grammars.get_or_init(|| Grammars::new(tokenizer, &self.end_tokens).map_err(|e| format!("{e:#}")));
+        made.as_ref().map_err(|e| anyhow!("{e}"))
     }
 
     /// Tokens that fit in the KV pool, prompt and answer together.

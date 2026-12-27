@@ -13,6 +13,7 @@ pub mod sampler;
 pub mod tokenizer;
 pub mod metadata;
 pub mod graph;
+pub mod constraint;
 pub mod conv_template;
 pub mod quantization;
 pub mod profile;

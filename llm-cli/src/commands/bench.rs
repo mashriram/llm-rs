@@ -193,6 +193,7 @@ pub async fn execute(mut args: BenchArgs) -> anyhow::Result<()> {
                     },
                     media: Default::default(),
                     adapters: Default::default(),
+                    constraint: None,
                 };
                 engine.add_request(req)?;
 

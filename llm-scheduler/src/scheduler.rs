@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use anyhow::{Result, anyhow, Context};
 use tracing::error;
@@ -48,6 +49,8 @@ pub struct ActiveSequence {
     pub prompt_len: usize,
     /// Its place in the order of admission. The latest is paused first.
     pub admitted: u64,
+    /// What the answer has to look like, and how far it is.
+    pub constraint: Option<Box<llm_core::constraint::Constraint>>,
 }
 
 impl ActiveSequence {
@@ -55,6 +58,16 @@ impl ActiveSequence {
     fn splices_media(&self) -> bool {
         self.is_prefill && !self.media.is_empty() && self.prefill_pos < self.prompt_len
     }
+}
+
+/// The next token of an answer that has to follow a rule, and whether the
+/// answer is complete with it.
+fn draw_constrained(backend: &dyn LlmBackend, seq: &mut ActiveSequence, row: &mut [f32]) -> Result<(TokenId, bool)> {
+    let constraint = seq.constraint.as_mut().context("no rule to follow")?;
+    anyhow::ensure!(!row.is_empty(), "this backend returned no logits, which a constrained answer needs");
+    constraint.mask(row)?;
+    let token = backend.sample(row, &seq.sample_params, &seq.token_history)?;
+    Ok((token, constraint.accept(token)?))
 }
 
 /// What became of the attempt to give a sequence KV blocks.
@@ -319,6 +332,7 @@ impl Scheduler {
                         kv_len: cached_tokens,
                         cache_chain,
                         adapters: req.adapters,
+                        constraint: req.constraint,
                     });
                 }
             }
@@ -382,16 +396,17 @@ impl Scheduler {
             block_tables,
             is_prefill,
             media,
-            // Every sequence is decided on the device: greedy -> argmax,
-            // otherwise the backend's batched sampler. No logits cross over.
-            need_logits: vec![false; in_batch.len()],
+            // Sequences are decided on the device: greedy -> argmax,
+            // otherwise the backend's batched sampler. No logits cross over,
+            // except where a constraint has to rule tokens out first.
+            need_logits: parts.iter().map(|&(qi, _, _, done)| done && self.running_queue[qi].constraint.is_some()).collect(),
             sampling: in_batch.iter()
-                .map(|s| (!is_greedy(&s.sample_params)).then(|| s.sample_params.clone()))
+                .map(|s| (s.constraint.is_none() && !is_greedy(&s.sample_params)).then(|| s.sample_params.clone()))
                 .collect(),
             penalty_tokens: in_batch.iter()
                 .map(|s| {
                     let p = s.sample_params.repetition_penalty;
-                    if p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
+                    if s.constraint.is_none() && p > 0.0 && p != 1.0 { s.token_history.clone() } else { Vec::new() }
                 })
                 .collect(),
             adapters: if in_batch.iter().any(|s| !s.adapters.is_empty()) {
@@ -413,7 +428,7 @@ impl Scheduler {
         // (CUDA graphs, retired buffers) so later steps fit, and fail this
         // batch explicitly.
         let started = std::time::Instant::now();
-        let batch_output = match self.backend.forward_pass(&batch_input) {
+        let mut batch_output = match self.backend.forward_pass(&batch_input) {
             Ok(o) => o,
             Err(e) => {
                 if format!("{e:?}").contains("OUT_OF_MEMORY") {
@@ -452,6 +467,22 @@ impl Scheduler {
             seq.kv_len += len;
         }
 
+        // Ruling tokens out takes a good part of a millisecond per answer:
+        // all at once, on as many cores as there are.
+        let mut waiting: HashMap<SeqId, &mut ActiveSequence> = self
+            .running_queue
+            .iter_mut()
+            .filter(|s| s.constraint.is_some() && chunk_state.get(&s.seq_id).is_some_and(|c| c.1))
+            .map(|s| (s.seq_id, s))
+            .collect();
+        let mut rows = std::mem::take(&mut batch_output.logits).unwrap_or_default();
+        let constrained: Vec<_> = batch_output.seq_ids.iter().zip(&mut rows).filter_map(|(id, row)| Some((waiting.remove(id)?, row))).collect();
+        let backend = self.backend.as_ref();
+        let mut constrained: HashMap<SeqId, Result<(TokenId, bool)>> = constrained
+            .into_par_iter()
+            .map(|(seq, row)| (seq.seq_id, draw_constrained(backend, seq, row)))
+            .collect();
+
         for (i, seq_id) in batch_output.seq_ids.iter().enumerate() {
             // Find the active sequence in our running queue
             let Some(&pos) = index.get(seq_id) else { continue };
@@ -470,23 +501,25 @@ impl Scheduler {
             // request being served in this batch. Isolate the failure to
             // just this sequence: log it, send it a terminal event, abort
             // only it, and keep processing the rest of the batch normally.
-            let row = batch_output.logits.as_ref().and_then(|l| l.get(i)).filter(|r| !r.is_empty());
-            let next_token = if let Some(row) = row {
-                match self.backend.sample(row, &seq.sample_params, &seq.token_history) {
-                    Ok(token) => token,
-                    Err(e) => {
-                        let msg = format!("Sampling failed for seq {}: {}", seq_id, e);
-                        error!("{} (isolating failure to this sequence only)", msg);
-                        step_results.push(StepOutcome::Error {
-                            seq_id: *seq_id,
-                            message: msg,
-                        });
-                        finished_seqs.push(*seq_id);
-                        continue;
-                    }
+            let row = rows.get(i).filter(|r| !r.is_empty());
+            let drawn = match (row, constrained.remove(seq_id)) {
+                (_, Some(drawn)) => drawn,
+                (Some(row), None) => self.backend.sample(row, &seq.sample_params, &seq.token_history).map(|token| (token, false)),
+                (None, None) if seq.constraint.is_some() => Err(anyhow::anyhow!("this backend returned no logits, which a constrained answer needs")),
+                (None, None) => Ok((batch_output.next_tokens[i], false)),
+            };
+            let (next_token, complete) = match drawn {
+                Ok(d) => d,
+                Err(e) => {
+                    let msg = format!("Sampling failed for seq {}: {:#}", seq_id, e);
+                    error!("{} (isolating failure to this sequence only)", msg);
+                    step_results.push(StepOutcome::Error {
+                        seq_id: *seq_id,
+                        message: msg,
+                    });
+                    finished_seqs.push(*seq_id);
+                    continue;
                 }
-            } else {
-                batch_output.next_tokens[i]
             };
             // A token could be drawn, so the KV before it is sound: offer its
             // newly full blocks to other requests.
@@ -497,7 +530,7 @@ impl Scheduler {
             seq.token_history.push(next_token);
             seq.tokens_generated += 1;
 
-            let is_eos = !seq.sample_params.ignore_eos && self.eos_token_ids.contains(&next_token);
+            let is_eos = complete || (!seq.sample_params.ignore_eos && self.eos_token_ids.contains(&next_token));
             let reached_max = seq.tokens_generated >= seq.max_new_tokens;
 
             if is_eos || reached_max {

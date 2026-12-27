@@ -24,6 +24,7 @@ fn answers(dir: &Path, prompts: &[Vec<u32>], blocks: usize) -> Result<(BTreeMap<
             max_new_tokens: NEW,
             media: Default::default(),
             adapters: Default::default(),
+            constraint: None,
         });
     }
     let mut got: BTreeMap<u64, Vec<u32>> = BTreeMap::new();

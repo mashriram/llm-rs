@@ -283,6 +283,7 @@ impl LLM {
                 sample_params: params.clone(),
                 media: Default::default(),
                 adapters: Default::default(),
+                constraint: None,
             });
         }
 

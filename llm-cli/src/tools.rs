@@ -65,6 +65,11 @@ impl Format {
         pairs.map(|m| marker(m).unwrap_or(m)).chain(BARE.iter().copied()).chain([QUOTE]).collect()
     }
 
+    /// Markers around thoughts.
+    pub(crate) fn thoughts(&self) -> &[(String, String)] {
+        &self.think
+    }
+
     /// Whether `prompt` ends inside a thought that the model will continue.
     pub(crate) fn opens_thinking(&self, prompt: &str) -> bool {
         let p = prompt.trim_end();

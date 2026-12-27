@@ -303,6 +303,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
             },
             media: turn_media,
             adapters: adapters.clone(),
+            constraint: None,
         };
 
         seq_id += 1;

@@ -31,11 +31,15 @@ axum = { version = "0.8", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokenizers = "0.23"
+# Which tokens a JSON Schema, regular expression or grammar allows next.
+llguidance = { version = "1.11", default-features = false, features = ["lark", "referencing", "ahash"] }
+toktrie = "1.11"
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.10"
+rayon = "1"
 half = "2.7"
 clap = { version = "4", features = ["derive"] }
 sysinfo = "0.40"

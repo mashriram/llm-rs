@@ -10,6 +10,7 @@ mod media;
 pub mod models;
 mod prompt;
 mod server;
+pub mod structured;
 mod tools;
 pub mod ui;
 pub mod update;
