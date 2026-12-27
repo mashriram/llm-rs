@@ -301,11 +301,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// Reads wgpu's own switches too: a driver that has not passed Vulkan's
     /// conformance tests yet, as for the newest Adreno GPUs, is left out unless
     /// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` is set.
-    fn instance() -> wgpu::Instance {
-        wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            flags: wgpu::InstanceFlags::default().with_env(),
-            ..Default::default()
+    ///
+    /// One for the whole program: the system's Vulkan loader crashes when two
+    /// threads start it at the same moment.
+    fn instance() -> &'static wgpu::Instance {
+        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                flags: wgpu::InstanceFlags::default().with_env(),
+                ..Default::default()
+            })
         })
     }
 
