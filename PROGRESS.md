@@ -1,5 +1,21 @@
 # Progress
 
+## Guessing ahead (speculative decoding by prompt lookup), 2026-12-27
+
+- `llm-scheduler/src/guess.rs` guesses what followed the last time the same three tokens were said. The backend
+  returns a row per guess (`BatchInput::guesses`) and can take tokens back (`rewind`); the scheduler draws from each
+  row and stops at the first guess the model did not say. Right for sampling as well as for greedy answers. Nothing
+  is specific to a model or device; works with adapters, tensor parallelism, pauses and the prefix cache.
+- On by default. Steps with and without guesses are timed per batch size, and guesses made only if they likely pay.
+- tok/s without and with, text that repeats (a file printed again with one name changed): Qwen2.5-0.5B CPU 43 and 98,
+  CUDA 266 and 450, eight at once 1412 and 2338, Vulkan on NVIDIA 83 and 156; Qwen3-4B CUDA 56 and 123.
+- Other text: one stream the same or faster. CUDA under steady load, 8 and 32 clients: 0 to 2% fewer tok/s, answers
+  2 to 4% later. Eight requests sent together and none after: 9% slower, as some end early and leave a smaller batch.
+- Checked: 27 reference families give the same tokens. On unquantized weights in F32 the scores differ by 0.0001. The
+  kernels for several tokens at once round to 8 bits (CPU, quantized) or BF16 (CUDA), which moves scores by about
+  0.4 and can decide between two likely words: so do batches and prompts, and that is older than this.
+- Open: a small draft model as a second source of guesses; constrained answers; recurrent models.
+
 ## C API: every request option, and errors as text, 2026-12-27
 
 - `send_request_with()` takes top-k, repetition penalty, `ignore_eos`, a rule for the answer (JSON Schema, regular
@@ -9,8 +25,6 @@
   carries its size, so later versions can tell which layout a program has.
 - `llm-ffi/examples/answer.c` run on the CPU with a GGUF and a Hugging Face model and with an adapter.
 - Open: no chat template, images or seed through C; the example is not built in CI.
-
-Next: speculative decoding.
 
 ## The tests on GPUs, 2026-12-27
 

@@ -64,6 +64,7 @@ Useful environment variables (`0`, `false` or nothing leave a switch off):
 | `LLM_EXPLICIT_DEQUANTIZE` | Same as `--explicit-dequantize`: dequantize GGUF weights eagerly instead of on-demand. |
 | `LLM_USE_VRAM_EMBEDDINGS` | Same as `--use-vram-embeddings`: keep embedding tables on GPU instead of system RAM. |
 | `LLM_KV_DTYPE` | KV-cache storage: `f16`, `q8`, `q4` or `auto` (default: the widest that fits the context, checked against exact predictions at load). |
+| `LLM_GUESS_TOKENS` | Most tokens to guess ahead from repeated text (default 16, `0`: none). See [Server and API](server.md#faster-answers-that-repeat-text). |
 | `LLM_IMAGE_MAX_TOKENS` | Most embeddings one image may take on models that see images at their own size. Lower is faster and uses less context. |
 | `LLM_ALLOW_CPU_FALLBACK` | Run on the CPU, with a warning, when the GPU fails to start, instead of stopping with an error. |
 | `LLM_PROFILE_STEP=1` | Print a per-operator-category timing breakdown for one forward pass (matmul/norm/rope/attention/...) — used throughout this project's own perf work. |

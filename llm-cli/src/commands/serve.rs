@@ -41,6 +41,11 @@ pub struct ServeArgs {
     #[arg(long, conflicts_with = "block_pool_size")]
     pub context: Option<usize>,
 
+    /// Most tokens to guess ahead from repeated text and check in one step; 0
+    /// turns guessing off. Used only while it is faster
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=16))]
+    pub guess_tokens: Option<u8>,
+
     /// Reject (400 Bad Request) any request whose `max_tokens` exceeds this limit.
     #[arg(long, default_value_t = DEFAULT_MAX_TOKENS_LIMIT)]
     pub max_tokens_limit: usize,
@@ -238,6 +243,9 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         Ok((t, file))
     });
 
+    if let Some(n) = args.guess_tokens {
+        std::env::set_var("LLM_GUESS_TOKENS", n.to_string());
+    }
     if let Some(tokens) = args.context {
         std::env::set_var("LLM_KV_TARGET_TOKENS", tokens.to_string());
     }

@@ -81,6 +81,14 @@ impl LlmBackend for VulkanBackend {
         self.inner.begin_sequence(seq_id, cached_tokens)
     }
 
+    fn supports_rewind(&self) -> bool {
+        self.inner.supports_rewind()
+    }
+
+    fn rewind(&self, seq_id: SeqId, tokens: usize) -> Result<()> {
+        self.inner.rewind(seq_id, tokens)
+    }
+
     fn release_blocks(&self, blocks: &[BlockId]) {
         self.inner.release_blocks(blocks);
     }

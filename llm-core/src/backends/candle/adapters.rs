@@ -53,7 +53,7 @@ pub(super) struct StepAdapter {
     pub adapter: Arc<Adapter>,
     /// Token rows (prefill + decode), on the step device.
     pub tokens: Rows,
-    /// Sequence rows (outputs reduced to one row per sequence: lm_head).
+    /// Rows of the output (what is reduced to them: lm_head).
     pub seqs: Rows,
 }
 
@@ -64,12 +64,13 @@ impl CandleBackend {
             return Ok(Vec::new());
         }
         type Weighted = Vec<(u32, f32)>;
+        let outputs = batch.output_rows();
         let mut groups: std::collections::BTreeMap<AdapterId, (Weighted, Weighted)> = Default::default();
         for (i, mix) in batch.adapters.iter().enumerate() {
             for &(id, w) in mix.parts() {
                 let (tokens, seqs) = groups.entry(id).or_default();
                 tokens.extend((batch.cu_seqlens[i]..batch.cu_seqlens[i + 1]).map(|t| (t, w)));
-                seqs.push((i as u32, w));
+                seqs.extend((0..).zip(&outputs).filter(|(_, o)| o.0 == i).map(|(row, _)| (row, w)));
             }
         }
         let plain = batch.adapters.iter().all(AdapterMix::is_plain);
@@ -80,31 +81,31 @@ impl CandleBackend {
                 Ok(StepAdapter {
                     adapter: loaded.get(&id).cloned().ok_or_else(|| anyhow!("adapter {id} is not loaded"))?,
                     tokens: Rows::new(tokens, batch.token_ids.len(), plain, dev)?,
-                    seqs: Rows::new(seqs, batch.seq_ids.len(), plain, dev)?,
+                    seqs: Rows::new(seqs, outputs.len(), plain, dev)?,
                 })
             })
             .collect()
     }
 
     /// Rows of a `[.., rows, features]` activation that belong to `sa`.
-    fn rows_for(sa: &StepAdapter, rows: usize, total: usize, n_seqs: usize) -> Result<&Rows> {
+    fn rows_for(sa: &StepAdapter, rows: usize, total: usize, n_outputs: usize) -> Result<&Rows> {
         if rows == total {
             Ok(&sa.tokens)
-        } else if rows == n_seqs {
+        } else if rows == n_outputs {
             Ok(&sa.seqs)
         } else {
-            Err(anyhow!("adapter: activation has {rows} rows; batch has {total} tokens / {n_seqs} sequences"))
+            Err(anyhow!("adapter: activation has {rows} rows; batch has {total} tokens / {n_outputs} output rows"))
         }
     }
 
     /// IA³ feed-forward: the input the base weight gets for adapted rows. The
     /// layer is linear, so weighted input changes are weighted output changes.
-    pub(super) fn adapter_prescale(&self, step: &[StepAdapter], weight: &str, x: &Tensor, total: usize, n_seqs: usize) -> Result<Tensor> {
+    pub(super) fn adapter_prescale(&self, step: &[StepAdapter], weight: &str, x: &Tensor, total: usize, n_outputs: usize) -> Result<Tensor> {
         let mut out = x.clone();
         for sa in step {
             let Some(s) = sa.adapter.linear.get(weight).and_then(|l| l.in_scale.as_ref()) else { continue };
             let flat = x.flatten_to(D::Minus2)?;
-            let rows = Self::rows_for(sa, flat.dim(0)?, total, n_seqs)?;
+            let rows = Self::rows_for(sa, flat.dim(0)?, total, n_outputs)?;
             let before = rows.of(&flat)?;
             let after = before.broadcast_mul(s)?;
             out = rows.add_change(out.reshape(flat.dims())?, &before, after)?.reshape(x.dims())?;
@@ -131,7 +132,7 @@ impl CandleBackend {
         out: Tensor,
         bias: Option<&Tensor>,
         total: usize,
-        n_seqs: usize,
+        n_outputs: usize,
     ) -> Result<Tensor> {
         let adapted = |sa: &&StepAdapter| sa.adapter.linear.get(weight).is_some_and(|l| l.in_scale.is_none());
         if !step.iter().any(|sa| adapted(&sa)) {
@@ -143,7 +144,7 @@ impl CandleBackend {
         let mut out = out.flatten_to(D::Minus2)?;
         for sa in step.iter().filter(adapted) {
             let Some(la) = sa.adapter.linear.get(weight) else { continue };
-            let rows = Self::rows_for(sa, base.dim(0)?, total, n_seqs)?;
+            let rows = Self::rows_for(sa, base.dim(0)?, total, n_outputs)?;
             let before = rows.of(&base)?;
             let no_bias = match &bias {
                 Some(b) => before.broadcast_sub(b)?,

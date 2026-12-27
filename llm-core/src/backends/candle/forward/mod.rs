@@ -65,6 +65,13 @@ impl CandleBackend {
                 batch.cu_seqlens.last(), total_tokens
             ));
         }
+        for i in 0..num_seqs {
+            let guesses = batch.guesses.get(i).copied().unwrap_or(0) as u32;
+            if batch.cu_seqlens[i] + guesses >= batch.cu_seqlens[i + 1] {
+                return Err(anyhow!("forward_pass: sequence at batch index {i} has no token besides {guesses} guesses"));
+            }
+        }
+        let outputs = batch.output_rows();
         let graph = self.graph.as_ref().ok_or_else(|| anyhow!("Compute graph not built"))?;
         let meta = self.meta.as_ref().ok_or_else(|| anyhow!("Model metadata not loaded"))?;
         // HF Gemma's `(1 + weight)` RMSNorm offset is baked into weights once at
@@ -240,7 +247,7 @@ impl CandleBackend {
                 batch,
                 meta,
                 graph,
-                num_seqs,
+                outputs: &outputs,
                 dev: &dev,
                 compiled_qmatmul: &compiled_qmatmul,
                 // Adapters act per layer: no fused multi-weight Vulkan groups.
@@ -599,59 +606,59 @@ impl CandleBackend {
 
         // Extract logits for next token prediction.
         //
-        // `logits` is `(1, total_tokens, vocab)` — the whole batch packed as a
-        // single row (see the `input_ids` construction above). Each sequence's
-        // next-token logits live at the ABSOLUTE token-axis position of that
-        // sequence's LAST token, i.e. `cu_seqlens[i + 1] - 1`, not at a shared
-        // `seq_len - 1` offset (which was only ever correct when every sequence
-        // in the batch had the same length).
-
-        // One row per sequence: the logits at each sequence's LAST token.
-        let rows = if logits.dim(1)? == num_seqs {
+        // `logits` is `(1, total_tokens, vocab)`, the whole batch packed as a
+        // single row, or already reduced to the output rows.
+        let n_rows = outputs.len();
+        let rows = if logits.dim(1)? == n_rows {
             logits.squeeze(0)?
         } else {
-            for i in 0..num_seqs {
-                if batch.cu_seqlens[i + 1] == batch.cu_seqlens[i] {
-                    return Err(anyhow!(
-                        "forward_pass: sequence at batch index {i} has zero tokens - cannot extract next-token logits"
-                    ));
-                }
-            }
-            let last: Vec<u32> = (0..num_seqs).map(|i| batch.cu_seqlens[i + 1] - 1).collect();
-            let idx = Tensor::from_vec(last, num_seqs, logits.device())?;
+            let at: Vec<u32> = outputs.iter().map(|o| o.1).collect();
+            let idx = Tensor::from_vec(at, n_rows, logits.device())?;
             logits.squeeze(0)?.contiguous()?.index_select(&idx, 0)?
         };
-        // Argmax on the device for every row; only `num_seqs` ids cross to the
+        // Argmax on the device for every row; only the ids cross to the
         // host. A row of nothing but NaN has no token: its logits go back, and
         // the caller's own sampling refuses them for that sequence alone.
         let best = llm_kernel::fused_step::argmax_rows(&rows)?;
         let mut next_tokens: Vec<TokenId> = best.iter().map(|t| t.unwrap_or_default()).collect();
         // Rows with sampling params are drawn on the device in one batch.
-        let sampled_rows: Vec<usize> = (0..num_seqs).filter(|&i| matches!(batch.sampling.get(i), Some(Some(_)))).collect();
+        let sampled_rows: Vec<usize> = (0..n_rows).filter(|&r| matches!(batch.sampling.get(outputs[r].0), Some(Some(_)))).collect();
         if !sampled_rows.is_empty() {
             let idx = Tensor::from_vec(sampled_rows.iter().map(|&i| i as u32).collect::<Vec<_>>(), sampled_rows.len(), rows.device())?;
             let sub = rows.index_select(&idx, 0)?;
-            let params: Vec<SampleParams> = sampled_rows.iter().filter_map(|&i| batch.sampling[i].clone()).collect();
-            let hist: Vec<Vec<TokenId>> = sampled_rows.iter().map(|&i| batch.penalty_tokens.get(i).cloned().unwrap_or_default()).collect();
+            let params: Vec<SampleParams> = sampled_rows.iter().filter_map(|&r| batch.sampling[outputs[r].0].clone()).collect();
+            let hist: Vec<Vec<TokenId>> = sampled_rows
+                .iter()
+                .map(|&r| {
+                    let (i, at) = outputs[r];
+                    let mut said = batch.penalty_tokens.get(i).cloned().unwrap_or_default();
+                    // The guesses up to this row count as said.
+                    if !said.is_empty() {
+                        let guesses = batch.guesses.get(i).copied().unwrap_or(0) as u32;
+                        said.extend_from_slice(&batch.token_ids[(batch.cu_seqlens[i + 1] - guesses) as usize..=at as usize]);
+                    }
+                    said
+                })
+                .collect();
             let drawn = crate::backends::gpu_sampler::sample_rows(&sub, &params, &hist)?;
             for (k, &i) in sampled_rows.iter().enumerate() {
                 next_tokens[i] = drawn[k];
             }
         }
         // Full rows only for sequences that sample on the host.
-        let wanted: Vec<u32> = (0..num_seqs as u32)
-            .filter(|&i| {
+        let wanted: Vec<u32> = (0..n_rows as u32)
+            .filter(|&r| {
                 batch.need_logits.is_empty()
-                    || best[i as usize].is_none()
-                    || batch.need_logits.get(i as usize).copied().unwrap_or(true)
+                    || best[r as usize].is_none()
+                    || batch.need_logits.get(outputs[r as usize].0).copied().unwrap_or(true)
             })
             .collect();
         let batch_logits: Vec<Vec<f32>> = if wanted.is_empty() {
-            vec![Vec::new(); num_seqs]
+            vec![Vec::new(); n_rows]
         } else {
             let idx = Tensor::from_vec(wanted.clone(), wanted.len(), rows.device())?;
             let fetched = rows.index_select(&idx, 0)?.to_dtype(DType::F32)?.to_vec2::<f32>()?;
-            let mut out = vec![Vec::new(); num_seqs];
+            let mut out = vec![Vec::new(); n_rows];
             for (k, row) in wanted.into_iter().zip(fetched) {
                 out[k as usize] = row;
             }

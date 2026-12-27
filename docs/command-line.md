@@ -23,6 +23,7 @@ llm serve [OPTIONS] <MODEL>
 | `-p, --port <PORT>` | TCP port to listen on [default: 8080] |
 | `--tokenizer <TOKENIZER_PATH>` | A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it |
 | `--block-pool-size <BLOCK_POOL_SIZE>` | Number of KV-cache blocks to preallocate in the scheduler pool [default: 1024] |
+| `--guess-tokens <GUESS_TOKENS>` | Most tokens to guess ahead from repeated text and check in one step; 0 turns guessing off. Used only while it is faster |
 | `--context <CONTEXT>` | Tokens of context to make room for, over all running requests (e.g. 131072). Sets the block pool and, unless LLM_KV_DTYPE says otherwise, picks the widest KV format that fits this device's free memory |
 | `--max-tokens-limit <MAX_TOKENS_LIMIT>` | Reject (400 Bad Request) any request whose `max_tokens` exceeds this limit [default: 4096] |
 | `--max-body-bytes <MAX_BODY_BYTES>` | Reject request bodies larger than this many bytes [default: 8388608] |

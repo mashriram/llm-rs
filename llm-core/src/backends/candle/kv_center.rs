@@ -254,6 +254,7 @@ impl CandleBackend {
             need_logits: Vec::new(),
             sampling: Vec::new(),
             penalty_tokens: Vec::new(),
+            guesses: Vec::new(),
             adapters: Vec::new(),
         };
         let mut log_probs = Vec::with_capacity(2);

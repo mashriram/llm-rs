@@ -11,7 +11,8 @@ pub(super) struct Step<'a> {
     pub batch: &'a BatchInput,
     pub meta: &'a ModelMeta,
     pub graph: &'a ComputeGraph,
-    pub num_seqs: usize,
+    /// See [`BatchInput::output_rows`].
+    pub outputs: &'a [(usize, u32)],
     pub dev: &'a Device,
     /// Per-op compiled quantized matmul (`None` for non-MatMul ops).
     pub compiled_qmatmul: &'a [Option<QMatMul>],
