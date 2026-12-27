@@ -1,5 +1,10 @@
 # Progress
 
+## Release v2026.12.28, 2026-12-27
+
+- Pausing on a full cache, answers in a fixed form, guessing ahead, `--draft`, the wider C API, the audit fixes and
+  the first signed build records. Notes in `packaging/RELEASE_NOTES.md`.
+
 ## A small model that writes ahead (`--draft`), 2026-12-27
 
 - `--draft auto` takes the best fitting small model on this computer (at most a third of the size, 95% of the tokens
