@@ -395,13 +395,15 @@ const CUDA_SORT_ROW: usize = 8192;
 
 /// Sorts the last dimension: values and where they were. Equal values stay in
 /// their order on every device, so that `topk` picks the same ones everywhere.
-/// The CPU and Metal sorts do that; candle's CUDA sort does not.
+/// The CPU's sort does that; candle's on CUDA and Metal do not. Metal's also
+/// needs a thread per value of a row and has about 1024, and there is no F64 to
+/// break ties with: rows are sorted by the CPU, which shares the memory.
 fn sort_rows(x: &Tensor, descending: bool) -> Result<(Tensor, Tensor)> {
-    if !x.device().is_cuda() {
+    if x.device().is_cpu() {
         return Ok(x.sort_last_dim(!descending)?);
     }
     let n = x.dim(D::Minus1)?;
-    if n > CUDA_SORT_ROW || !matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+    if x.device().is_metal() || n > CUDA_SORT_ROW || !matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
         let (values, at) = x.to_device(&Device::Cpu)?.sort_last_dim(!descending)?;
         return Ok((values.to_device(x.device())?, at.to_device(x.device())?));
     }
@@ -1525,7 +1527,7 @@ mod tests {
 
     #[test]
     fn softplus_and_its_relatives_keep_small_numbers() -> Result<()> {
-        let device = Device::cuda_if_available(0)?;
+        let device = gpu()?;
         let v = [-30f32, -12., -6., -4.7, -1., -1e-3, 0., 1e-4, 9e-3, 0.5, 3., 40.];
         let x = Tensor::new(&v, &device)?;
         for (op, f) in [
@@ -1551,11 +1553,16 @@ mod tests {
         Ok(())
     }
 
+    /// The GPU when there is one.
+    fn gpu() -> Result<Device> {
+        Ok(if cfg!(feature = "metal") { Device::metal_if_available(0)? } else { Device::cuda_if_available(0)? })
+    }
+
     /// On the GPU when there is one: its own sort mixes equal values, and
-    /// takes rows of 8192 at most.
+    /// takes short rows only.
     #[test]
     fn sort_keeps_the_order_of_equal_values() -> Result<()> {
-        let device = Device::cuda_if_available(0)?;
+        let device = gpu()?;
         for n in [7usize, 300, 8192, 9000] {
             let rows: Vec<f32> = (0..2 * n)
                 .map(|i| match i * 7919 % 11 {
@@ -1589,7 +1596,7 @@ mod tests {
     /// Runs on the GPU when there is one: only there did an empty selection fail.
     #[test]
     fn a_selection_of_nothing_is_empty() -> Result<()> {
-        let device = Device::cuda_if_available(0)?;
+        let device = gpu()?;
         let x = Tensor::arange(0f32, 10., &device)?.reshape((2, 5))?;
         let step = |start, end| {
             vec![AtenArg::Act("x".into()), AtenArg::Int(-1), AtenArg::Int(start), AtenArg::Int(end), AtenArg::Int(3)]

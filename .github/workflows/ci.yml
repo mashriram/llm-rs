@@ -81,10 +81,13 @@ jobs:
       - name: Core, kernel and scheduler tests
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
       - name: Fused Metal kernels vs CPU reference
-        run: cargo test -p llm-kernel --features metal --lib routes_agree -j 2 && cargo test -p llm-kernel --features metal --lib fused_ -j 2 -- --nocapture && cargo test -p llm-kernel --features metal --lib ssm_conv -j 2 -- --nocapture
+        run: cargo test -p llm-kernel --features metal --lib -j 2 -- routes_agree aten:: && cargo test -p llm-kernel --features metal --lib fused_ -j 2 -- --nocapture && cargo test -p llm-kernel --features metal --lib ssm_conv -j 2 -- --nocapture
+      - name: Every small reference model, on Metal
+        run: cargo test -p llm-core --features metal --test reference_tests -j 2 --no-fail-fast -- --nocapture --test-threads=1
       # In F32: these random models often find two tokens about equally likely,
       # and BF16 rounds one token and several at once differently.
       - name: Pauses, guesses and a small model that writes ahead, on Metal
+        if: ${{ !cancelled() }}
         env: { LLM_ACT_DTYPE: f32, LLM_MATMUL_DTYPE: f32 }
         run: cargo test -p llm-tests -p llm-core --features llm-core/metal --test pause_test -j 2 -- --nocapture
       # A fixed Python: the runner's own can be newer than the pinned torch supports.
