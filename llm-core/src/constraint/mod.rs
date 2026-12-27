@@ -19,8 +19,11 @@ use crate::types::TokenId;
 
 /// Bytes a rule may take.
 const LONGEST_RULE: usize = 256 << 10;
-/// Deeply nested rules are read recursively.
-const STACK: usize = 64 << 20;
+/// The time an expression takes grows with the square of its length.
+const LONGEST_EXPRESSION: usize = 64 << 10;
+/// Nested rules are read recursively, and [`LONGEST_RULE`] bytes can hold more
+/// than 10000 levels. Only what is used of this takes memory.
+const STACK: usize = if cfg!(target_pointer_width = "64") { 1 << 30 } else { 64 << 20 };
 /// JSON allows any amount of white space; some models would write it forever.
 const WHITE_SPACE: &str = r"[\x20\x0A\x0D\x09]{1,64}";
 
@@ -50,6 +53,7 @@ impl Rule {
         ensure!(self.length() <= LONGEST_RULE, "the rule for the answer is longer than {LONGEST_RULE} bytes");
         Ok(match self {
             Rule::Schema(schema) => {
+                ensure!(longest_text(schema) <= LONGEST_EXPRESSION, "a text in the schema is longer than {LONGEST_EXPRESSION} bytes");
                 let mut schema = match schema {
                     Value::Bool(true) => json!({}),
                     s => s.clone(),
@@ -64,6 +68,7 @@ impl Rule {
                 let escaped = |s: &str| s.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
                 let rx = rx.strip_suffix('$').filter(|s| !escaped(s)).unwrap_or(rx);
                 ensure!(!rx.is_empty(), "the regular expression for the answer is empty");
+                ensure!(rx.len() <= LONGEST_EXPRESSION, "the regular expression for the answer is longer than {LONGEST_EXPRESSION} bytes");
                 TopLevelGrammar::from_regex(rx)
             }
             Rule::Choice(choices) => {
@@ -73,6 +78,16 @@ impl Rule {
             }
             Rule::Grammar(text) => TopLevelGrammar::from_lark(gbnf::to_lark(text)?),
         })
+    }
+}
+
+/// Bytes of the longest text in `v`, names included.
+fn longest_text(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(longest_text).max().unwrap_or(0),
+        Value::Object(o) => o.iter().map(|(k, v)| k.len().max(longest_text(v))).max().unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -412,7 +427,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
         bad.push(Rule::Grammar(format!("root ::= r0\n{doubling}r60 ::= \"a\"")));
         bad.extend(["", "(", "(?=a)b"].map(|t| Rule::Regex(t.into())));
         bad.push(Rule::Regex(deep("(", ")", 50_000)));
-        bad.push(Rule::Regex("a".repeat(300 << 10)));
+        bad.push(Rule::Regex("a".repeat(65 << 10)));
+        bad.push(Rule::Grammar(format!("root ::= {}", "[ab]?".repeat(20 << 10))));
+        bad.push(Rule::Schema(json!({ "type": "string", "pattern": "a".repeat(65 << 10) })));
         bad.extend([Rule::Choice(vec![]), Rule::Choice(vec!["".into()])]);
         bad.extend([json!(false), json!([]), json!("x"), json!({ "type": "nothing" }), json!({ "$ref": "#/$defs/none" }), json!({ "$ref": "https://example.com/a" })].map(Rule::Schema));
         for rule in &bad {
@@ -421,9 +438,13 @@ ws ::= | " " | "\n" [ \t]{0,20}
         }
         // Refused or not, these must return.
         let _ = g.constraint(&Rule::Regex("(a{99999999}b{999}){999}".into()), &Thoughts::default());
+        let _ = g.constraint(&Rule::Regex("(a|b)?".repeat(1500)), &Thoughts::default());
         let refs: serde_json::Map<String, Value> = (0..5000).map(|i| (format!("d{i}"), json!({ "allOf": [{ "$ref": format!("#/$defs/d{}", i + 1) }] }))).collect();
         let nested = (0..100).fold(json!({}), |v, _| json!({ "anyOf": [v, { "type": "array", "items": { "type": "string" } }] }));
-        for schema in [json!({ "$ref": "#/$defs/d0", "$defs": refs }), json!({ "$ref": "#" }), nested, json!({ "type": "string", "minLength": 1 << 30 })] {
+        // As many levels as fit: one definition refers to the next from deep within.
+        let deep: String = (0..2400).map(|i| format!("\"{i:x}\":{}{{\"$ref\":\"#/$defs/{:x}\"}}{},", "{\"allOf\":[".repeat(5), i + 1, "]}".repeat(5))).collect();
+        let deep = serde_json::from_str(&format!("{{\"$ref\":\"#/$defs/0\",\"$defs\":{{{deep}\"960\":{{}}}}}}")).unwrap();
+        for schema in [deep, json!({ "$ref": "#/$defs/d0", "$defs": refs }), json!({ "$ref": "#" }), nested, json!({ "type": "string", "minLength": 1 << 30 })] {
             let _ = g.constraint(&Rule::Schema(schema), &Thoughts::default());
         }
     }

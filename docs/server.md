@@ -82,6 +82,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - A model that thinks does so freely first. The rule holds for the answer.
 - Grammars are GBNF, with the first rule named `root`. In grammars whose rules
   contain themselves, the longest match wins where two parts meet.
+- A rule can have 256 KB, a single expression in it 64 KB.
 - A schema with a keyword that cannot be enforced gets status 400, as does a rule
   together with `tools`.
 - On the command line: `llm run MODEL PROMPT --json-schema person.json`, or

@@ -12,7 +12,7 @@ use std::fmt::Write;
 /// Levels of nesting that are read.
 const DEEPEST: usize = 100;
 /// Rules are copied to where they are used.
-const LONGEST: usize = 1 << 20;
+const LONGEST: usize = 256 << 10;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -254,7 +254,7 @@ impl Writer<'_> {
                 }
             },
         };
-        ensure!(text.as_ref().is_none_or(|t| t.len() <= LONGEST), "the grammar is too large");
+        ensure!(text.as_ref().is_none_or(|t| t.len() <= super::LONGEST_EXPRESSION), "a part of the grammar is too large");
         Ok(text)
     }
 
@@ -290,7 +290,10 @@ impl Writer<'_> {
                 let mut text = String::new();
                 for n in nodes {
                     match self.plain(n, 0)? {
-                        Some(t) => text += &t,
+                        Some(t) => {
+                            text += &t;
+                            ensure!(text.len() <= super::LONGEST_EXPRESSION, "a part of the grammar is too large");
+                        }
                         None => {
                             if !text.is_empty() {
                                 let _ = write!(out, "/{}/ ", std::mem::take(&mut text));

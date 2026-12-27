@@ -15,7 +15,8 @@
 - 32 at once on CUDA (Qwen2.5-0.5B): 1171 and 1593 tok/s, free answers 3958 and 4061. The scores of all
   151k tokens are copied to the host for each answer. Open: apply the mask on the GPU.
 - Checked: noise instead of a model still writes JSON that fits; hostile rules (deep nesting, long chains,
-  doubling) return an error; real models on the CPU, CUDA, and Vulkan on NVIDIA and Radeon, eight at once.
+  doubling) cannot end the server: GitHub's debug builds ran out of stack on a schema of 5000 definitions that
+  refer to each other, so the reader has 1 GB of stack for at most 256 KB of rule, and one expression 64 KB; real models on the CPU, CUDA, and Vulkan on NVIDIA and Radeon, eight at once.
 - Fixed on the way: rounding could make the CPU sampler return a token with probability 0.
 - Open: not together with `tools`; not in the C and Python APIs or the page yet. Not tested on Metal.
 
