@@ -44,6 +44,41 @@ fn logits(b: &dyn LlmBackend, adapter: AdapterMix) -> Result<Vec<f32>> {
     out?.logits.and_then(|l| l.into_iter().next()).ok_or_else(|| anyhow!("no logits"))
 }
 
+/// The rows after a token and three guesses, and the row after the first two of
+/// these are kept and another token follows; `at_once` or token by token.
+fn guessed(b: &dyn LlmBackend, adapter: &AdapterMix, at_once: bool) -> Result<Vec<f32>> {
+    let step = |tokens: &[u32], guesses: usize| -> Result<Vec<f32>> {
+        let out = b.forward_pass(&BatchInput {
+            seq_ids: vec![2],
+            token_ids: tokens.to_vec(),
+            cu_seqlens: vec![0, tokens.len() as u32],
+            block_tables: vec![vec![1]],
+            is_prefill: vec![tokens.len() > 1],
+            media: vec![],
+            need_logits: vec![true],
+            sampling: vec![],
+            penalty_tokens: vec![],
+            adapters: vec![adapter.clone()],
+            guesses: vec![guesses],
+        })?;
+        assert_eq!(out.next_tokens.len(), guesses + 1);
+        Ok(out.logits.unwrap_or_default().concat())
+    };
+    step(&[3, 17, 5], 0)?;
+    let mut rows = Vec::new();
+    if at_once {
+        rows.extend(step(&[42, 8, 9, 10], 3)?);
+    } else {
+        for t in [42, 8, 9, 10] {
+            rows.extend(step(&[t], 0)?);
+        }
+    }
+    b.rewind(2, 5)?;
+    rows.extend(step(&[77], 0)?);
+    b.clear_sequence(2);
+    Ok(rows)
+}
+
 /// Up to the rounding of a GPU, which computes in BF16. This test is about
 /// ranks that fail; `llm-core/tests/tp_tests.rs` checks the math closely.
 fn close(a: &[f32], b: &[f32]) -> bool {
@@ -115,6 +150,13 @@ fn an_adapter_that_one_rank_refuses_leaves_the_group_working() -> Result<()> {
     let adapted = logits(alone.as_ref(), AdapterMix::one(4))?;
     assert!(!close(&adapted, &want), "the adapter has no effect");
     assert!(close(&logits(&leader, AdapterMix::one(4))?, &adapted));
+
+    for mix in [AdapterMix::default(), AdapterMix::one(4)] {
+        let want = guessed(alone.as_ref(), &mix, false)?;
+        assert_eq!(want.len(), 5 * 128);
+        assert!(close(&guessed(alone.as_ref(), &mix, true)?, &want));
+        assert!(close(&guessed(&leader, &mix, true)?, &want));
+    }
 
     drop(leader);
     worker.join().map_err(|_| anyhow!("worker panicked"))??;

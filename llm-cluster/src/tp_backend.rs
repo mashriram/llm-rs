@@ -708,6 +708,7 @@ mod tests {
             sampling: vec![],
             penalty_tokens: vec![],
             adapters: vec![],
+            guesses: vec![],
         }
     }
 
@@ -831,6 +832,7 @@ mod tests {
             sampling: vec![None, Some(SampleParams { temperature: 0.7, top_p: 0.9, top_k: 40, repetition_penalty: 1.1, max_new_tokens: 5, ignore_eos: false })],
             penalty_tokens: vec![vec![], vec![4, 4]],
             adapters: vec![AdapterMix::new([(3, 0.7), (1, -0.2)])?, AdapterMix::default()],
+            guesses: vec![2, 0],
         };
         let mut e = Enc::default();
         encode_batch(&mut e, &b);
