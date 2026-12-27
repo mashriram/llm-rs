@@ -64,6 +64,11 @@ request that asks for one of these gets status 400. It is not ignored.
 | `--request-timeout-secs` | 300 | Longest time for one request |
 | `--max-body-bytes` | 8 MB | Largest request, pictures included |
 
+Running requests share the context. When it is full, the request that started last is
+paused and goes on by itself when there is room: its answer takes longer but is
+complete. `/metrics` counts this as `llm_request_pauses_total`; if it grows steadily,
+raise `--context`. An answer ends early only when it alone fills the whole context.
+
 ## Watch it
 
 Open `/dashboard` in a browser, or run `llm dashboard --url http://HOST:PORT`.

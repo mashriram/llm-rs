@@ -1,5 +1,17 @@
 # Progress
 
+## Requests are paused, not cut, when the KV cache is full, 2026-12-27
+
+- The request admitted last gives up its blocks and later computes its history again, from the prefix
+  cache where that still has it. The oldest always goes on, so all finish. Paused ones come before new ones.
+- Recomputing rather than copying KV to host memory: it needs no code per backend and works for recurrent state.
+- Five answers of 200 tokens in a context of 512 (Qwen2.5-0.5B, CPU): before, four ended after 76 to 141
+  tokens; now all have 200, with 4 pauses.
+- Tests: a backend that computes from the stored blocks, over seven pool sizes; and every reference model
+  gives the same tokens with and without pauses. On larger models single words can differ, as they do between
+  any two batches of other sizes (rounding).
+- `/metrics`: `llm_requests_paused`, `llm_request_pauses_total`.
+
 ## Fixes from the audit of 3d382f9, 2026-12-27
 
 - GGUF: every tensor is checked against its own file when it is opened. One that began exactly at the end
