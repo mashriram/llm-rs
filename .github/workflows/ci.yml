@@ -82,6 +82,8 @@ jobs:
         run: cargo test -p llm-core -p llm-kernel -p llm-scheduler --lib -j 2
       - name: Fused Metal kernels vs CPU reference
         run: cargo test -p llm-kernel --features metal --lib fused_ -j 2 -- --nocapture && cargo test -p llm-kernel --features metal --lib ssm_conv -j 2 -- --nocapture
+      - name: Pauses, guesses and a small model that writes ahead, on Metal
+        run: cargo test -p llm-tests -p llm-core --features llm-core/metal --test pause_test -j 2 -- --nocapture
       # A fixed Python: the runner's own can be newer than the pinned torch supports.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:

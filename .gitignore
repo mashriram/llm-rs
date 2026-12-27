@@ -19,3 +19,4 @@ llm-py/python/llm_rs/*.pyd
 llm-py/target/
 *.egg-info/
 hwcheck-results/
+check_answers.log

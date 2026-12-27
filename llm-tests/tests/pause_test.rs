@@ -1,6 +1,6 @@
 //! Requests that take turns for want of KV blocks, on every small reference
 //! model: each gets the answer it gets with room for all. And the same answer
-//! whether or not its tokens are guessed.
+//! whether or not its tokens are guessed, or written ahead by a small model.
 
 #[path = "../../llm-core/tests/common/mod.rs"]
 mod common;
@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use common::reference::{self, Expected};
 use llm_core::backend::LlmBackend;
 use llm_core::types::{InferRequest, SampleParams};
+use llm_scheduler::draft::Draft;
 use llm_scheduler::scheduler::{Scheduler, StepOutcome};
 
 /// The answers with `blocks` KV blocks, and how often a request was paused.
@@ -75,7 +76,18 @@ fn every_family_answers_the_same_after_a_pause_and_when_guessed() -> Result<()> 
         println!("{name}: {} of {} guesses right, same {}", stats.1, stats.0, guessed == roomy);
         guesses.0 += stats.0;
         guesses.1 += stats.1;
-        if roomy != tight || guessed != roomy {
+        // The model writes ahead of itself, where it can take tokens back.
+        let mut ahead = None;
+        if reference::load(&dir)?.supports_rewind() {
+            let mut s = Scheduler::new(Box::new(reference::load(&dir)?), 64)?;
+            s.guess_always();
+            s.set_draft(Draft::new(Box::new(reference::load(&dir)?), vec![true; 1 << 20], 64, usize::MAX)?)?;
+            ahead = Some(run(&mut s, &prompts).with_context(|| name.clone())?);
+            let (n, right) = s.guess_stats();
+            println!("{name}: {right} of {n} written ahead right, same {}", ahead.as_ref() == Some(&roomy));
+            assert!(s.steps_by_source()[2] > 0, "{name}: nothing was written ahead");
+        }
+        if roomy != tight || guessed != roomy || ahead.is_some_and(|a| a != roomy) {
             wrong.push(name);
         }
     }
