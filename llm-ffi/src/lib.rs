@@ -1,17 +1,21 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::io::Write;
 use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use libc::c_void;
 
 use llm_cli::models::Sampling;
 use llm_core::backend::LlmBackend;
+use llm_core::constraint::Rule;
 use llm_core::tokenizer::{Detokenizer, LlmTokenizer};
 use llm_core::types::{InferRequest, ModelMeta, SampleParams};
 use llm_scheduler::engine::{ServingEngine, TokenEvent};
 
-/// Sentinel returned by [`send_request`] to signal failure. `0` is a valid
+/// Sentinel returned by [`send_request`] and [`send_request_with`] to signal failure. `0` is a valid
 /// (if astronomically unlikely) random `seq_id`, so it cannot double as an
 /// error code; `u64::MAX` is reserved as the error sentinel and is never
 /// handed out as a real `seq_id` (see `next_seq_id`).
@@ -46,6 +50,54 @@ pub struct ChatRequest {
     pub temperature: f32,
     pub top_p: f32,
     pub max_tokens: usize,
+}
+
+/// One adapter of a blend, by the name it was loaded under.
+#[repr(C)]
+pub struct AdapterWeight {
+    pub name: *const c_char,
+    /// 1 is the adapter as trained.
+    pub weight: f32,
+}
+
+/// No rule: the model writes what it likes.
+pub const RULE_NONE: u32 = 0;
+/// `rule` is a JSON Schema.
+pub const RULE_JSON_SCHEMA: u32 = 1;
+/// `rule` is a regular expression that the whole answer matches.
+pub const RULE_REGEX: u32 = 2;
+/// `rule` is a JSON list of texts, of which the answer is one.
+pub const RULE_CHOICES: u32 = 3;
+/// `rule` is a grammar as llama.cpp writes them (GBNF).
+pub const RULE_GRAMMAR: u32 = 4;
+
+/// A request for [`send_request_with`]. [`default_request`] fills it in.
+///
+/// # ABI note
+/// Later versions may add fields at the end only. `size` tells them apart, so
+/// programs compiled against this layout go on working.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RequestOptions {
+    /// Size of this struct where the caller was compiled.
+    pub size: usize,
+    /// Given to the model as it is: no chat template is applied.
+    pub prompt: *const c_char,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// 0: no limit.
+    pub top_k: usize,
+    /// 1: none.
+    pub repetition_penalty: f32,
+    /// Go on past the model's end tokens until `max_tokens`.
+    pub ignore_eos: bool,
+    /// One of the `RULE_` constants: what `rule` is.
+    pub rule_kind: u32,
+    pub rule: *const c_char,
+    /// `adapter_count` adapters to answer with; null and 0 for the base model.
+    pub adapters: *const AdapterWeight,
+    pub adapter_count: usize,
 }
 
 #[repr(C)]
@@ -90,13 +142,47 @@ struct Answer {
     text: Detokenizer<Arc<LlmTokenizer>>,
 }
 
-fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
-    if ptr.is_null() {
-        return None;
-    }
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::default();
+}
+
+/// Runs the body of an exported function. An error or a panic, which must not
+/// unwind into C, is kept for [`last_error`], printed, and gives `failed`.
+fn guarded<T>(function: &str, failed: T, body: impl FnOnce() -> Result<T>) -> T {
+    let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(Ok(v)) => return v,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(panic) => {
+            let text = panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied());
+            format!("internal error: {}", text.unwrap_or("panic"))
+        }
+    };
+    let _ = writeln!(std::io::stderr(), "[llm-ffi] {function}: {error}");
+    // C strings cannot hold a zero byte.
+    let text = CString::new(error.replace('\0', "")).unwrap_or_default();
+    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = text);
+    failed
+}
+
+/// Why the last function that failed on this thread did so; empty if none has.
+/// Valid until the next failure on this thread. Not to be freed.
+#[no_mangle]
+pub extern "C" fn last_error() -> *const c_char {
+    LAST_ERROR.try_with(|last| last.borrow().as_ptr()).unwrap_or(c"".as_ptr())
+}
+
+fn text<'a>(ptr: *const c_char, what: &str) -> Result<&'a str> {
+    ensure!(!ptr.is_null(), "{what} is null");
     // SAFETY: caller contract on all public FFI functions requires
     // null-terminated C strings for any non-null char pointer.
-    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| anyhow!("{what} is not valid UTF-8"))
+}
+
+/// # SAFETY
+/// `engine` must be null or come from `create_engine` and not be destroyed yet.
+unsafe fn context<'a>(engine: *mut c_void) -> Result<&'a FfiEngineContext> {
+    // SAFETY: the contract above. Shared, so C threads may call concurrently.
+    unsafe { (engine as *const FfiEngineContext).as_ref() }.context("the engine is null")
 }
 
 /// Create a new serving engine instance.
@@ -104,53 +190,27 @@ fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 /// Returns null on any failure: null/invalid `model_path`, no tokenizer
 /// given, next to the model or in it, tokenizer load failure, or model weight
 /// load failure. There is no silent fallback to a dummy backend on
-/// real-model load failure — a null return is the only failure signal.
+/// real-model load failure. [`last_error`] tells the reason.
 ///
 /// # SAFETY: The caller must ensure `config.model_path` and
 /// `config.tokenizer_path` (when non-null) point to valid null-terminated C
 /// strings for the duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn create_engine(config: EngineConfig) -> *mut c_void {
-    // The whole body runs inside catch_unwind: a panic anywhere below
-    // (including inside llm-core/llm-scheduler code we call into) must never
-    // unwind across this extern "C" boundary, which is documented UB.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        create_engine_impl(config)
-    }));
-    match result {
-        Ok(ptr) => ptr,
-        Err(_) => {
-            eprintln!("[llm-ffi] panic caught in create_engine; returning null");
-            std::ptr::null_mut()
-        }
-    }
+    guarded("create_engine", std::ptr::null_mut(), || create_engine_impl(config))
 }
 
-fn create_engine_impl(config: EngineConfig) -> *mut c_void {
-    let model_path = match cstr_to_str(config.model_path) {
-        Some(s) => s,
-        None => {
-            eprintln!("[llm-ffi] create_engine: model_path is null or not valid UTF-8");
-            return std::ptr::null_mut();
-        }
-    };
-
-    let tokenizer = match (cstr_to_str(config.tokenizer_path), config.use_dummy) {
+fn create_engine_impl(config: EngineConfig) -> Result<*mut c_void> {
+    let model_path = text(config.model_path, "model_path")?;
+    let given = (!config.tokenizer_path.is_null()).then(|| text(config.tokenizer_path, "tokenizer_path")).transpose()?;
+    // A folder with a single GGUF file stands for that file.
+    let path = if config.use_dummy { model_path.to_string() } else { llm_cli::models::resolve(model_path)? };
+    let path = Path::new(&path);
+    let tokenizer = match (given, config.use_dummy) {
         (None, true) => None,
         (given, _) => {
-            // Null means none was given; anything else unreadable is a mistake.
-            let path = match given {
-                Some(p) => Ok(p.into()),
-                None if config.tokenizer_path.is_null() => llm_cli::models::resolve(model_path).and_then(|m| llm_cli::resolve_tokenizer_path(Path::new(&m))),
-                None => Err(anyhow::anyhow!("tokenizer_path is not valid UTF-8")),
-            };
-            match path.and_then(LlmTokenizer::from_file::<std::path::PathBuf>) {
-                Ok(t) => Some(Arc::new(t)),
-                Err(e) => {
-                    eprintln!("[llm-ffi] create_engine: no tokenizer: {e:#}");
-                    return std::ptr::null_mut();
-                }
-            }
+            let file = given.map_or_else(|| llm_cli::resolve_tokenizer_path(path), |p| Ok(p.into()));
+            Some(Arc::new(file.and_then(LlmTokenizer::from_file::<std::path::PathBuf>).context("no tokenizer")?))
         }
     };
 
@@ -160,21 +220,10 @@ fn create_engine_impl(config: EngineConfig) -> *mut c_void {
         return start_engine(Box::new(dummy), meta, tokenizer, Sampling::default(), config.block_pool_size);
     }
     if let Some(text) = llm_cli::missing_gpu_support() {
-        eprintln!("[llm-ffi] create_engine: {text}");
+        let _ = writeln!(std::io::stderr(), "[llm-ffi] create_engine: {text}");
     }
-    // A folder with a single GGUF file stands for that file.
-    let loaded = llm_cli::models::resolve(model_path).and_then(|path| {
-        let path = Path::new(&path);
-        let (backend, meta) = llm_cli::load_candle_backend(path, false, false, None)?;
-        Ok((backend, meta, Sampling::of(path)))
-    });
-    match loaded {
-        Ok((backend, meta, sampling)) => start_engine(backend, meta, tokenizer, sampling, config.block_pool_size),
-        Err(e) => {
-            eprintln!("[llm-ffi] create_engine: {e:#}");
-            std::ptr::null_mut()
-        }
-    }
+    let (backend, meta) = llm_cli::load_candle_backend(path, false, false, None)?;
+    start_engine(backend, meta, tokenizer, Sampling::of(path), config.block_pool_size)
 }
 
 fn start_engine(
@@ -183,22 +232,12 @@ fn start_engine(
     tokenizer: Option<Arc<LlmTokenizer>>,
     sampling: Sampling,
     block_pool_size: usize,
-) -> *mut c_void {
+) -> Result<*mut c_void> {
     // Multi-thread runtime: ServingEngine::new spawns a background driver
     // task and send_request spawns a per-request forwarding task, both of
     // which need worker threads distinct from whatever thread the C caller
     // invokes these FFI functions from.
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[llm-ffi] create_engine: failed to build Tokio runtime: {:?}", e);
-            return std::ptr::null_mut();
-        }
-    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("cannot start threads")?;
 
     // ServingEngine::new calls tokio::spawn synchronously (it is not an
     // async fn) which panics with "there is no reactor running" unless a
@@ -218,7 +257,7 @@ fn start_engine(
         sampling,
         pending: Mutex::new(HashMap::new()),
     });
-    Box::into_raw(context) as *mut c_void
+    Ok(Box::into_raw(context) as *mut c_void)
 }
 
 /// Destroy a serving engine instance.
@@ -226,12 +265,68 @@ fn start_engine(
 /// not used by any other thread concurrently, and not used again afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn destroy_engine(engine: *mut c_void) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    guarded("destroy_engine", (), || {
         if !engine.is_null() {
             // SAFETY: caller contract above.
-            let _ = Box::from_raw(engine as *mut FfiEngineContext);
+            drop(unsafe { Box::from_raw(engine as *mut FfiEngineContext) });
         }
-    }));
+        Ok(())
+    })
+}
+
+/// Loads the fine-tuning adapter at `path` (PEFT folder or GGUF file) for
+/// requests to name. Blocks until it is loaded.
+///
+/// # SAFETY: The caller must pass a valid engine pointer and null-terminated C
+/// strings.
+#[no_mangle]
+pub unsafe extern "C" fn load_adapter(engine: *mut c_void, name: *const c_char, path: *const c_char) -> bool {
+    guarded("load_adapter", false, || {
+        // SAFETY: caller contract above.
+        let context = unsafe { context(engine) }?;
+        context.engine.load_named_adapter(text(name, "name")?, text(path, "path")?.into())?;
+        Ok(true)
+    })
+}
+
+/// Unloads an adapter. Fails while a request uses it.
+///
+/// # SAFETY: The caller must pass a valid engine pointer and a null-terminated
+/// C string.
+#[no_mangle]
+pub unsafe extern "C" fn unload_adapter(engine: *mut c_void, name: *const c_char) -> bool {
+    guarded("unload_adapter", false, || {
+        // SAFETY: caller contract above.
+        unsafe { context(engine) }?.engine.unload_named_adapter(text(name, "name")?)?;
+        Ok(true)
+    })
+}
+
+/// A request for `prompt` with what the model's makers recommend, 512 tokens
+/// at most, no rule and no adapter. The pointer to `prompt` is kept, not the
+/// text. With a null engine, `size` is 0, which [`send_request_with`] refuses.
+///
+/// # SAFETY: The caller must pass a valid engine pointer.
+#[no_mangle]
+pub unsafe extern "C" fn default_request(engine: *mut c_void, prompt: *const c_char) -> RequestOptions {
+    let of = |size, s: Sampling| RequestOptions {
+        size,
+        prompt,
+        max_tokens: 512,
+        temperature: s.temperature,
+        top_p: s.top_p,
+        top_k: s.top_k,
+        repetition_penalty: s.repetition_penalty,
+        ignore_eos: false,
+        rule_kind: RULE_NONE,
+        rule: std::ptr::null(),
+        adapters: std::ptr::null(),
+        adapter_count: 0,
+    };
+    guarded("default_request", of(0, Sampling::default()), || {
+        // SAFETY: caller contract above.
+        Ok(of(std::mem::size_of::<RequestOptions>(), unsafe { context(engine) }?.sampling))
+    })
 }
 
 /// Send a generation request to the engine.
@@ -245,12 +340,64 @@ pub unsafe extern "C" fn destroy_engine(engine: *mut c_void) {
 /// null-terminated C string.
 #[no_mangle]
 pub unsafe extern "C" fn send_request(engine: *mut c_void, request: ChatRequest) -> u64 {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        send_request_impl(engine, request)
-    }));
-    result.unwrap_or_else(|_| {
-        eprintln!("[llm-ffi] panic caught in send_request; returning INVALID_SEQ_ID");
-        INVALID_SEQ_ID
+    guarded("send_request", INVALID_SEQ_ID, || {
+        // SAFETY: caller contract above.
+        let context = unsafe { context(engine) }?;
+        let params = SampleParams {
+            temperature: request.temperature,
+            top_p: request.top_p,
+            top_k: context.sampling.top_k,
+            repetition_penalty: context.sampling.repetition_penalty,
+            max_new_tokens: request.max_tokens,
+            ignore_eos: false,
+        };
+        send(context, text(request.prompt, "prompt")?, params, None, &[])
+    })
+}
+
+/// Like [`send_request`], with everything a request can ask for.
+///
+/// # SAFETY: The caller must pass a valid engine pointer, and `request` must
+/// point to `request.size` readable bytes. Every string in it must be
+/// null-terminated, and `adapters` must point to `adapter_count` adapters.
+/// None of it is used after the call.
+#[no_mangle]
+pub unsafe extern "C" fn send_request_with(engine: *mut c_void, request: *const RequestOptions) -> u64 {
+    guarded("send_request_with", INVALID_SEQ_ID, || {
+        // SAFETY: caller contract above.
+        let context = unsafe { context(engine) }?;
+        ensure!(!request.is_null(), "the request is null");
+        // SAFETY: caller contract above; `size` comes first in every version.
+        let size = unsafe { request.cast::<usize>().read() };
+        ensure!(size == std::mem::size_of::<RequestOptions>(), "the size of the request is {size}: fill it in with default_request()");
+        // SAFETY: caller contract above, and the size is that of this version.
+        let r = unsafe { &*request };
+        let rule = match r.rule_kind {
+            RULE_NONE => None,
+            RULE_JSON_SCHEMA => Some(Rule::Schema(serde_json::from_str(text(r.rule, "rule")?).context("the schema is not JSON")?)),
+            RULE_REGEX => Some(Rule::Regex(text(r.rule, "rule")?.to_string())),
+            RULE_CHOICES => Some(Rule::Choice(serde_json::from_str(text(r.rule, "rule")?).context("the choices are not a JSON list of texts")?)),
+            RULE_GRAMMAR => Some(Rule::Grammar(text(r.rule, "rule")?.to_string())),
+            kind => bail!("there is no rule_kind {kind}"),
+        };
+        let adapters = match r.adapter_count {
+            0 => &[],
+            n => {
+                ensure!(!r.adapters.is_null(), "adapters is null but adapter_count is {n}");
+                // SAFETY: caller contract above.
+                unsafe { std::slice::from_raw_parts(r.adapters, n) }
+            }
+        };
+        let adapters = adapters.iter().map(|a| Ok((text(a.name, "the name of an adapter")?.to_string(), a.weight))).collect::<Result<Vec<_>>>()?;
+        let params = SampleParams {
+            temperature: r.temperature,
+            top_p: r.top_p,
+            top_k: r.top_k,
+            repetition_penalty: r.repetition_penalty,
+            max_new_tokens: r.max_tokens,
+            ignore_eos: r.ignore_eos,
+        };
+        send(context, text(r.prompt, "prompt")?, params, rule, &adapters)
     })
 }
 
@@ -263,79 +410,39 @@ fn next_seq_id() -> u64 {
     }
 }
 
-fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
-    if engine.is_null() {
-        return INVALID_SEQ_ID;
-    }
-    // SAFETY: caller contract on send_request; shared `&FfiEngineContext` avoids
-    // aliasing `&mut` UB when concurrent C threads call send_request/poll_token.
-    let context = unsafe { &*(engine as *const FfiEngineContext) };
+fn send(context: &FfiEngineContext, prompt: &str, params: SampleParams, rule: Option<Rule>, adapters: &[(String, f32)]) -> Result<u64> {
+    let tokenizer = context.tokenizer.clone().context("this use_dummy engine was created without a tokenizer_path")?;
+    ensure!((0.0..=f32::MAX).contains(&params.temperature), "temperature must be at least 0");
+    ensure!(params.top_p > 0.0 && params.top_p <= 1.0, "top_p must be above 0 and at most 1");
+    ensure!(params.repetition_penalty > 0.0 && params.repetition_penalty.is_finite(), "repetition_penalty must be above 0");
+    ensure!(params.max_new_tokens > 0, "max_tokens must be at least 1");
+    ensure!(rule.is_none() || !params.ignore_eos, "ignore_eos cannot be combined with a rule for the answer");
 
-    let prompt = match cstr_to_str(request.prompt) {
-        Some(s) => s,
-        None => return INVALID_SEQ_ID,
-    };
-
-    let tokenizer = match &context.tokenizer {
-        Some(t) => t.clone(),
-        None => {
-            eprintln!("[llm-ffi] send_request: this use_dummy engine was created without a tokenizer_path");
-            return INVALID_SEQ_ID;
-        }
-    };
-
-    if !(0.0..=f32::MAX).contains(&request.temperature) || !(request.top_p > 0.0 && request.top_p <= 1.0) || request.max_tokens == 0 {
-        eprintln!("[llm-ffi] send_request: temperature must be at least 0, top_p above 0 and at most 1, and max_tokens at least 1");
-        return INVALID_SEQ_ID;
-    }
-
-    let mut prompt_tokens = match tokenizer.encode(prompt, true) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("[llm-ffi] send_request: failed to tokenize prompt: {:?}", e);
-            return INVALID_SEQ_ID;
-        }
-    };
-
+    let mut prompt_tokens = tokenizer.encode(prompt, true).context("cannot turn the prompt into tokens")?;
     llm_cli::maybe_prepend_bos(&mut prompt_tokens, &context.meta);
+    let constraint = rule.map(|r| llm_cli::structured::constraint(&context.engine, &tokenizer, &context.meta, prompt, &r)).transpose()?;
 
     let seq_id = next_seq_id();
-
-    let infer_req = InferRequest {
+    let events = context.engine.add_request_stream(InferRequest {
         seq_id,
         prompt_tokens,
-        sample_params: SampleParams {
-            temperature: request.temperature,
-            top_p: request.top_p,
-            top_k: context.sampling.top_k,
-            repetition_penalty: context.sampling.repetition_penalty,
-            max_new_tokens: request.max_tokens,
-            ignore_eos: false,
-        },
-        max_new_tokens: request.max_tokens,
+        max_new_tokens: params.max_new_tokens,
+        sample_params: params,
         media: Default::default(),
-        adapters: Default::default(),
-        constraint: None,
-    };
-
-    let events = match context.engine.add_request_stream(infer_req) {
-        Ok(rx) => rx,
-        Err(e) => {
-            eprintln!("[llm-ffi] send_request: {e:#}");
-            return INVALID_SEQ_ID;
-        }
-    };
+        adapters: context.engine.mix_of(adapters)?,
+        constraint,
+    })?;
     let skip = tokenizer.special_ids(&[]);
     let answer = Answer { events, text: Detokenizer::new(tokenizer, skip) };
+    context.pending().insert(seq_id, Some(answer));
+    Ok(seq_id)
+}
 
-    if let Ok(mut map) = context.pending.lock() {
-        map.insert(seq_id, Some(answer));
-    } else {
-        context.engine.cancel_request(seq_id);
-        return INVALID_SEQ_ID;
+impl FfiEngineContext {
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Option<Answer>>> {
+        // Each change of the map is a single call, so a panic leaves it whole.
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    seq_id
 }
 
 /// Cancel an in-flight request and immediately free its KV blocks. A
@@ -344,17 +451,13 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
 /// # SAFETY: The caller must pass a valid engine pointer.
 #[no_mangle]
 pub unsafe extern "C" fn cancel_request(engine: *mut c_void, seq_id: u64) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if engine.is_null() {
-            return;
-        }
-        // SAFETY: caller contract on cancel_request; shared reference only.
-        let context = unsafe { &*(engine as *const FfiEngineContext) };
-        if let Ok(mut map) = context.pending.lock() {
-            map.remove(&seq_id);
-        }
+    guarded("cancel_request", (), || {
+        // SAFETY: caller contract above.
+        let context = unsafe { context(engine) }?;
+        context.pending().remove(&seq_id);
         context.engine.cancel_request(seq_id);
-    }));
+        Ok(())
+    })
 }
 
 /// Poll the next token event for a sequence, blocking the calling thread
@@ -367,85 +470,57 @@ pub unsafe extern "C" fn cancel_request(engine: *mut c_void, seq_id: u64) {
 /// # SAFETY: The caller must pass a valid engine pointer.
 #[no_mangle]
 pub unsafe extern "C" fn poll_token(engine: *mut c_void, seq_id: u64) -> GenerationResult {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        poll_token_impl(engine, seq_id)
-    }));
-    result.unwrap_or_else(|_| {
-        eprintln!("[llm-ffi] panic caught in poll_token; returning error result");
-        GenerationResult::error()
+    guarded("poll_token", GenerationResult::error(), || {
+        // SAFETY: caller contract above.
+        poll(unsafe { context(engine) }?, seq_id)
     })
 }
 
-fn poll_token_impl(engine: *mut c_void, seq_id: u64) -> GenerationResult {
-    if engine.is_null() {
-        return GenerationResult::error();
-    }
-    // SAFETY: caller contract on poll_token; shared `&FfiEngineContext` avoids
-    // aliasing `&mut` UB under concurrent FFI calls.
-    let context = unsafe { &*(engine as *const FfiEngineContext) };
-
-    let mut answer = match context.pending.lock() {
-        Ok(mut map) => match map.get_mut(&seq_id).map(Option::take) {
-            Some(Some(answer)) => answer,
-            Some(None) => {
-                eprintln!("[llm-ffi] poll_token: another thread is polling seq {seq_id}");
-                return GenerationResult::error();
-            }
-            None => {
-                eprintln!("[llm-ffi] poll_token: seq {seq_id} is unknown or has ended");
-                return GenerationResult::error();
-            }
-        },
-        Err(_) => return GenerationResult::error(),
+fn poll(context: &FfiEngineContext, seq_id: u64) -> Result<GenerationResult> {
+    let mut answer = match context.pending().get_mut(&seq_id).map(Option::take) {
+        Some(Some(answer)) => answer,
+        Some(None) => bail!("another thread is polling request {seq_id}"),
+        None => bail!("request {seq_id} is unknown or has ended"),
     };
-
     let event = context.runtime.block_on(answer.events.recv());
-    let Ok(mut map) = context.pending.lock() else {
-        return GenerationResult::error();
-    };
-    if !map.contains_key(&seq_id) {
-        return GenerationResult::done(); // cancelled meanwhile
+    let mut pending = context.pending();
+    if !pending.contains_key(&seq_id) {
+        return Ok(GenerationResult::done()); // cancelled meanwhile
     }
     let event = match event {
-        Some(TokenEvent { error: None, .. }) => event,
-        Some(TokenEvent { error: Some(e), .. }) => {
-            eprintln!("[llm-ffi] poll_token seq {seq_id} error: {e}");
-            None
-        }
-        None => {
-            eprintln!("[llm-ffi] poll_token seq {seq_id}: the engine stopped before the answer was complete");
-            None
-        }
+        Some(TokenEvent { error: Some(e), .. }) => Err(anyhow!(e)),
+        Some(event) => Ok(event),
+        None => Err(anyhow!("the engine stopped before the answer was complete")),
     };
-    let Some(event) = event else {
-        map.remove(&seq_id);
-        return GenerationResult::error();
-    };
+    let event = event.inspect_err(|_| {
+        pending.remove(&seq_id);
+    })?;
     // C strings cannot hold a zero byte.
     let text = answer.text.push(event.token_id, event.is_eos).replace('\0', "");
     if event.is_eos {
-        map.remove(&seq_id);
+        pending.remove(&seq_id);
     } else {
-        map.insert(seq_id, Some(answer));
+        pending.insert(seq_id, Some(answer));
     }
-    GenerationResult {
+    Ok(GenerationResult {
         token: event.token_id,
         text: CString::new(text).unwrap_or_default().into_raw(),
         is_eos: event.is_eos,
         is_error: false,
-    }
+    })
 }
 
 /// Free a string allocated by the FFI.
 /// # SAFETY: The caller must pass a valid pointer returned by poll_token, or null.
 #[no_mangle]
 pub unsafe extern "C" fn free_string(s: *mut c_char) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    guarded("free_string", (), || {
         if !s.is_null() {
             // SAFETY: caller contract above; `s` came from `CString::into_raw`.
-            let _ = CString::from_raw(s);
+            drop(unsafe { CString::from_raw(s) });
         }
-    }));
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -571,7 +646,7 @@ mod tests {
         let backend = Script { panics, step: Default::default(), prompt: prompt.clone() };
         let meta = ModelMeta { add_bos_token: true, bos_token_id: Some(5), ..llm_core::backend::DummyBackend::new().meta };
         let tokenizer = Arc::new(LlmTokenizer::from_str(TOKENIZER).unwrap());
-        let engine = start_engine(Box::new(backend), meta, Some(tokenizer), Sampling::default(), 64);
+        let engine = start_engine(Box::new(backend), meta, Some(tokenizer), Sampling::default(), 64).unwrap();
         assert!(!engine.is_null());
         (engine, prompt)
     }
@@ -583,9 +658,9 @@ mod tests {
 
     fn poll(engine: *mut c_void, seq_id: u64) -> (String, bool, bool) {
         let r = unsafe { poll_token(engine, seq_id) };
-        let text = cstr_to_str(r.text).unwrap_or_default().to_string();
+        let part = if r.text.is_null() { "" } else { text(r.text, "text").unwrap() }.to_string();
         unsafe { free_string(r.text) };
-        (text, r.is_eos, r.is_error)
+        (part, r.is_eos, r.is_error)
     }
 
     #[test]
@@ -643,6 +718,58 @@ mod tests {
         let errors = both.into_iter().map(|t| t.join().unwrap()).filter(|e| *e).count();
         assert!(errors >= 1, "both pollers saw a clean end");
         assert!(poll(engine, seq).2);
+        unsafe { destroy_engine(engine) };
+    }
+
+    fn why() -> String {
+        text(last_error(), "error").unwrap().to_string()
+    }
+
+    #[test]
+    fn a_failure_says_why() {
+        assert_eq!(unsafe { send_request_with(std::ptr::null_mut(), std::ptr::null()) }, INVALID_SEQ_ID);
+        assert_eq!(why(), "the engine is null");
+        let (engine, _) = scripted(false);
+        assert_eq!(send(engine, 0, 0.0), INVALID_SEQ_ID);
+        assert_eq!(why(), "max_tokens must be at least 1");
+        assert!(std::thread::spawn(why).join().unwrap().is_empty(), "another thread's error");
+        assert!(poll(engine, 7).2);
+        assert_eq!(why(), "request 7 is unknown or has ended");
+        let (name, path) = (c"mine", c"/nonexistent");
+        assert!(!unsafe { load_adapter(engine, name.as_ptr(), path.as_ptr()) });
+        assert!(why().contains("adapter"), "{}", why());
+        assert!(!unsafe { unload_adapter(engine, name.as_ptr()) });
+        assert!(why().contains("not loaded"), "{}", why());
+        assert!(!unsafe { load_adapter(engine, name.as_ptr(), std::ptr::null()) });
+        assert_eq!(why(), "path is null");
+        unsafe { destroy_engine(engine) };
+    }
+
+    #[test]
+    fn a_request_with_options_is_checked() {
+        let (engine, _) = scripted(false);
+        let good = unsafe { default_request(engine, c"hi".as_ptr()) };
+        assert_eq!((good.top_k, good.repetition_penalty, good.size), (40, 1.0, std::mem::size_of::<RequestOptions>()));
+        let ask = |r: RequestOptions| unsafe { send_request_with(engine, &r) };
+        let seq = ask(RequestOptions { max_tokens: 1, ..good });
+        assert_eq!(poll(engine, seq), (" Hello".trim_start().to_string(), true, false));
+        let one = [AdapterWeight { name: c"mine".as_ptr(), weight: 1.0 }];
+        for (bad, says) in [
+            (RequestOptions { size: 8, ..good }, "default_request"),
+            (RequestOptions { repetition_penalty: 0.0, ..good }, "repetition_penalty"),
+            (RequestOptions { rule_kind: 9, ..good }, "rule_kind 9"),
+            (RequestOptions { rule_kind: RULE_REGEX, ..good }, "rule is null"),
+            (RequestOptions { rule_kind: RULE_JSON_SCHEMA, rule: c"{".as_ptr(), ..good }, "not JSON"),
+            (RequestOptions { rule_kind: RULE_CHOICES, rule: c"[1]".as_ptr(), ..good }, "list of texts"),
+            (RequestOptions { rule_kind: RULE_GRAMMAR, rule: c"root ::= (".as_ptr(), ..good }, ""),
+            (RequestOptions { adapter_count: 1, ..good }, "adapters is null"),
+            (RequestOptions { adapter_count: 1, adapters: one.as_ptr(), ..good }, "mine"),
+        ] {
+            assert_eq!(ask(bad), INVALID_SEQ_ID, "{says}");
+            assert!(why().contains(says), "{says}: {}", why());
+        }
+        let nothing = unsafe { default_request(std::ptr::null_mut(), c"hi".as_ptr()) };
+        assert_eq!(nothing.size, 0);
         unsafe { destroy_engine(engine) };
     }
 }

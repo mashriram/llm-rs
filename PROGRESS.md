@@ -1,5 +1,17 @@
 # Progress
 
+## C API: every request option, and errors as text, 2026-12-27
+
+- `send_request_with()` takes top-k, repetition penalty, `ignore_eos`, a rule for the answer (JSON Schema, regular
+  expression, choices, GBNF) and a blend of adapters; `default_request()` fills in the model's own settings.
+- `load_adapter()`, `unload_adapter()`. `last_error()` says why the last call on this thread failed.
+- The functions that were there keep their layout: programs compiled against them go on working. The new struct
+  carries its size, so later versions can tell which layout a program has.
+- `llm-ffi/examples/answer.c` run on the CPU with a GGUF and a Hugging Face model and with an adapter.
+- Open: no chat template, images or seed through C; the example is not built in CI.
+
+Next: speculative decoding.
+
 ## Answers in a fixed form (structured output), 2026-12-27
 
 - JSON Schema, any JSON object, regular expression, list of choices and GBNF grammars, asked for as in
@@ -18,9 +30,7 @@
   doubling) cannot end the server: GitHub's debug builds ran out of stack on a schema of 5000 definitions that
   refer to each other, so the reader has 1 GB of stack for at most 256 KB of rule, and one expression 64 KB; real models on the CPU, CUDA, and Vulkan on NVIDIA and Radeon, eight at once.
 - Fixed on the way: rounding could make the CPU sampler return a token with probability 0.
-- Open: not together with `tools`; not in the C and Python APIs or the page yet. Not tested on Metal.
-
-Next: gaps of the C API (top_k, repetition penalty, adapters, readable errors, constraints).
+- Open: not together with `tools`; not in the Python API or the page yet. Not tested on Metal.
 
 ## Requests are paused, not cut, when the KV cache is full, 2026-12-27
 
