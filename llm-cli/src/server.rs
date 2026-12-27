@@ -143,7 +143,7 @@ pub fn create_router_with_config(state: Arc<AppState>, config: ServerConfig) -> 
 }
 
 /// Equality in a time that does not tell how much of a guess is right.
-fn same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
 }
 

@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
@@ -216,11 +216,15 @@ impl Connection {
         }
         let waiting = Waiting::default();
         let ended = Arc::new(AtomicBool::new(false));
-        let (answers, over) = (waiting.clone(), ended.clone());
+        let (answers, over, said) = (waiting.clone(), ended.clone(), log.clone());
         tokio::spawn(async move {
             // As bytes: a log line in another encoding is not the end.
             let (mut stdout, mut line) = (BufReader::new(stdout), Vec::new());
-            while matches!(stdout.read_until(b'\n', &mut line).await, Ok(1..)) {
+            while matches!((&mut stdout).take(MOST as u64 + 1).read_until(b'\n', &mut line).await, Ok(1..)) {
+                if line.len() > MOST {
+                    said.lock().push_back(format!("stopped: it sent a line of more than {} MB", MOST >> 20));
+                    break;
+                }
                 let m = serde_json::from_slice::<Value>(&line);
                 line.clear();
                 let Ok(m) = m else { continue };
@@ -572,11 +576,7 @@ impl Tools {
     pub(super) fn view(&self) -> Result<Value> {
         let config = match self.config() {
             Ok(c) => c,
-            // With the text, so that the page can show the mistake and mend it.
-            Err(e) => {
-                let text = std::fs::read(&self.file).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-                return Ok(json!({ "servers": [], "offers": [], "file": self.file, "config": text, "error": format!("{e:#}") }));
-            }
+            Err(e) => return Ok(json!({ "servers": [], "offers": [], "file": self.file, "changed": self.changed(), "error": format!("{e:#}") })),
         };
         let running = self.running.lock();
         let servers: Vec<Value> = config
@@ -599,7 +599,22 @@ impl Tools {
             })
             .collect();
         let offers: Vec<&Offer> = CATALOGUE.iter().filter(|o| !config.servers.contains_key(o.id)).collect();
-        Ok(json!({ "servers": servers, "offers": offers, "file": self.file, "config": serde_json::to_string_pretty(&config)? }))
+        Ok(json!({ "servers": servers, "offers": offers, "file": self.file, "changed": self.changed() }))
+    }
+
+    /// When the file was last written, so that the page knows to read it again.
+    fn changed(&self) -> String {
+        let time = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
+        time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or_else(String::new, |d| d.as_nanos().to_string())
+    }
+
+    /// What the file says, for editing: also when it has a mistake, so that
+    /// the page can show and mend it.
+    pub(super) fn text(&self) -> Result<String> {
+        match self.config() {
+            Ok(c) => Ok(serde_json::to_string_pretty(&c)?),
+            Err(_) => Ok(std::fs::read(&self.file).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default()),
+        }
     }
 
     pub(super) fn add(&self, id: &str, folder: Option<&str>) -> Result<()> {
@@ -725,7 +740,19 @@ mod tests {
         assert_eq!(tools.view()?["servers"].as_array().map(Vec::len), Some(1));
         std::fs::write(&file, "{\"mcpServers\": {,}}")?;
         let v = tools.view()?;
-        assert!(v["config"] == "{\"mcpServers\": {,}}" && v["error"].as_str().is_some_and(|e| e.contains("not readable")), "{v}");
+        assert!(v.get("config").is_none() && tools.text()? == "{\"mcpServers\": {,}}" && v["error"].as_str().is_some_and(|e| e.contains("not readable")), "{v}");
+        std::fs::remove_file(&file)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_never_ends_its_line_is_stopped() -> Result<()> {
+        let file = std::env::temp_dir().join(format!("llm_mcp_line_{}.json", std::process::id()));
+        let tools = Tools::new(file.clone());
+        tools.replace(&json!({ "mcpServers": { "a": { "command": "sh", "args": ["-c", format!("head -c {} /dev/zero; sleep 30", MOST + 9)] } } }).to_string())?;
+        let a = ready(&tools, "a").await;
+        assert!(a["state"] == "failed" && a["log"].to_string().contains("a line of more than 32 MB"), "{a}");
         std::fs::remove_file(&file)?;
         Ok(())
     }

@@ -695,7 +695,7 @@ async fn base_models(client: &reqwest::Client, repo: &str) -> Vec<String> {
         let Ok(info) = resp.json::<serde_json::Value>().await else { break };
         let base = &info["cardData"]["base_model"];
         match base.as_str().or_else(|| base[0].as_str()) {
-            Some(b) if b != repo && b.contains('/') && !found.iter().any(|f| f == b) => {
+            Some(b) if b != repo && llm_cli::models::valid_repo(b) && !found.iter().any(|f| f == b) => {
                 found.push(b.to_string());
                 at = b.to_string();
             }

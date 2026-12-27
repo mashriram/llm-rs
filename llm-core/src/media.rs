@@ -20,28 +20,36 @@ pub struct MediaTokens {
 
 /// Fully decode every attached image and audio clip (on the CPU, without
 /// touching the model) so corrupt or unsupported files fail fast with a
-/// per-request error, and size their placeholder runs.
-pub fn inspect(media: &MediaInputs, meta: &ModelMeta) -> Result<MediaTokens> {
+/// per-request error, and size their placeholder runs. Stops when they take
+/// more than `room` tokens: the rest is then not decoded for nothing.
+pub fn inspect(media: &MediaInputs, meta: &ModelMeta, room: usize) -> Result<MediaTokens> {
     let refused = |kind: &str| anyhow!("this model does not accept {kind} input (no {kind} encoder loaded)");
     let mut tokens = MediaTokens::default();
+    let mut used = 0usize;
+    let mut fit = |n: usize| {
+        used = used.saturating_add(n);
+        anyhow::ensure!(used <= room, "the attached images and sound take more than the {room} tokens of the context");
+        Ok(n)
+    };
     for (k, src) in media.images.iter().enumerate() {
         // Asked first: nothing is decoded for a model that cannot use it.
         let sizing = meta.image_sizing.ok_or_else(|| refused("image"))?;
         let img = crate::backends::vision::decode_image(src).with_context(|| format!("image #{k}"))?;
-        tokens.images.push(sizing.tokens(img.width() as usize, img.height() as usize));
+        tokens.images.push(fit(sizing.tokens(img.width() as usize, img.height() as usize))?);
     }
     for (k, src) in media.audio.iter().enumerate() {
         let fixed = meta.audio_token_count.ok_or_else(|| refused("audio"))?;
         let pcm = crate::backends::audio::decode_pcm(src)
             .map_err(|e| anyhow!("audio #{k} ({}) could not be decoded: {e:#}", src.describe()))?;
-        tokens.audio.push(if meta.audio_tokens_follow_length {
+        let n = if meta.audio_tokens_follow_length {
             match crate::backends::audio::conformer_tokens(pcm.len()) {
                 0 => anyhow::bail!("audio #{k} ({}) is too short ({} ms)", src.describe(), pcm.len() / 16),
                 n => n,
             }
         } else {
             fixed
-        });
+        };
+        tokens.audio.push(fit(n)?);
     }
     Ok(tokens)
 }
@@ -56,4 +64,29 @@ pub fn check_placeholders(prompt_tokens: &[u32], media: &MediaTokens) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MediaSource;
+
+    #[test]
+    fn media_beyond_the_context_is_not_decoded() -> Result<()> {
+        let mut wav = Vec::new();
+        for part in [&b"RIFF"[..], &(36u32 + 32000).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(), &16000u32.to_le_bytes(), &32000u32.to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &32000u32.to_le_bytes(), &[0; 32000]] {
+            wav.extend_from_slice(part);
+        }
+        let mut meta = crate::backend::DummyBackend::new().meta.clone();
+        meta.audio_token_count = Some(100);
+        meta.audio_tokens_follow_length = false;
+        let clip = MediaSource::Bytes(wav.into());
+        let mut media = MediaInputs { audio: vec![clip.clone(), clip], ..Default::default() };
+        assert_eq!(inspect(&media, &meta, 200)?.audio, [100, 100]);
+        // The last one cannot be decoded, and is not reached.
+        media.audio.push(MediaSource::Bytes(vec![0u8].into()));
+        let e = inspect(&media, &meta, 150).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("more than the 150 tokens"), "{e}");
+        Ok(())
+    }
 }

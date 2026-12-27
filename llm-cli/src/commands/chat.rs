@@ -259,7 +259,7 @@ pub async fn execute(mut args: ChatArgs) -> anyhow::Result<()> {
                 continue;
             }
         };
-        let media_tokens = match llm_core::media::inspect(&turn_media, &meta) {
+        let media_tokens = match llm_core::media::inspect(&turn_media, &meta, if meta.max_seq_len == 0 { usize::MAX } else { meta.max_seq_len }) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("[chat] {e:#}");

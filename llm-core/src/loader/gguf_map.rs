@@ -82,6 +82,17 @@ fn number(content: &gguf_file::Content, key: &str) -> Option<usize> {
     })
 }
 
+/// Bytes a tensor takes in the file. Its shape may be anything a damaged file says.
+fn stored_bytes(name: &str, info: &gguf_file::TensorInfo, format: Option<BlockFormat>) -> Result<usize> {
+    let (block, size) = format.map_or((info.ggml_dtype.block_size(), info.ggml_dtype.type_size()), BlockFormat::block);
+    let dims = info.shape.dims();
+    let elems = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).ok_or_else(|| anyhow!("{name}: the shape {dims:?} is impossible: the file is damaged"))?;
+    if elems % block != 0 {
+        bail!("{name}: {elems} elements are not whole blocks of {block}");
+    }
+    (elems / block).checked_mul(size).ok_or_else(|| anyhow!("{name}: the shape {dims:?} is impossible: the file is damaged"))
+}
+
 fn open_part(path: &Path, start: u64) -> Result<(Part, gguf_file::Content, Formats)> {
     let file = File::open(path).with_context(|| format!("Failed to open GGUF file: {path:?}"))?;
     // SAFETY: a mapping turns invalid if the file is truncated while it is
@@ -93,8 +104,11 @@ fn open_part(path: &Path, start: u64) -> Result<(Part, gguf_file::Content, Forma
     let (mut content, formats) = super::gguf::read_header(&mmap).with_context(|| format!("{}", path.display()))?;
     for (name, info) in &mut content.tensor_infos {
         // Checked here, so that no tensor reaches into the next file.
-        let at = content.tensor_data_offset.checked_add(info.offset).filter(|&at| at <= mmap.len() as u64);
-        info.offset = at.ok_or_else(|| anyhow!("{name} begins after the end of {}: the file is cut off or damaged", path.display()))? + start;
+        let len = stored_bytes(name, info, formats.get(name).copied()).with_context(|| format!("{}", path.display()))?;
+        let at = content.tensor_data_offset.checked_add(info.offset);
+        let fits = at.and_then(|at| at.checked_add(len as u64)).is_some_and(|end| end <= mmap.len() as u64);
+        let at = at.filter(|_| fits).ok_or_else(|| anyhow!("{name} needs {len} bytes and reaches past the end of {}: the file is cut off or damaged", path.display()))?;
+        info.offset = at + start;
     }
     content.tensor_data_offset = 0;
     Ok((Part { mmap, path: path.to_path_buf(), start }, content, formats))
@@ -153,12 +167,7 @@ impl GgufMap {
     fn find(&self, name: &str) -> Result<Stored<'_>> {
         let info = self.content.tensor_infos.get(name).ok_or_else(|| anyhow!("cannot find tensor info for {name}"))?;
         let format = self.formats.get(name).copied();
-        let elems = info.shape.elem_count();
-        let (block, size) = format.map_or((info.ggml_dtype.block_size(), info.ggml_dtype.type_size()), BlockFormat::block);
-        if elems % block != 0 {
-            bail!("{name}: {elems} elements are not whole blocks of {block}");
-        }
-        let len = elems / block * size;
+        let len = stored_bytes(name, info, format)?;
         let at = self.parts.partition_point(|p| p.start <= info.offset).saturating_sub(1);
         let part = self.parts.get(at).ok_or_else(|| anyhow!("{name}: no file"))?;
         let start = (info.offset - part.start) as usize;
@@ -561,7 +570,19 @@ mod tests {
         let refused = |what: &str| GgufMap::open(&paths[0]).err().map(|e| format!("{e:#}")).is_some_and(|e| e.contains(what));
         let third = std::fs::read(&paths[2])?;
         std::fs::write(&paths[2], &third[..third.len() - 100])?;
-        assert!(GgufMap::open(&paths[0])?.tensor("c", &dev).is_err(), "a file that is cut off");
+        assert!(refused("cut off or damaged"));
+        // Exactly the header: what comes next is another file, not the tensor.
+        std::fs::write(&paths[2], &third[..third.len() - c.data()?.len()])?;
+        assert!(refused("cut off or damaged"));
+        // A shape whose size is more than a number can hold.
+        let entry = [&1u64.to_le_bytes()[..], b"c", &2u32.to_le_bytes()].concat();
+        let at = third.windows(entry.len()).position(|b| b == entry).ok_or_else(|| anyhow!("no entry"))? + entry.len();
+        for dims in [[1u64 << 32, 1 << 32], [1 << 40, 1 << 22]] {
+            let mut huge = third.clone();
+            huge[at..at + 16].copy_from_slice(&dims.map(u64::to_le_bytes).concat());
+            std::fs::write(&paths[2], &huge)?;
+            assert!(refused("is impossible"), "{dims:?}");
+        }
         std::fs::copy(&paths[3], &paths[2])?;
         assert!(refused("not file 3 of 4"));
         std::fs::remove_file(&paths[2])?;

@@ -70,8 +70,8 @@ impl SamplingParams {
         };
         let wrong = if !p.temperature.is_finite() || p.temperature < 0.0 {
             "temperature must be a finite number >= 0.0"
-        } else if !(0.0..=1.0).contains(&p.top_p) {
-            "top_p must be between 0.0 and 1.0"
+        } else if !(p.top_p > 0.0 && p.top_p <= 1.0) {
+            "top_p must be above 0.0 and at most 1.0"
         } else if !p.repetition_penalty.is_finite() || p.repetition_penalty <= 0.0 {
             "repetition_penalty must be a finite number > 0.0"
         } else if p.max_new_tokens == 0 {

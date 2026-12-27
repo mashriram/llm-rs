@@ -96,7 +96,7 @@ fn model_without_encoder_rejects_media() {
     let mut png = Vec::new();
     image::RgbImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
     let media = MediaInputs { images: vec![MediaSource::Bytes(png.into())], audio: vec![] };
-    let err = llm_core::media::inspect(&media, &meta).unwrap_err().to_string();
+    let err = llm_core::media::inspect(&media, &meta, usize::MAX).unwrap_err().to_string();
     assert!(err.contains("does not accept image"), "{err}");
 }
 

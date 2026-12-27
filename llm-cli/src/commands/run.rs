@@ -116,7 +116,7 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
 
     let sources = |files: Vec<std::path::PathBuf>| files.into_iter().map(llm_core::types::MediaSource::Path).collect();
     let media = llm_core::types::MediaInputs { images: sources(args.images), audio: sources(args.audio) };
-    let media_tokens = llm_core::media::inspect(&media, &meta)?;
+    let media_tokens = llm_core::media::inspect(&media, &meta, if meta.max_seq_len == 0 { usize::MAX } else { meta.max_seq_len })?;
 
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
     let engine = Arc::new(ServingEngine::new(backend, 1024));

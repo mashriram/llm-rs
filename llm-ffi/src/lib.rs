@@ -22,14 +22,13 @@ pub const INVALID_SEQ_ID: u64 = u64::MAX;
 /// # ABI note
 /// `tokenizer_path` and `use_dummy` were added after the initial release.
 /// Callers linking against the older 2-field layout MUST be recompiled:
-/// this is a breaking ABI change, not additive. `tokenizer_path` is
-/// mandatory (non-null) unless `use_dummy` is `true`.
+/// this is a breaking ABI change, not additive.
 #[repr(C)]
 pub struct EngineConfig {
     pub model_path: *const c_char,
     /// Path to a `tokenizer.json`, or to a GGUF file to take the tokenizer from.
-    /// May be null only if `use_dummy` is `true`; such an engine can be
-    /// created and destroyed but takes no requests.
+    /// Null: the one next to the model, else the one inside a GGUF file. With
+    /// `use_dummy` and null, the engine takes no requests.
     pub tokenizer_path: *const c_char,
     pub block_pool_size: usize,
     /// Explicit, unambiguous opt-in to a non-functional dummy backend for
@@ -102,9 +101,9 @@ fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 
 /// Create a new serving engine instance.
 ///
-/// Returns null on any failure: null/invalid `model_path`, null
-/// `tokenizer_path` (unless `use_dummy`), tokenizer load failure, or model
-/// weight load failure. There is no silent fallback to a dummy backend on
+/// Returns null on any failure: null/invalid `model_path`, no tokenizer
+/// given, next to the model or in it, tokenizer load failure, or model weight
+/// load failure. There is no silent fallback to a dummy backend on
 /// real-model load failure — a null return is the only failure signal.
 ///
 /// # SAFETY: The caller must ensure `config.model_path` and
@@ -138,17 +137,21 @@ fn create_engine_impl(config: EngineConfig) -> *mut c_void {
 
     let tokenizer = match (cstr_to_str(config.tokenizer_path), config.use_dummy) {
         (None, true) => None,
-        (None, false) => {
-            eprintln!("[llm-ffi] create_engine: tokenizer_path is required unless use_dummy is set");
-            return std::ptr::null_mut();
-        }
-        (Some(path), _) => match LlmTokenizer::from_file(path) {
-            Ok(t) => Some(Arc::new(t)),
-            Err(e) => {
-                eprintln!("[llm-ffi] create_engine: failed to load tokenizer from {path:?}: {e:?}");
-                return std::ptr::null_mut();
+        (given, _) => {
+            // Null means none was given; anything else unreadable is a mistake.
+            let path = match given {
+                Some(p) => Ok(p.into()),
+                None if config.tokenizer_path.is_null() => llm_cli::models::resolve(model_path).and_then(|m| llm_cli::resolve_tokenizer_path(Path::new(&m))),
+                None => Err(anyhow::anyhow!("tokenizer_path is not valid UTF-8")),
+            };
+            match path.and_then(LlmTokenizer::from_file::<std::path::PathBuf>) {
+                Ok(t) => Some(Arc::new(t)),
+                Err(e) => {
+                    eprintln!("[llm-ffi] create_engine: no tokenizer: {e:#}");
+                    return std::ptr::null_mut();
+                }
             }
-        },
+        }
     };
 
     if config.use_dummy {
@@ -281,8 +284,8 @@ fn send_request_impl(engine: *mut c_void, request: ChatRequest) -> u64 {
         }
     };
 
-    if !(0.0..=f32::MAX).contains(&request.temperature) || !(0.0..=1.0).contains(&request.top_p) || request.max_tokens == 0 {
-        eprintln!("[llm-ffi] send_request: temperature must be at least 0, top_p from 0 to 1 and max_tokens at least 1");
+    if !(0.0..=f32::MAX).contains(&request.temperature) || !(request.top_p > 0.0 && request.top_p <= 1.0) || request.max_tokens == 0 {
+        eprintln!("[llm-ffi] send_request: temperature must be at least 0, top_p above 0 and at most 1, and max_tokens at least 1");
         return INVALID_SEQ_ID;
     }
 

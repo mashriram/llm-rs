@@ -109,8 +109,8 @@ async fn admit(state: &Arc<AppState>, usual: crate::models::Sampling, raw: serde
         // Decode on a blocking thread: large images/audio must not stall the
         // async runtime, and a corrupt file must fail THIS request only.
         let _turn = DECODERS.acquire().await;
-        let (m, meta) = (media.clone(), state.meta.clone());
-        match tokio::task::spawn_blocking(move || llm_core::media::inspect(&m, &meta)).await {
+        let (m, meta, room) = (media.clone(), state.meta.clone(), state.context_tokens());
+        match tokio::task::spawn_blocking(move || llm_core::media::inspect(&m, &meta, room)).await {
             Ok(Ok(t)) => media_tokens = t,
             Ok(Err(e)) => return Err(refuse(&format!("{e:#}"))),
             Err(e) => return Err(refuse(&format!("media decode task failed: {e}"))),
