@@ -69,6 +69,7 @@ fn every_family_answers_the_same_after_a_pause_and_when_guessed() -> Result<()> 
         models += 1;
         assert!(none == 0 && pauses > 0, "{name}: {none} and {pauses} pauses");
         let mut s = Scheduler::new(Box::new(reference::load(&dir)?), 64)?;
+        s.guess_always();
         let guessed = run(&mut s, &prompts).with_context(|| name.clone())?;
         let stats = s.guess_stats();
         println!("{name}: {} of {} guesses right, same {}", stats.1, stats.0, guessed == roomy);

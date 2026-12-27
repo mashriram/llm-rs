@@ -97,6 +97,7 @@ main{margin:0;border-radius:20px 20px 0 0;box-shadow:none}.page{padding:24px 18p
 <details id="load"><summary>More load settings</summary><div class="row"><label class="field grow" style="min-width:220px"><span class="soft">Tokenizer</span><input id="tokenizer" placeholder="Found next to the model"></label>
 <label class="field"><span class="soft">Context precision</span><select id="kv"><option value="">Automatic</option><option value="full">Full</option><option value="int8">8-bit, longer context</option><option value="int4">4-bit, longest context</option></select></label></div>
 <div class="row"><label class="field"><span class="soft">API port</span><input id="apiport" type="number" min="1024" max="65535" placeholder="Any free"></label><label class="field grow" style="min-width:220px"><span class="soft">API key</span><input id="apikey" type="password" autocomplete="off" placeholder="None"></label></div>
+<div class="row"><label class="check"><input type="checkbox" id="draft">Let a smaller model on this computer guess ahead when that is faster. Answers stay the same; it takes extra memory.</label></div>
 <div class="row"><label class="check"><input type="checkbox" id="shared">Let other computers on this network use the API. They need the key.</label></div></details>
 <pre id="serverlog" tabindex="0" aria-label="Output of the model server" hidden></pre>
 <h2>On this computer</h2><p id="nomodels" class="soft" hidden>No models yet. Search below and download one.</p><ul id="list"></ul>
@@ -141,8 +142,8 @@ function show(p){menu(false);page=p;for(const s of ["models","chat","tools","met
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>show(b.dataset.page));
 const words={stopped:"No model loaded",loading:"Loading",running:"Running",failed:"Could not run"};
 async function act(b,f){b.disabled=true;if($("findmsg").className==="bad")$("findmsg").textContent="";try{await f()}catch(e){$("findmsg").textContent=e.message;$("findmsg").className="bad"}finally{b.disabled=false;refresh()}}
-const loadFields=["device","context","tokenizer","kv","apiport","apikey","shared"];
-function loadModel(b,m){return act(b,()=>api("/api/load",{path:m.path,cpu:$("device").value==="cpu",context:+$("context").value||null,tokenizer:$("tokenizer").value||null,kv:$("kv").value||null,port:+$("apiport").value||null,key:$("apikey").value||null,shared:$("shared").checked}))}
+const loadFields=["device","context","tokenizer","kv","apiport","apikey","shared","draft"];
+function loadModel(b,m){return act(b,()=>api("/api/load",{path:m.path,cpu:$("device").value==="cpu",context:+$("context").value||null,tokenizer:$("tokenizer").value||null,kv:$("kv").value||null,port:+$("apiport").value||null,key:$("apikey").value||null,shared:$("shared").checked,draft:$("draft").checked}))}
 function iconButton(name,label,f){const b=el("button",{type:"button",title:label},icon(name));b.setAttribute("aria-label",label);b.onclick=()=>f(b);return b}
 $("newest").onclick=async e=>{const b=e.target,m=$("newmsg");b.disabled=true;m.className="soft";m.textContent="Asking GitHub";try{if(b.dataset.get){await api("/api/update",{});delete b.dataset.get;b.textContent="Check for updates";m.textContent="";refresh()}else{const v=await api("/api/update");m.textContent=v.newer?`Version ${v.latest} is out. This is ${v.current}.`:`${v.current} is the newest version.`;if(v.newer){b.dataset.get=1;b.textContent="Update"}}}catch(x){m.className="bad";m.textContent=x.message}b.disabled=false};
 $("device-info").ontoggle=async e=>{if(e.target.open&&!$("devicetext").textContent)$("devicetext").textContent=(await api("/api/device")).text}

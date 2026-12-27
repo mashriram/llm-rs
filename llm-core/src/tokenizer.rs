@@ -75,6 +75,16 @@ impl LlmTokenizer {
         self.tokenizer.get_vocab(false).into_iter().collect()
     }
 
+    /// By token id: whether it is the same text in `other`.
+    pub fn shared_with(&self, other: &Self) -> Vec<bool> {
+        let (ours, theirs) = (self.tokenizer.get_vocab(true), other.tokenizer.get_vocab(true));
+        let mut shared = vec![false; ours.values().max().map_or(0, |&m| m as usize + 1)];
+        for (text, id) in ours {
+            shared[id as usize] = theirs.get(&text) == Some(&id);
+        }
+        shared
+    }
+
     /// Text of each added token, and whether it is a special one.
     pub(crate) fn added(&self) -> std::collections::HashMap<u32, (String, bool)> {
         self.tokenizer.get_added_tokens_decoder().into_iter().map(|(id, t)| (id, (t.content, t.special))).collect()

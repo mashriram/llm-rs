@@ -5,7 +5,8 @@ use tracing::error;
 use llm_core::backend::LlmBackend;
 use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
-use crate::guess::{Guesser, StepTimes};
+use crate::draft::{Ask, Draft};
+use crate::guess::{likely_left, Drafter, Guesser, Source, StepTimes, Way};
 use crate::prefix_cache::{PrefixCache, Registered};
 
 /// Typed per-sequence outcome from a single scheduler step.
@@ -54,6 +55,8 @@ pub struct ActiveSequence {
     pub constraint: Option<Box<llm_core::constraint::Constraint>>,
     /// Whether guessing its next tokens pays off.
     pub guesser: Guesser,
+    /// The same for a small model's guesses.
+    pub drafter: Drafter,
 }
 
 impl ActiveSequence {
@@ -78,6 +81,15 @@ enum Placed {
     At { block_table: Vec<BlockId>, cached_tokens: usize, cache_chain: Option<CacheChain> },
     NoRoom,
     Refused(String),
+}
+
+/// Guesses for one step, one entry for each sequence in it.
+struct Guessed {
+    guesses: Vec<Vec<TokenId>>,
+    /// What repeated text would have given where it was not used.
+    unused: Vec<Vec<TokenId>>,
+    source: Source,
+    from_draft: Vec<bool>,
 }
 
 /// How far a sequence's full blocks have been offered to the prefix cache.
@@ -142,9 +154,13 @@ pub struct Scheduler {
     /// The most tokens to guess at once; 0 when the backend cannot take
     /// wrong ones back.
     most_guesses: usize,
+    /// A small model that writes ahead.
+    draft: Option<Draft>,
     step_times: StepTimes,
     guessed: u64,
     guessed_right: u64,
+    /// Steps by the [`Source`] of their guesses.
+    steps: [u64; 3],
     prompt_tokens_seen: u64,
     prompt_tokens_cached: u64,
 }
@@ -228,9 +244,11 @@ impl Scheduler {
         let most_guesses = if backend.supports_rewind() { guesses_wanted() } else { 0 };
         Ok(Self {
             most_guesses,
+            draft: None,
             step_times: StepTimes::default(),
             guessed: 0,
             guessed_right: 0,
+            steps: [0; 3],
             backend,
             block_allocator: BlockAllocator::new(block_pool_size),
             prefix_cache,
@@ -252,6 +270,30 @@ impl Scheduler {
     /// can take wrong ones back.
     pub fn set_guesses(&mut self, n: usize) {
         self.most_guesses = if self.backend.supports_rewind() { n.min(MOST_GUESSES) } else { 0 };
+    }
+
+    /// Steps without guesses, with guesses from repeats, and from a small model.
+    pub fn steps_by_source(&self) -> [u64; 3] {
+        self.steps
+    }
+
+    /// Lets a small model write ahead, whenever that is fastest.
+    pub fn set_draft(&mut self, draft: Draft) -> Result<()> {
+        anyhow::ensure!(self.backend.supports_rewind(), "this model keeps recurrent state, so it cannot check what a small model wrote ahead");
+        self.draft = Some(draft);
+        Ok(())
+    }
+
+    /// KV blocks of the small model in use, if there is one.
+    pub fn draft_blocks_used(&self) -> Option<usize> {
+        self.draft.as_ref().map(Draft::blocks_used)
+    }
+
+    /// Guesses whenever it can, also where that is slower. For tests: what they
+    /// check must not depend on how fast the machine is.
+    #[doc(hidden)]
+    pub fn guess_always(&mut self) {
+        self.step_times.ignored = true;
     }
 
     /// Tokens guessed so far, and how many of them the model said.
@@ -368,6 +410,7 @@ impl Scheduler {
                         adapters: req.adapters,
                         constraint: req.constraint,
                         guesser: Guesser::default(),
+                        drafter: Drafter::default(),
                     });
                 }
             }
@@ -407,24 +450,9 @@ impl Scheduler {
             parts.push((qi, seq.prefill_pos, take, seq.prefill_pos + take == seq.token_history.len()));
         }
 
-        // Guesses go after the last token, as far as the sequence's blocks reach.
-        let mut guesses: Vec<Vec<TokenId>> = parts
-            .iter()
-            .map(|&(qi, ..)| {
-                let seq = &mut self.running_queue[qi];
-                if seq.is_prefill || seq.constraint.is_some() {
-                    return Vec::new();
-                }
-                let room = (seq.block_table.len() * self.block_size).saturating_sub(seq.token_history.len());
-                let left = seq.max_new_tokens.saturating_sub(seq.tokens_generated + 1);
-                seq.guesser.guess(&seq.token_history, self.most_guesses.min(room).min(left)).to_vec()
-            })
-            .collect();
-        let extra: f64 = parts.iter().zip(&guesses).map(|(p, g)| self.running_queue[p.0].guesser.expected(g.len())).sum();
-        let mut unused = Vec::new();
-        if extra > 0.0 && !self.step_times.pays(parts.len(), extra) {
-            unused = std::mem::replace(&mut guesses, vec![Vec::new(); parts.len()]);
-        }
+        let started = std::time::Instant::now();
+        let Guessed { guesses, unused, source, from_draft } = self.guess(&parts);
+        let writing = started.elapsed();
 
         let mut curr_offset = 0;
         for (&(qi, start, len, _), guess) in parts.iter().zip(&guesses) {
@@ -483,7 +511,7 @@ impl Scheduler {
         // (that would apply those updates twice). Release rebuildable caches
         // (CUDA graphs, retired buffers) so later steps fit, and fail this
         // batch explicitly.
-        let started = std::time::Instant::now();
+        let forward = std::time::Instant::now();
         let mut batch_output = match self.backend.forward_pass(&batch_input) {
             Ok(o) => o,
             Err(e) => {
@@ -500,12 +528,14 @@ impl Scheduler {
         // steps also run an encoder, so they do not.
         let step_tokens = batch_input.token_ids.len();
         if step_tokens >= 256 && step_tokens >= 4 * batch_input.seq_ids.len() && !any_media {
-            let rate = step_tokens as f64 / started.elapsed().as_secs_f64().max(1e-6);
+            let rate = step_tokens as f64 / forward.elapsed().as_secs_f64().max(1e-6);
             self.prefill_rate = Some(self.prefill_rate.map_or(rate, |r| 0.7 * r + 0.3 * rate));
         }
 
-        if self.most_guesses > 0 && batch_input.is_prefill.iter().all(|p| !p) {
-            self.step_times.took(parts.len(), !batch_input.guesses.is_empty(), started.elapsed().as_secs_f64());
+        self.steps[source as usize] += 1;
+        if batch_input.is_prefill.iter().all(|p| !p) {
+            let guesses = batch_input.guesses.iter().sum();
+            self.step_times.took(parts.len(), guesses, (started.elapsed() - writing).as_secs_f64());
         }
 
         // 4. Post-process and update sequence states
@@ -616,9 +646,15 @@ impl Scheduler {
             };
             self.guessed += guess.len() as u64;
             self.guessed_right += right as u64;
-            seq.guesser.learn(guess.len(), right);
-            if let Some(first) = unused.get(i).and_then(|g| g.first()) {
-                seq.guesser.learn_unused(seq.token_history.last() == Some(first));
+            if from_draft[i] {
+                seq.drafter.learn(guess.len(), right);
+            } else {
+                seq.guesser.learn(guess.len(), right);
+                seq.drafter.idle();
+            }
+            // What repeats would have said is free to check.
+            if let Some(first) = unused[i].first() {
+                seq.guesser.learn_unused(seq.token_history.get(seq.token_history.len() - right - 1) == Some(first));
             }
             seq.kv_len += right;
             // Tokens could be drawn, so the KV before them is sound: offer its
@@ -638,6 +674,9 @@ impl Scheduler {
         }
 
         // 5. Clean up finished sequences and free their blocks
+        if let Some(d) = self.draft.as_mut().filter(|_| !finished_seqs.is_empty()) {
+            d.keep(|id| !finished_seqs.contains(&id))?;
+        }
         for seq_id in finished_seqs {
             if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
                 let seq = self.running_queue.remove(pos);
@@ -648,6 +687,100 @@ impl Scheduler {
         self.grow_running(&mut step_results)?;
 
         Ok(step_results)
+    }
+
+    /// Guesses what each sequence of `parts` says next, from the source that
+    /// is likely the fastest now.
+    fn guess(&mut self, parts: &[(usize, usize, usize, bool)]) -> Guessed {
+        let n = parts.len();
+        let mut g = Guessed { guesses: vec![Vec::new(); n], unused: vec![Vec::new(); n], source: Source::None, from_draft: vec![false; n] };
+        if self.most_guesses == 0 {
+            return g;
+        }
+        // The most tokens a small model may write for each sequence, and how
+        // many of the repeated ones are likely right.
+        let (mut most_ahead, mut from_repeats) = (vec![0; n], vec![0.0; n]);
+        for (i, &(qi, ..)) in parts.iter().enumerate() {
+            let seq = &mut self.running_queue[qi];
+            if seq.is_prefill || seq.constraint.is_some() {
+                continue;
+            }
+            // As far as the sequence's blocks reach.
+            let room = (seq.block_table.len() * self.block_size).saturating_sub(seq.token_history.len());
+            let left = seq.max_new_tokens.saturating_sub(seq.tokens_generated + 1);
+            let most = self.most_guesses.min(room).min(left);
+            g.unused[i] = seq.guesser.guess(&seq.token_history, most).to_vec();
+            from_repeats[i] = seq.guesser.expected(g.unused[i].len());
+            // A small model does not see images.
+            if self.draft.is_some() && seq.media.is_empty() {
+                most_ahead[i] = most;
+            }
+        }
+        let queue = &self.running_queue;
+        // How many tokens it writes for sequence `i` if it goes on for
+        // `rounds`: none where repeated text looks better.
+        let ahead = |i: usize, rounds: usize| {
+            let tokens = most_ahead[i].min(rounds);
+            let right = queue[parts[i].0].drafter.expected(tokens);
+            if right > from_repeats[i] { (tokens, right) } else { (0, from_repeats[i]) }
+        };
+        let mut ways = vec![Way {
+            source: Source::Repeats,
+            guesses: g.unused.iter().map(Vec::len).sum(),
+            rounds: 0,
+            right: from_repeats.iter().sum(),
+            reading: 0.0,
+        }];
+        let reading: Vec<f64> = parts.iter().map(|p| {
+            let s = &queue[p.0];
+            let left = likely_left(s.tokens_generated, s.max_new_tokens.saturating_sub(s.tokens_generated)).max(1);
+            self.draft.as_ref().map_or(0.0, |d| d.reading(s.seq_id, s.token_history.len(), self.prefill_rate)) / left as f64
+        }).collect();
+        for rounds in 1..=most_ahead.iter().copied().max().unwrap_or(0) {
+            let mut way = Way { source: Source::Draft, guesses: 0, rounds, right: 0.0, reading: 0.0 };
+            let mut asked = false;
+            for i in 0..n {
+                let (tokens, right) = ahead(i, rounds);
+                if tokens > 0 {
+                    asked = true;
+                    // A step says this many of the tokens that are left.
+                    way.reading += reading[i] * (1.0 + right);
+                }
+                way.guesses += if tokens > 0 { tokens } else { g.unused[i].len() };
+                way.right += right;
+            }
+            if asked {
+                ways.push(way);
+            }
+        }
+        let Some(way) = self.step_times.best(n, &ways) else { return g };
+        g.source = way.source;
+        if let (Source::Draft, Some(d)) = (way.source, self.draft.as_mut()) {
+            let asks: Vec<Ask<'_>> = parts.iter().enumerate()
+                .map(|(i, p)| Ask { seq_id: queue[p.0].seq_id, said: &queue[p.0].token_history, tokens: ahead(i, way.rounds).0 })
+                .collect();
+            let started = std::time::Instant::now();
+            match d.keep(|id| queue.iter().any(|s| s.seq_id == id)).and_then(|()| d.write_ahead(&asks)) {
+                Ok((written, steady)) => {
+                    if steady {
+                        let rounds = written.iter().map(Vec::len).max().unwrap_or(0);
+                        self.step_times.wrote(n, rounds, started.elapsed().as_secs_f64());
+                    }
+                    for (i, w) in written.into_iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+                        (g.guesses[i], g.from_draft[i]) = (w, true);
+                    }
+                }
+                Err(e) => {
+                    // Only speed is lost; its memory is free again.
+                    error!("the small model that writes ahead failed and is not used any more: {e:#}");
+                    self.draft = None;
+                }
+            }
+        }
+        for i in (0..n).filter(|&i| !g.from_draft[i]) {
+            g.guesses[i] = std::mem::take(&mut g.unused[i]);
+        }
+        g
     }
 
     /// Finds KV blocks for `tokens`, of which the leading ones may be cached,
@@ -787,6 +920,9 @@ impl Scheduler {
     pub fn cancel_sequence(&mut self, seq_id: SeqId) {
         self.waiting_queue.retain(|r| r.seq_id != seq_id);
         self.paused.retain(|s| s.seq_id != seq_id);
+        if let Some(d) = self.draft.as_mut() {
+            let _ = d.keep(|id| id != seq_id);
+        }
         if let Some(pos) = self.running_queue.iter().position(|s| s.seq_id == seq_id) {
             let seq = self.running_queue.remove(pos);
             let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
@@ -801,6 +937,9 @@ impl Scheduler {
 
     /// Abort all currently running sequences, freeing their allocated blocks.
     pub fn abort_all_running(&mut self) {
+        if let Some(d) = self.draft.as_mut() {
+            let _ = d.keep(|_| false);
+        }
         for seq in std::mem::take(&mut self.running_queue) {
             let _ = release_blocks(&mut self.block_allocator, self.backend.as_ref(), &seq.block_table);
             // Same cleanup as the normal per-sequence-completion path (above):

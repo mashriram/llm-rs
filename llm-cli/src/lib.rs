@@ -7,6 +7,7 @@ pub mod dashboard;
 mod generation;
 mod loading;
 mod media;
+pub mod draft;
 pub mod models;
 mod prompt;
 mod server;

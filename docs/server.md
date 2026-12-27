@@ -108,7 +108,7 @@ raise `--context`. An answer ends early only when it alone fills the whole conte
 Answers often repeat their prompt or themselves: edited code, quotes, tables,
 tool calls. The engine guesses the next tokens from such repeats and lets the
 model check several in one step (speculative decoding by prompt lookup). A
-guess counts only if the model says the same token, so no second model is needed.
+guess counts only if the model says the same token.
 
 - Printing a changed file again was 1.7 to 2.3 times as fast in our tests;
   text without repeats stays about as fast as before. The engine measures both
@@ -119,6 +119,24 @@ guess counts only if the model says the same token, so no second model is needed
   a wrong guess back, and for answers in a fixed form.
 - `--guess-tokens 0` turns it off. `/metrics` has `llm_guessed_tokens_total` and
   `llm_guessed_tokens_right_total`.
+
+### With a small model that writes ahead
+
+`--draft auto` also lets a much smaller model write the next tokens, which the large
+one then checks in one step. This can help where nothing repeats. Off by default.
+
+- `auto` looks among the models on this computer for one at most a third of the size
+  with nearly the same tokens, and says in the log which it took. It downloads nothing:
+  `llm pull` a small model of the same family first. `--draft MODEL` names one.
+- For each step the engine uses what it measured to be fastest at that moment: no
+  guesses, repeated text, or the small model. `/metrics` counts them as
+  `llm_steps_total{guesses="none|repeats|draft"}`.
+- It helps most where the large model is slow compared with the small one. On our
+  GPU an unquantized 1.5B model with a 0.5B one wrote ordinary text 1.2 to 1.4 times
+  as fast; a 4-bit 4B model with a 0.6B one gained nothing on such text.
+- The small model takes memory of its own, and both reserve their whole context when
+  they load. `auto` goes without one that does not fit; use `--context` to need less.
+- Also with `llm run`, and in the page under *More load settings*.
 
 ## Watch it
 
