@@ -1,21 +1,26 @@
 Runs language models on this computer: command line, OpenAI-compatible server, and a local web page (`llm ui`) to download a model, load it, chat and watch it. Chats stay in an SQLite file on your machine.
 
-## New in v2026.12.27
+## New in v2026.12.28
 
-**GPUs**
-- AMD, Intel and other GPUs work in the Linux and Windows downloads, through Vulkan and their normal driver. Common text models run whole on the GPU. On chips that share the computer's memory, other models use the processor, and a message says so.
-- Tested on a Radeon 780M (Qwen3-4B Q4_K_M reads 118 tokens/s and writes 14.9, against 64 and 9.7 on its processor), on a phone's Adreno 735 and on NVIDIA. Not yet tested on an Intel GPU or a separate Radeon card: please [report](https://github.com/mashriram/llm-rs/issues) how it goes. If the GPU is slower than the processor, use `--cpu`.
-- Known issue: once in testing, the Radeon answered two long prompts with nonsense. We could not make it happen again in 97 further runs and have not found the cause. If you see it, use `--cpu` and please report it.
-- Weights larger than a GPU can bind at once are split, so phones and small GPUs run the whole model.
+**Faster answers**
+- Where an answer repeats its prompt or itself (edited code, quotes, tables), the engine guesses the repeat and checks several tokens in one step. Printing a changed file again was 1.7 to 2.3 times as fast. On by default; `--guess-tokens 0` turns it off. Under steady load with many requests, other text can be up to 2% slower.
+- `--draft auto` also lets a much smaller model on your computer write ahead, and uses whichever way it measures to be fastest. Off by default, also in the page under More load settings. It helps when the large model is slow compared with the small one: an unquantized 1.5B model wrote ordinary text 1.2 to 1.4 times as fast, a 4-bit 4B model gained nothing on it.
+- Neither changes what a model may say, but tokens checked together are rounded a little differently, so between two about equally likely words the other one can win. Not yet tried on a Radeon or a Mac.
 
-**Models**
-- Many more model families run: a model without a hand-written definition is traced from its own code. Of the 158 text model families in the transformers library, 142 give matching results on the processor and with CUDA. This needs a Hugging Face model folder; GGUF files of such families are still refused.
-- Wrong answers fixed for some of these traced models: tokens could take each other's positions.
+**Answers in a fixed form**
+- Ask for JSON that fits a schema, a regular expression, one of several choices, or a GBNF grammar, with the same fields as OpenAI, vLLM or llama.cpp, or with `llm run --json-schema`. Not together with `tools` yet, and not tested on a Mac. Many such requests at once run at about a third of the usual speed.
 
-**Program and page**
-- `llm update` gets the newest release, also from the page under Models. Versions up to 2026.12.26 do not have it: run the install script once more.
-- Several chats can answer at the same time, and you can switch between them while they write.
-- "Not saved" no longer appears after deleting the newest chat.
+**Reliability**
+- When the context memory is full, the newest request waits and then goes on. Before, answers were cut short.
+- Damaged model files, oversized pictures and runaway tool programs are stopped with an error. If the page asks for its key, open the address `llm ui` prints again.
+- After a crash of the engine, new requests are refused at once.
+
+**For programs**
+- The C interface takes every request option, answer rules and adapters, and says why a call failed. Programs built against the earlier one keep working.
+- Files now have a signed record that GitHub built them from this repository: `gh attestation verify FILE --repo mashriram/llm-rs`.
+
+**Still open from earlier**
+- Once in testing, a Radeon answered two long prompts with nonsense. We could not make it happen again and have not found the cause. If you see it, use `--cpu` and please [report it](https://github.com/mashriram/llm-rs/issues). An Intel GPU and a separate Radeon card are still untested.
 
 ## Install
 
@@ -49,7 +54,7 @@ Linux files also exist for ARM (`aarch64`). Then run `llm ui` and open the addre
 
 ## Good to know
 
-- The packages are not signed. Windows SmartScreen and macOS Gatekeeper ask before opening them; `SHA256SUMS` lists the checksums.
+- The packages carry no paid Apple or Microsoft certificate. Windows SmartScreen and macOS Gatekeeper ask before opening them; `SHA256SUMS` lists the checksums.
 - Each package was installed and ran a small model on its system before this release was published. That test uses the CPU and, on Linux, a software Vulkan driver, as the build machines have no GPU.
 - `llm pull` saves to your user data folder unless there is a `models` folder where you run it.
 - With `--api-key`, `/metrics` and the dashboard need the key too. Prometheus sends it as a bearer token. Prefer the variable `LLM_API_KEY`: a key on the command line is visible to other users of the machine.
