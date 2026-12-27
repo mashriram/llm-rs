@@ -19,6 +19,15 @@ struct Gated {
     broken: Arc<AtomicBool>,
 }
 
+impl Drop for Gated {
+    /// Freeing a device takes a while: what callers see meanwhile has to be right.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 impl LlmBackend for Gated {
     fn load_weights(&mut self, _: &std::path::Path) -> Result<ModelMeta> {
         bail!("not needed")
@@ -184,5 +193,17 @@ fn names_stand_for_one_thing() -> Result<()> {
     assert!(engine.define_blend("base", &parts).is_err());
     engine.define_blend("b", &parts)?;
     assert!(engine.reserve_name("b").is_err());
+    Ok(())
+}
+
+/// Whoever hears that an answer broke off can rely on it that new requests are
+/// refused.
+#[test]
+fn a_crashed_engine_is_marked_stopped_before_anyone_hears_of_it() -> Result<()> {
+    let (engine, ..) = engine();
+    let mut answer = engine.add_request_stream(request(1, PANIC, 4))?;
+    while answer.blocking_recv().is_some() {}
+    assert!(!engine.is_alive());
+    assert!(engine.add_request_stream(request(2, 1, 4)).is_err(), "accepted by an engine that has stopped");
     Ok(())
 }

@@ -563,6 +563,9 @@ impl ServingEngine {
         let mut direct_senders: HashMap<SeqId, tokio_mpsc::UnboundedSender<TokenEvent>> = HashMap::new();
         // When each request arrived, until its first token.
         let mut arrived: HashMap<SeqId, std::time::Instant> = HashMap::new();
+        // After the senders, so dropped before them: when this thread panics,
+        // the engine counts as stopped before any caller sees its answer end.
+        let _alive = Alive(Arc::clone(&metrics));
         let read_memory = |s: &Scheduler| {
             if let Ok(mut m) = metrics.device_memory.lock() {
                 *m = s.device_memory();
