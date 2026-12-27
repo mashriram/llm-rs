@@ -52,15 +52,20 @@ fn apply_act(t: &Tensor, act: HiddenAct) -> Result<Tensor> {
     }
 }
 
-/// Pure-device Top-K routing: given softmax probabilities `probs` of shape `[T, E]` (F32),
-/// returns `(topk_ids: [T, K] u32, topk_weights: [T, K] f32)` entirely on-device with zero
-/// CPU synchronization.
 /// `[1, E]` u32 `0..E` on `dev`, built once per (E, device): the routing
 /// step runs inside captured CUDA graphs, where a per-call host upload is not
-/// allowed.
+/// allowed. By the handle, not the GPU: every loaded model has a handle of its
+/// own, and tensors of two of them cannot be used together.
 fn expert_range(e: usize, dev: &Device) -> Result<Tensor> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, String), Tensor>>> = std::sync::OnceLock::new();
-    let key = (e, format!("{:?}", dev.location()));
+    let handle = match dev {
+        #[cfg(feature = "cuda")]
+        Device::Cuda(d) => format!("{:?}", d.id()),
+        #[cfg(feature = "metal")]
+        Device::Metal(d) => format!("{:?}", d.id()),
+        _ => format!("{:?}", dev.location()),
+    };
+    let key = (e, handle);
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
@@ -73,6 +78,9 @@ fn expert_range(e: usize, dev: &Device) -> Result<Tensor> {
     Ok(t)
 }
 
+/// Pure-device Top-K routing: given softmax probabilities `probs` of shape `[T, E]` (F32),
+/// returns `(topk_ids: [T, K] u32, topk_weights: [T, K] f32)` entirely on-device with zero
+/// CPU synchronization.
 pub fn device_topk_indices_and_weights(
     probs: &Tensor,
     k: usize,
@@ -813,14 +821,18 @@ mod tests {
         v[e + 150] = 9.0; // a tie: index 3 comes first
         #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
+        // Twice, as when two models are loaded.
         #[cfg(feature = "cuda")]
-        devices.extend(Device::new_cuda(0).ok());
+        devices.extend((0..2).filter_map(|_| Device::new_cuda(0).ok()));
+        #[cfg(feature = "metal")]
+        devices.extend((0..2).filter_map(|_| Device::new_metal(0).ok()));
         for norm in [false, true] {
             let host = route_on_host(&v, e, k, norm);
             for dev in &devices {
                 let x = Tensor::from_slice(&v, (1, t, e), dev)?;
                 let (ids, w, _) = route(&x, t, k, norm, |x| Ok(x.clone()))?;
                 let (ids, w) = (ids.to_vec2::<u32>()?, w.to_vec2::<f32>()?);
+                device_topk_indices_and_weights(&candle_nn::ops::softmax(&x.squeeze(0)?, 1)?, k, norm)?;
                 for (row, (ids, w)) in host.iter().zip(ids.iter().zip(&w)) {
                     assert_eq!(&row.iter().map(|p| p.0).collect::<Vec<_>>(), ids, "{dev:?}");
                     assert!(row.iter().zip(w).all(|(p, w)| (p.1 - w).abs() < 1e-5), "{dev:?}: {row:?} vs {w:?}");

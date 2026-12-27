@@ -64,7 +64,7 @@ class Server:
 def same(name, got, want):
     """Tokens checked together are rounded a little differently from one at a
     time, so a close call may go the other way; most of a text has none."""
-    n = len(os.path.commonprefix([got, want]))
+    n = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
     print(f"  {name}: {'same' if got == want else f'the same for {n} of {len(want)} characters'}")
     return n >= min(len(want), 40)
 
