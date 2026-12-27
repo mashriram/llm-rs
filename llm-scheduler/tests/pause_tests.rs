@@ -171,6 +171,7 @@ fn guesses_never_change_an_answer() -> Result<()> {
             let with = |guesses| -> Result<_> {
                 let mut s = Scheduler::new(Box::new(Remembers { reuse, repeats: true, state: Default::default() }), blocks)?;
                 s.set_guesses(guesses);
+                s.guess_always();
                 let got = run(&mut s, &requests)?;
                 Ok((got, s.guess_stats(), s.paused_tasks().1))
             };
@@ -199,6 +200,7 @@ fn a_small_model_never_changes_an_answer() -> Result<()> {
         let mut s = Scheduler::new(remembers(true), blocks)?;
         // It knows all tokens but one.
         let shared = (0..1200).map(|t| t != 203).collect();
+        s.guess_always();
         s.set_draft(Draft::new(remembers(twin), shared, draft_blocks, 100)?)?;
         assert_eq!(run(&mut s, &requests)?, want, "{twin} {draft_blocks} {blocks}");
         assert!(s.steps_by_source()[2] > 0, "{:?}", s.steps_by_source());

@@ -289,6 +289,13 @@ impl Scheduler {
         self.draft.as_ref().map(Draft::blocks_used)
     }
 
+    /// Guesses whenever it can, also where that is slower. For tests: what they
+    /// check must not depend on how fast the machine is.
+    #[doc(hidden)]
+    pub fn guess_always(&mut self) {
+        self.step_times.ignored = true;
+    }
+
     /// Tokens guessed so far, and how many of them the model said.
     pub fn guess_stats(&self) -> (u64, u64) {
         (self.guessed, self.guessed_right)

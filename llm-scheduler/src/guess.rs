@@ -210,12 +210,16 @@ impl Latest {
 
 /// How long the parts of a step take, by the size of the batch.
 #[derive(Debug, Default)]
-pub struct StepTimes(HashMap<u32, Times>);
+pub struct StepTimes {
+    by_size: HashMap<u32, Times>,
+    /// Guess whenever possible: tests that must not depend on how fast a machine is.
+    pub ignored: bool,
+}
 
 impl StepTimes {
     /// `sequences` rounded to a power of two.
     fn of(&mut self, sequences: usize) -> &mut Times {
-        self.0.entry(sequences.max(1).ilog2()).or_default()
+        self.by_size.entry(sequences.max(1).ilog2()).or_default()
     }
 
     fn length(sequences: usize, guesses: usize) -> usize {
@@ -225,7 +229,6 @@ impl StepTimes {
     /// The model took `seconds` for `sequences` that only decode, with so many
     /// guesses in all.
     pub fn took(&mut self, sequences: usize, guesses: usize, seconds: f64) {
-        eprintln!("T check {guesses} {:.1}", seconds*1e3);
         let t = self.of(sequences);
         if guesses == 0 {
             t.plain.add(seconds);
@@ -238,7 +241,6 @@ impl StepTimes {
 
     /// The small model took `seconds` to write `rounds` tokens for each sequence.
     pub fn wrote(&mut self, sequences: usize, rounds: usize, seconds: f64) {
-        eprintln!("T write {rounds} {:.1}", seconds*1e3);
         if rounds > 0 {
             self.of(sequences).round.add(seconds / rounds as f64);
         }
@@ -247,6 +249,9 @@ impl StepTimes {
     /// The way that likely gives most tokens per second; `None` unless it is
     /// clearly faster than a step without guesses.
     pub fn best(&mut self, sequences: usize, ways: &[Way]) -> Option<Way> {
+        if self.ignored {
+            return ways.iter().copied().filter(|w| w.guesses > 0).max_by(|a, b| a.right.total_cmp(&b.right));
+        }
         let times = self.of(sequences);
         // Everything is compared with this, so it has to be known well and to
         // stay so.
