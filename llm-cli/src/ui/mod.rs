@@ -264,6 +264,9 @@ struct Load {
     tokenizer: Option<String>,
     /// How exactly the context is kept: `--kv-cache`.
     kv: Option<String>,
+    /// Look for a small model that writes ahead: `--draft auto`.
+    #[serde(default)]
+    draft: bool,
     /// Always the same port, for other programs. Else any that is free.
     port: Option<u16>,
     #[serde(default)]
@@ -316,6 +319,9 @@ async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
     }
     if let Some(kv) = given(&req.kv) {
         args.push(format!("--kv-cache={kv}").into());
+    }
+    if req.draft {
+        args.push("--draft=auto".into());
     }
     if req.cpu {
         args.push("--cpu".into());

@@ -242,6 +242,11 @@ fn metrics_text(state: &AppState) -> String {
          # HELP llm_guessed_tokens_right_total Guessed tokens that the model said\n\
          # TYPE llm_guessed_tokens_right_total counter\n\
          llm_guessed_tokens_right_total {}\n\
+         # HELP llm_steps_total Steps by where their guesses came from\n\
+         # TYPE llm_steps_total counter\n\
+         llm_steps_total{{guesses=\"none\"}} {}\n\
+         llm_steps_total{{guesses=\"repeats\"}} {}\n\
+         llm_steps_total{{guesses=\"draft\"}} {}\n\
          # HELP llm_prefix_cache_blocks KV blocks held by the prefix cache (reclaimable)\n\
          # TYPE llm_prefix_cache_blocks gauge\n\
          llm_prefix_cache_blocks {}\n",
@@ -259,6 +264,9 @@ fn metrics_text(state: &AppState) -> String {
         m.total_pauses,
         m.guessed,
         m.guessed_right,
+        m.steps_by_source[0],
+        m.steps_by_source[1],
+        m.steps_by_source[2],
         m.prefix_cache_blocks,
     );
     let mut one = |name: &str, kind: &str, help: &str, value: String| {

@@ -12,6 +12,7 @@ use llm_core::backend::LlmBackend;
 use llm_core::constraint::Grammars;
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::{InferRequest, TokenId, SeqId};
+use crate::draft::Draft;
 use crate::scheduler::{Scheduler, StepOutcome};
 
 /// Commands the engine thread has not picked up yet.
@@ -59,6 +60,8 @@ pub struct EngineMetricsSnapshot {
     /// Tokens guessed ahead, and how many of them the model said.
     pub guessed: u64,
     pub guessed_right: u64,
+    /// See [`Scheduler::steps_by_source`].
+    pub steps_by_source: [u64; 3],
     pub kv_blocks_used: usize,
     pub kv_blocks_capacity: usize,
     pub total_requests: u64,
@@ -93,6 +96,7 @@ struct EngineMetrics {
     total_pauses: AtomicU64,
     guessed: AtomicU64,
     guessed_right: AtomicU64,
+    steps_by_source: [AtomicU64; 3],
     kv_blocks_used: AtomicUsize,
     kv_blocks_capacity: AtomicUsize,
     total_requests: AtomicU64,
@@ -234,6 +238,11 @@ impl Drop for ServingEngine {
 
 impl ServingEngine {
     pub fn new(backend: Box<dyn LlmBackend>, block_pool_size: usize) -> Self {
+        Self::with_draft(backend, block_pool_size, None)
+    }
+
+    /// With a small model that writes ahead (see [`crate::draft`]).
+    pub fn with_draft(backend: Box<dyn LlmBackend>, block_pool_size: usize, draft: Option<Draft>) -> Self {
         let (request_tx, request_rx) = mpsc::sync_channel(MAX_PENDING_COMMANDS);
         let (event_tx, _) = broadcast::channel(32768);
         let metrics = Arc::new(EngineMetrics::default());
@@ -250,6 +259,7 @@ impl ServingEngine {
                 let _alive = Alive(Arc::clone(&metrics_clone));
                 if let Err(e) = Self::run_engine_loop(
                     backend,
+                    draft,
                     block_pool_size,
                     request_rx,
                     event_tx,
@@ -532,6 +542,7 @@ impl ServingEngine {
             total_pauses: self.metrics.total_pauses.load(Ordering::Relaxed),
             guessed: self.metrics.guessed.load(Ordering::Relaxed),
             guessed_right: self.metrics.guessed_right.load(Ordering::Relaxed),
+            steps_by_source: std::array::from_fn(|i| self.metrics.steps_by_source[i].load(Ordering::Relaxed)),
             kv_blocks_used: self.metrics.kv_blocks_used.load(Ordering::Relaxed),
             kv_blocks_capacity: self.metrics.kv_blocks_capacity.load(Ordering::Relaxed),
             total_requests: self.metrics.total_requests.load(Ordering::Relaxed),
@@ -554,12 +565,16 @@ impl ServingEngine {
 
     fn run_engine_loop(
         backend: Box<dyn LlmBackend>,
+        draft: Option<Draft>,
         block_pool_size: usize,
         request_rx: Receiver<EngineCommand>,
         event_tx: broadcast::Sender<TokenEvent>,
         metrics: Arc<EngineMetrics>,
     ) -> Result<()> {
         let mut scheduler = Scheduler::new(backend, block_pool_size)?;
+        if let Some(d) = draft {
+            scheduler.set_draft(d)?;
+        }
         let mut direct_senders: HashMap<SeqId, tokio_mpsc::UnboundedSender<TokenEvent>> = HashMap::new();
         // When each request arrived, until its first token.
         let mut arrived: HashMap<SeqId, std::time::Instant> = HashMap::new();
@@ -701,6 +716,9 @@ impl ServingEngine {
             let (guessed, right) = scheduler.guess_stats();
             metrics.guessed.store(guessed, Ordering::Relaxed);
             metrics.guessed_right.store(right, Ordering::Relaxed);
+            for (m, n) in metrics.steps_by_source.iter().zip(scheduler.steps_by_source()) {
+                m.store(n, Ordering::Relaxed);
+            }
             // Others add to this one at the same time: take off those that left.
             let left = already_waiting + accepted - scheduler.waiting_tasks();
             metrics.waiting_requests.fetch_sub(left, Ordering::Relaxed);

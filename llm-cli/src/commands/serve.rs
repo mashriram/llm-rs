@@ -41,6 +41,12 @@ pub struct ServeArgs {
     #[arg(long, conflicts_with = "block_pool_size")]
     pub context: Option<usize>,
 
+    /// Small model that writes ahead, for faster answers: a name or path, or
+    /// `auto` to look for one on this computer. Takes extra memory, and is
+    /// used only while it is measured to be the fastest way
+    #[arg(long, value_name = "auto|off|MODEL", default_value = "off")]
+    pub draft: String,
+
     /// Most tokens to guess ahead from repeated text and check in one step; 0
     /// turns guessing off. Used only while it is faster
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=16))]
@@ -282,7 +288,13 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         Some(tokens) => tokens.div_ceil(backend.kv_cache_config().block_size.max(1)),
         None => args.block_pool_size,
     };
-    let engine = Arc::new(ServingEngine::new(backend, blocks));
+    let (tokenizer, tokenizer_path) = tokenizer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the tokenizer loader stopped unexpectedly"))??;
+    info!("Tokenizer loaded successfully from {}.", tokenizer_path.display());
+    let draft = llm_cli::draft::load(&args.draft, path, &tokenizer, backend.supports_rewind(), blocks, gpu_id)?;
+    let tokenizer = Arc::new(tokenizer);
+    let engine = Arc::new(ServingEngine::with_draft(backend, blocks, draft));
     engine.set_max_waiting(args.max_waiting);
     let model_name = path.file_name()
         .and_then(|n| n.to_str())
@@ -310,12 +322,6 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
         tokio::task::spawn_blocking(move || eng.define_blend(&name, &parts)).await?.map_err(|e| anyhow::anyhow!("--blend {spec}: {e:#}"))?;
         info!("Blend {spec} is ready");
     }
-
-    let (tokenizer, tokenizer_path) = tokenizer
-        .join()
-        .map_err(|_| anyhow::anyhow!("the tokenizer loader stopped unexpectedly"))??;
-    let tokenizer = Arc::new(tokenizer);
-    info!("Tokenizer loaded successfully from {}.", tokenizer_path.display());
 
     let engine_for_shutdown = Arc::clone(&engine);
     let state = Arc::new(AppState {

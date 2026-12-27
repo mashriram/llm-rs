@@ -108,7 +108,7 @@ raise `--context`. An answer ends early only when it alone fills the whole conte
 Answers often repeat their prompt or themselves: edited code, quotes, tables,
 tool calls. The engine guesses the next tokens from such repeats and lets the
 model check several in one step (speculative decoding by prompt lookup). A
-guess counts only if the model says the same token, so no second model is needed.
+guess counts only if the model says the same token.
 
 - Printing a changed file again was 1.7 to 2.3 times as fast in our tests;
   text without repeats stays about as fast as before. The engine measures both
@@ -119,6 +119,20 @@ guess counts only if the model says the same token, so no second model is needed
   a wrong guess back, and for answers in a fixed form.
 - `--guess-tokens 0` turns it off. `/metrics` has `llm_guessed_tokens_total` and
   `llm_guessed_tokens_right_total`.
+
+### With a small model that writes ahead
+
+`--draft auto` also lets a much smaller model write the next tokens, which the large
+one then checks in one step. This can help where nothing repeats. Off by default.
+
+- `auto` looks among the models on this computer for one at most a third of the size
+  with nearly the same tokens, and says in the log which it took. It downloads nothing:
+  `llm pull` a small model of the same family first. `--draft MODEL` names one.
+- For each step the engine uses what it measured to be fastest at that moment: no
+  guesses, repeated text, or the small model. `/metrics` counts them as
+  `llm_steps_total{guesses="none|repeats|draft"}`.
+- The small model and its context take memory of their own.
+- Also with `llm run`, and in the page under *More load settings*.
 
 ## Watch it
 

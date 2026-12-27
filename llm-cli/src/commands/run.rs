@@ -64,6 +64,12 @@ pub struct RunArgs {
     #[arg(long = "adapter", value_name = "ADAPTER[=WEIGHT]")]
     pub adapters: Vec<String>,
 
+    /// Small model that writes ahead, for faster answers: a name or path, or
+    /// `auto` to look for one on this computer. Takes extra memory, and is
+    /// used only while it is measured to be the fastest way
+    #[arg(long, value_name = "auto|off|MODEL", default_value = "off")]
+    pub draft: String,
+
     /// Answer with JSON that fits this schema (the schema itself or its file).
     #[arg(long, value_name = "JSON|FILE", conflicts_with = "grammar_file")]
     pub json_schema: Option<String>,
@@ -128,7 +134,8 @@ pub async fn execute(mut args: RunArgs) -> anyhow::Result<()> {
     let media_tokens = llm_core::media::inspect(&media, &meta, if meta.max_seq_len == 0 { usize::MAX } else { meta.max_seq_len })?;
 
     let eos_token_ids = resolve_eos_token_ids(backend.as_ref(), &tokenizer);
-    let engine = Arc::new(ServingEngine::new(backend, 1024));
+    let draft = llm_cli::draft::load(&args.draft, std::path::Path::new(&args.model_path), &tokenizer, backend.supports_rewind(), 1024, 0)?;
+    let engine = Arc::new(ServingEngine::with_draft(backend, 1024, draft));
     let adapters = llm_cli::models::load_adapters(&engine, &args.adapters).await?;
 
     let markers = |marker: &str, n: usize| format!("{marker}\n").repeat(n);

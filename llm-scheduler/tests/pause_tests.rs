@@ -9,6 +9,7 @@ use llm_core::backend::LlmBackend;
 use llm_core::constraint::{Grammars, Rule};
 use llm_core::tokenizer::LlmTokenizer;
 use llm_core::types::*;
+use llm_scheduler::draft::Draft;
 use llm_scheduler::scheduler::{Scheduler, StepOutcome};
 
 const BLOCK: usize = 4;
@@ -182,6 +183,26 @@ fn guesses_never_change_an_answer() -> Result<()> {
                 assert!(blocks > 31 || pauses > 0, "no pauses");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_small_model_never_changes_an_answer() -> Result<()> {
+    let requests: Vec<_> = (0..6u32).map(|i| request(i.into(), (0..3 + 4 * i).collect(), 60 + 7 * i as usize)).collect();
+    let remembers = |repeats| Box::new(Remembers { reuse: true, repeats, state: Default::default() });
+    // One that is always right, one that never is, with room for all and for few.
+    for (twin, draft_blocks, blocks) in [(true, 500, 500), (true, 40, 31), (false, 500, 60)] {
+        let mut plain = Scheduler::new(remembers(true), blocks)?;
+        plain.set_guesses(0);
+        let want = run(&mut plain, &requests)?;
+        let mut s = Scheduler::new(remembers(true), blocks)?;
+        // It knows all tokens but one.
+        let shared = (0..1200).map(|t| t != 203).collect();
+        s.set_draft(Draft::new(remembers(twin), shared, draft_blocks, 100)?)?;
+        assert_eq!(run(&mut s, &requests)?, want, "{twin} {draft_blocks} {blocks}");
+        assert!(s.steps_by_source()[2] > 0, "{:?}", s.steps_by_source());
+        assert_eq!(s.draft_blocks_used(), Some(0), "blocks of the small model were lost");
     }
     Ok(())
 }
