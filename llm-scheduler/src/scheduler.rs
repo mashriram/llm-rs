@@ -6,7 +6,7 @@ use llm_core::backend::LlmBackend;
 use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
 use crate::draft::{Ask, Draft};
-use crate::guess::{Drafter, Guesser, Source, StepTimes, Way};
+use crate::guess::{likely_left, Drafter, Guesser, Source, StepTimes, Way};
 use crate::prefix_cache::{PrefixCache, Registered};
 
 /// Typed per-sequence outcome from a single scheduler step.
@@ -722,13 +722,23 @@ impl Scheduler {
             guesses: g.unused.iter().map(Vec::len).sum(),
             rounds: 0,
             right: from_repeats.iter().sum(),
+            reading: 0.0,
         }];
+        let reading: Vec<f64> = parts.iter().map(|p| {
+            let s = &queue[p.0];
+            let left = likely_left(s.tokens_generated, s.max_new_tokens.saturating_sub(s.tokens_generated)).max(1);
+            self.draft.as_ref().map_or(0.0, |d| d.reading(s.seq_id, s.token_history.len(), self.prefill_rate)) / left as f64
+        }).collect();
         for rounds in 1..=most_ahead.iter().copied().max().unwrap_or(0) {
-            let mut way = Way { source: Source::Draft, guesses: 0, rounds, right: 0.0 };
+            let mut way = Way { source: Source::Draft, guesses: 0, rounds, right: 0.0, reading: 0.0 };
             let mut asked = false;
             for i in 0..n {
                 let (tokens, right) = ahead(i, rounds);
-                asked |= tokens > 0;
+                if tokens > 0 {
+                    asked = true;
+                    // A step says this many of the tokens that are left.
+                    way.reading += reading[i] * (1.0 + right);
+                }
                 way.guesses += if tokens > 0 { tokens } else { g.unused[i].len() };
                 way.right += right;
             }

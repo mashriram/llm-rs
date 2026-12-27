@@ -254,6 +254,10 @@ pub async fn execute(mut args: ServeArgs) -> anyhow::Result<()> {
     }
     if let Some(tokens) = args.context {
         std::env::set_var("LLM_KV_TARGET_TOKENS", tokens.to_string());
+    } else if args.draft != "off" && std::env::var_os("LLM_KV_TARGET_TOKENS").is_none() {
+        // Two models share the memory: each takes all it will need now, so a
+        // small one that does not fit is refused here, not in a request.
+        std::env::set_var("LLM_KV_TARGET_TOKENS", (args.block_pool_size * llm_core::backends::PAGED_BLOCK_SIZE).to_string());
     }
     info!("Loading weights from {} (gpu_id={})...", args.model_path, gpu_id);
     let loaded = load_candle_backend_on_device_tp(

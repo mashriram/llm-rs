@@ -30,6 +30,12 @@ const LONGEST_REST: usize = 64;
 /// Steps with guesses after which one without is timed again.
 const PLAIN_AGAIN: usize = 50;
 
+/// How many more tokens an answer of `said` tokens will likely have: about as
+/// many again, as nobody knows, but at most the `left` that it may.
+pub fn likely_left(said: usize, left: usize) -> usize {
+    said.max(64).min(left)
+}
+
 /// Where the guesses of a step come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -159,6 +165,9 @@ pub struct Way {
     pub rounds: usize,
     /// Guesses that will likely be right.
     pub right: f64,
+    /// Seconds for what a small model has to read before it can go on, spread
+    /// over the steps that will likely gain from it.
+    pub reading: f64,
 }
 
 /// Guesses for each sequence, by powers of two up to 16.
@@ -253,7 +262,7 @@ impl StepTimes {
             // What was not measured yet is taken to be fast, and so gets tried.
             let l = Self::length(sequences, way.guesses);
             let known = check[..=l].iter().rev().chain(&check[l + 1..]).find_map(|t| *t);
-            let speed = (n + way.right) / (known.unwrap_or(plain) + way.rounds as f64 * round);
+            let speed = (n + way.right) / (known.unwrap_or(plain) + way.rounds as f64 * round + way.reading);
             if speed > best.1 {
                 best = (Some(way), speed);
             }
@@ -303,7 +312,7 @@ mod tests {
 
     #[test]
     fn the_fastest_way_on_this_device_is_used() {
-        let repeats = |guesses, right| Way { source: Source::Repeats, guesses, rounds: 0, right };
+        let repeats = |guesses, right| Way { source: Source::Repeats, guesses, rounds: 0, right, reading: 0.0 };
         let is = |w: Option<Way>| w.map(|w| w.source);
         let mut t = StepTimes::default();
         assert_eq!(is(t.best(8, &[repeats(32, 9.0)])), None, "nothing to compare with");
@@ -323,18 +332,19 @@ mod tests {
     /// how often it is right.
     #[test]
     fn a_small_model_writes_as_far_ahead_as_pays() {
-        let rounds = |round: f64, rate: f64| {
+        let rounds = |round: f64, rate: f64, reading: f64| {
             let mut t = StepTimes::default();
             (0..5).for_each(|_| t.took(1, 0, 0.018));
             (1..=16).for_each(|n| t.took(1, n, 0.020));
             t.wrote(1, 1, round);
             let d = Drafter { rate };
-            let ways: Vec<_> = (1..=16).map(|n| Way { source: Source::Draft, guesses: n, rounds: n, right: d.expected(n) }).collect();
+            let ways: Vec<_> = (1..=16).map(|n| Way { source: Source::Draft, guesses: n, rounds: n, right: d.expected(n), reading }).collect();
             t.best(1, &ways).map_or(0, |w| w.rounds)
         };
-        assert_eq!(rounds(0.018, 0.9), 0, "no faster than the model itself");
-        assert_eq!(rounds(0.004, 0.3), 0, "rarely right");
-        let (some, more, most) = (rounds(0.004, 0.7), rounds(0.004, 0.9), rounds(0.0005, 0.99));
+        assert_eq!(rounds(0.018, 0.9, 0.0), 0, "no faster than the model itself");
+        assert_eq!(rounds(0.004, 0.3, 0.0), 0, "rarely right");
+        assert_eq!(rounds(0.004, 0.7, 0.1), 0, "a long text to read for a short answer");
+        let (some, more, most) = (rounds(0.004, 0.7, 0.0), rounds(0.004, 0.9, 0.0), rounds(0.0005, 0.99, 0.0));
         assert!(0 < some && some < more && more < most, "{some} {more} {most}");
     }
 

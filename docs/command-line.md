@@ -23,8 +23,9 @@ llm serve [OPTIONS] <MODEL>
 | `-p, --port <PORT>` | TCP port to listen on [default: 8080] |
 | `--tokenizer <TOKENIZER_PATH>` | A tokenizer.json, or a GGUF file to take the tokenizer from. Default: the one next to MODEL, else the one inside it |
 | `--block-pool-size <BLOCK_POOL_SIZE>` | Number of KV-cache blocks to preallocate in the scheduler pool [default: 1024] |
-| `--guess-tokens <GUESS_TOKENS>` | Most tokens to guess ahead from repeated text and check in one step; 0 turns guessing off. Used only while it is faster |
 | `--context <CONTEXT>` | Tokens of context to make room for, over all running requests (e.g. 131072). Sets the block pool and, unless LLM_KV_DTYPE says otherwise, picks the widest KV format that fits this device's free memory |
+| `--draft <auto\|off\|MODEL>` | Small model that writes ahead, for faster answers: a name or path, or `auto` to look for one on this computer. Takes extra memory, and is used only while it is measured to be the fastest way [default: off] |
+| `--guess-tokens <GUESS_TOKENS>` | Most tokens to guess ahead from repeated text and check in one step; 0 turns guessing off. Used only while it is faster |
 | `--max-tokens-limit <MAX_TOKENS_LIMIT>` | Reject (400 Bad Request) any request whose `max_tokens` exceeds this limit [default: 4096] |
 | `--max-body-bytes <MAX_BODY_BYTES>` | Reject request bodies larger than this many bytes [default: 8388608] |
 | `--explicit-dequantize` | Explicit dequantize mode (slower, uses F16 weights) |
@@ -95,6 +96,7 @@ llm run [OPTIONS] <MODEL> [PROMPT]
 | `--image <FILE>` | Image to show the model (JPEG or PNG). Repeatable |
 | `--audio <FILE>` | Clip for the model to hear (WAV, MP3 or M4A, up to 30 s). Repeatable |
 | `--adapter <ADAPTER[=WEIGHT]>` | Fine-tuning adapter to use, by name (see `llm list`) or path, with a weight if it is not 1: `--adapter legal=0.7 --adapter french=0.3` |
+| `--draft <auto\|off\|MODEL>` | Small model that writes ahead, for faster answers: a name or path, or `auto` to look for one on this computer. Takes extra memory, and is used only while it is measured to be the fastest way [default: off] |
 | `--json-schema <JSON\|FILE>` | Answer with JSON that fits this schema (the schema itself or its file) |
 | `--grammar-file <FILE>` | Answer with text that this grammar allows (GBNF, as in llama.cpp) |
 | `-n, --max-new-tokens <MAX_NEW_TOKENS>` | Maximum number of tokens to generate [default: 128] |

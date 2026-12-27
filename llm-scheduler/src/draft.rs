@@ -22,6 +22,8 @@ pub struct Draft {
     /// The longest text it can follow.
     longest: usize,
     following: HashMap<SeqId, Follower>,
+    /// Tokens per second when it reads a longer text.
+    reads: Option<f64>,
 }
 
 #[derive(Default)]
@@ -44,7 +46,17 @@ impl Draft {
         ensure!(backend.supports_rewind(), "a model with recurrent state cannot write ahead: it cannot take tokens back");
         let block_size = backend.kv_cache_config().block_size;
         ensure!(block_size > 0, "the backend reported KV blocks of no size");
-        Ok(Self { backend, blocks: BlockAllocator::new(blocks), block_size, shared, longest, following: HashMap::new() })
+        Ok(Self { backend, blocks: BlockAllocator::new(blocks), block_size, shared, longest, following: HashMap::new(), reads: None })
+    }
+
+    /// How long it will likely take to read what it has not read of a text of
+    /// `said` tokens. `rate`: how many the large model reads per second.
+    pub fn reading(&self, seq_id: SeqId, said: usize, rate: Option<f64>) -> f64 {
+        let unread = said.saturating_sub(self.following.get(&seq_id).map_or(0, |f| f.read.len()));
+        match self.reads.or(rate) {
+            Some(rate) if unread > crate::scheduler::MOST_GUESSES + 1 => unread as f64 / rate,
+            _ => 0.0,
+        }
     }
 
     /// What may follow each text; empty where it cannot tell. The flag says
@@ -58,6 +70,7 @@ impl Draft {
                 open.push(i);
             }
         }
+        let (started, mut unread_in_all) = (std::time::Instant::now(), 0);
         // First what each has not read yet, then its own tokens one by one.
         for round in 0.. {
             open.retain(|&i| asks[i].tokens > written[i].len());
@@ -70,6 +83,7 @@ impl Draft {
                 let feed = if round == 0 {
                     let read = self.following.get(&a.seq_id).map_or(0, |f| f.read.len());
                     let mut unread = &a.said[read..];
+                    unread_in_all += unread.len();
                     steady &= unread.len() <= crate::scheduler::MOST_GUESSES + 1;
                     while unread.len() > CHUNK {
                         let (now, later) = unread.split_at(CHUNK);
@@ -83,6 +97,10 @@ impl Draft {
                 feeds.push((a.seq_id, feed));
             }
             let next = self.step(&feeds)?;
+            if unread_in_all >= 256 && round == 0 {
+                let rate = unread_in_all as f64 / started.elapsed().as_secs_f64().max(1e-6);
+                self.reads = Some(self.reads.map_or(rate, |r| 0.7 * r + 0.3 * rate));
+            }
             let mut unknown = Vec::new();
             for (&i, t) in open.iter().zip(next) {
                 if self.shared.get(t as usize) == Some(&true) {

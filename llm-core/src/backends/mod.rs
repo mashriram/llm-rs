@@ -16,3 +16,6 @@ pub(crate) mod kv_cache;
 pub(crate) mod ir_ops;
 pub(crate) mod multimodal;
 pub(crate) mod weights;
+
+/// Tokens in one block of a paged KV cache.
+pub use llm_kernel::flash_paged::PAGED_BLOCK_SIZE;

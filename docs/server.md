@@ -131,7 +131,11 @@ one then checks in one step. This can help where nothing repeats. Off by default
 - For each step the engine uses what it measured to be fastest at that moment: no
   guesses, repeated text, or the small model. `/metrics` counts them as
   `llm_steps_total{guesses="none|repeats|draft"}`.
-- The small model and its context take memory of their own.
+- It helps most where the large model is slow compared with the small one. On our
+  GPU an unquantized 1.5B model with a 0.5B one wrote ordinary text 1.2 to 1.4 times
+  as fast; a 4-bit 4B model with a 0.6B one gained nothing on such text.
+- The small model takes memory of its own, and both reserve their whole context when
+  they load. `auto` goes without one that does not fit; use `--context` to need less.
 - Also with `llm run`, and in the page under *More load settings*.
 
 ## Watch it

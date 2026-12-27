@@ -68,7 +68,7 @@ fn open(path: &Path, tokenizer: &LlmTokenizer, blocks: usize, gpu: usize) -> Res
     let own = LlmTokenizer::from_file(crate::resolve_tokenizer_path(path)?)?;
     let shared = tokenizer.shared_with(&own);
     let same = shared.iter().filter(|s| **s).count() as f64 / tokenizer.vocab_size().max(1) as f64;
-    anyhow::ensure!(same >= SHARED, "only {:.0}% of its tokens are the same", same * 100.0);
+    anyhow::ensure!(same >= SHARED, "only {:.0}% of the tokens are the same in both models", same * 100.0);
     let (backend, meta) = crate::load_candle_backend_on_device(path, false, false, None, gpu)?;
     let longest = if meta.max_seq_len == 0 { usize::MAX } else { meta.max_seq_len };
     Draft::new(backend, shared, blocks, longest)

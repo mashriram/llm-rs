@@ -1,5 +1,25 @@
 # Progress
 
+## A small model that writes ahead (`--draft`), 2026-12-27
+
+- `--draft auto` takes the best fitting small model on this computer (at most a third of the size, 95% of the tokens
+  the same, nearest to an eighth of the size first), `--draft MODEL` a named one; off by default. Also in `llm run`
+  and in the page. It may be of any family and format; `llm-scheduler/src/draft.rs` needs only `LlmBackend`.
+- Each step takes the way that should give most tokens per second (`StepTimes::best`): no guesses, repeated text, or
+  the small model writing 1 to 16 tokens. Measured for it: the time of a plain step, of checking so many guesses, of
+  the small model per token and for reading, and how often each source is right for this request.
+- Found on the way: the first GPU steps take 3 to 4 times as long and spoiled the averages (now medians, and plain
+  steps are timed again); a 33,000-token prompt was read by the small model for one guess (40 s became 53 s; now the
+  reading has to pay for itself: 40 s).
+- tok/s, off and with `--draft` (which includes repeated text), RTX 2000 Ada: Qwen2-1.5B unquantized with
+  Qwen2.5-0.5B: file printed again 60 and 225, explanation 60 and 86, story 60 and 70; eight at once 454 and 457 to
+  473 on ordinary text. Qwen3-4B Q4 with Qwen3-0.6B: 56 and 192, 56 and 54, 56 and 55. The same pair on the CPU:
+  9.2 and 18.0, 9.6 and 9.9, 9.5 and 9.9. So it pays where the large model is slow compared with the small one.
+- With `--draft`, both models take the memory for their whole context when they load, so one that does not fit is
+  refused then and not in a request.
+- Open: checking 2 to 5 tokens on CUDA takes 6 ms longer than one, as only steps of one token are captured graphs.
+
+
 ## Guessing ahead (speculative decoding by prompt lookup), 2026-12-27
 
 - `llm-scheduler/src/guess.rs` guesses what followed the last time the same three tokens were said. The backend
@@ -14,7 +34,7 @@
 - Checked: 27 reference families give the same tokens. On unquantized weights in F32 the scores differ by 0.0001. The
   kernels for several tokens at once round to 8 bits (CPU, quantized) or BF16 (CUDA), which moves scores by about
   0.4 and can decide between two likely words: so do batches and prompts, and that is older than this.
-- Open: a small draft model as a second source of guesses; constrained answers; recurrent models.
+- Open: constrained answers; recurrent models.
 
 ## C API: every request option, and errors as text, 2026-12-27
 
