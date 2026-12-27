@@ -5,7 +5,7 @@ use tracing::error;
 use llm_core::backend::LlmBackend;
 use llm_core::types::*;
 use crate::block_allocator::BlockAllocator;
-use crate::guess::Guesser;
+use crate::guess::{Guesser, StepTimes};
 use crate::prefix_cache::{PrefixCache, Registered};
 
 /// Typed per-sequence outcome from a single scheduler step.
@@ -142,6 +142,7 @@ pub struct Scheduler {
     /// The most tokens to guess at once; 0 when the backend cannot take
     /// wrong ones back.
     most_guesses: usize,
+    step_times: StepTimes,
     guessed: u64,
     guessed_right: u64,
     prompt_tokens_seen: u64,
@@ -227,6 +228,7 @@ impl Scheduler {
         let most_guesses = if backend.supports_rewind() { guesses_wanted() } else { 0 };
         Ok(Self {
             most_guesses,
+            step_times: StepTimes::default(),
             guessed: 0,
             guessed_right: 0,
             backend,
@@ -406,7 +408,7 @@ impl Scheduler {
         }
 
         // Guesses go after the last token, as far as the sequence's blocks reach.
-        let guesses: Vec<Vec<TokenId>> = parts
+        let mut guesses: Vec<Vec<TokenId>> = parts
             .iter()
             .map(|&(qi, ..)| {
                 let seq = &mut self.running_queue[qi];
@@ -418,6 +420,11 @@ impl Scheduler {
                 seq.guesser.guess(&seq.token_history, self.most_guesses.min(room).min(left)).to_vec()
             })
             .collect();
+        let extra: f64 = parts.iter().zip(&guesses).map(|(p, g)| self.running_queue[p.0].guesser.expected(g.len())).sum();
+        let mut unused = Vec::new();
+        if extra > 0.0 && !self.step_times.pays(parts.len(), extra) {
+            unused = std::mem::replace(&mut guesses, vec![Vec::new(); parts.len()]);
+        }
 
         let mut curr_offset = 0;
         for (&(qi, start, len, _), guess) in parts.iter().zip(&guesses) {
@@ -495,6 +502,10 @@ impl Scheduler {
         if step_tokens >= 256 && step_tokens >= 4 * batch_input.seq_ids.len() && !any_media {
             let rate = step_tokens as f64 / started.elapsed().as_secs_f64().max(1e-6);
             self.prefill_rate = Some(self.prefill_rate.map_or(rate, |r| 0.7 * r + 0.3 * rate));
+        }
+
+        if self.most_guesses > 0 && batch_input.is_prefill.iter().all(|p| !p) {
+            self.step_times.took(parts.len(), !batch_input.guesses.is_empty(), started.elapsed().as_secs_f64());
         }
 
         // 4. Post-process and update sequence states
@@ -606,6 +617,9 @@ impl Scheduler {
             self.guessed += guess.len() as u64;
             self.guessed_right += right as u64;
             seq.guesser.learn(guess.len(), right);
+            if let Some(first) = unused.get(i).and_then(|g| g.first()) {
+                seq.guesser.learn_unused(seq.token_history.last() == Some(first));
+            }
             seq.kv_len += right;
             // Tokens could be drawn, so the KV before them is sound: offer its
             // newly full blocks to other requests.

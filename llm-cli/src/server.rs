@@ -236,6 +236,12 @@ fn metrics_text(state: &AppState) -> String {
          # HELP llm_request_pauses_total Times a request was paused for want of KV blocks\n\
          # TYPE llm_request_pauses_total counter\n\
          llm_request_pauses_total {}\n\
+         # HELP llm_guessed_tokens_total Tokens guessed ahead and checked by the model\n\
+         # TYPE llm_guessed_tokens_total counter\n\
+         llm_guessed_tokens_total {}\n\
+         # HELP llm_guessed_tokens_right_total Guessed tokens that the model said\n\
+         # TYPE llm_guessed_tokens_right_total counter\n\
+         llm_guessed_tokens_right_total {}\n\
          # HELP llm_prefix_cache_blocks KV blocks held by the prefix cache (reclaimable)\n\
          # TYPE llm_prefix_cache_blocks gauge\n\
          llm_prefix_cache_blocks {}\n",
@@ -251,6 +257,8 @@ fn metrics_text(state: &AppState) -> String {
         m.prompt_tokens_cached,
         m.paused_requests,
         m.total_pauses,
+        m.guessed,
+        m.guessed_right,
         m.prefix_cache_blocks,
     );
     let mut one = |name: &str, kind: &str, help: &str, value: String| {

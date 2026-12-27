@@ -17,6 +17,8 @@ const BLOCK: usize = 4;
 /// blocks they were stored in. So a lost, stale or shared block shows.
 struct Remembers {
     reuse: bool,
+    /// Repeats itself every five tokens, but for a surprise now and then.
+    repeats: bool,
     state: Mutex<State>,
 }
 
@@ -47,15 +49,19 @@ impl LlmBackend for Remembers {
             }
             let len = start + tokens.len();
             s.lengths.insert(*id, len);
+            let first = len - input.guesses.get(i).copied().unwrap_or(0);
             let mut sum = 17u32;
             for at in 0..len {
                 let t = s.blocks.get(&table[at / BLOCK]).and_then(|b| b[at % BLOCK]).ok_or_else(|| anyhow!("{id}: token {at} is not in its block"))?;
                 sum = sum.wrapping_mul(31).wrapping_add(t);
+                if at + 1 < first {
+                    continue;
+                }
+                next_tokens.push(if self.repeats && at % 17 != 0 { 200 + (at % 5) as u32 } else { 100 + sum % 1000 });
+                // A liking for each token that depends on all before it, too.
+                let row = |t: u32| (sum.wrapping_mul(2 * t + 1) % 1009) as f32;
+                rows.push(if input.need_logits[i] { (0..40).map(row).collect() } else { Vec::new() });
             }
-            next_tokens.push(100 + sum % 1000);
-            // A liking for each token that depends on all before it, too.
-            let row = |t: u32| (sum.wrapping_mul(2 * t + 1) % 1009) as f32;
-            rows.push(if input.need_logits[i] { (0..40).map(row).collect() } else { Vec::new() });
         }
         Ok(BatchOutput { seq_ids: input.seq_ids.clone(), next_tokens, logits: Some(rows) })
     }
@@ -70,6 +76,15 @@ impl LlmBackend for Remembers {
     }
     fn supports_prefix_reuse(&self) -> bool {
         self.reuse
+    }
+    fn supports_rewind(&self) -> bool {
+        true
+    }
+    fn rewind(&self, id: SeqId, tokens: usize) -> Result<()> {
+        let mut s = self.state.lock().map_err(|_| anyhow!("poisoned"))?;
+        let had = s.lengths.insert(id, tokens);
+        ensure!(had.is_some_and(|h| h > tokens), "{id} went from {had:?} to {tokens}");
+        Ok(())
     }
     fn begin_sequence(&self, id: SeqId, cached: usize) -> Result<()> {
         self.state.lock().map_err(|_| anyhow!("poisoned"))?.lengths.insert(id, cached);
@@ -95,13 +110,18 @@ type Answers = BTreeMap<SeqId, (Vec<TokenId>, String)>;
 
 /// All answers, and how often a request was paused.
 fn answers(requests: &[InferRequest], reuse: bool, blocks: usize) -> Result<(Answers, u64)> {
-    let mut s = Scheduler::new(Box::new(Remembers { reuse, state: Default::default() }), blocks)?;
+    let mut s = Scheduler::new(Box::new(Remembers { reuse, repeats: false, state: Default::default() }), blocks)?;
+    let got = run(&mut s, requests)?;
+    Ok((got, s.paused_tasks().1))
+}
+
+fn run(s: &mut Scheduler, requests: &[InferRequest]) -> Result<Answers> {
     requests.iter().for_each(|r| s.add_request(r.clone()));
     let mut got = Answers::new();
     for _ in 0..5000 {
         if !s.has_work() {
             ensure!(s.kv_blocks_used() == s.prefix_cache_stats().2, "blocks were lost");
-            return Ok((got, s.paused_tasks().1));
+            return Ok(got);
         }
         for o in s.step_events()? {
             match o {
@@ -137,6 +157,30 @@ fn requests_that_take_turns_answer_as_they_do_alone() -> Result<()> {
             assert_eq!(got, alone, "{blocks} blocks, prefix cache {reuse}");
             assert!((pauses > 0) == (blocks < 50) || blocks == 50, "{pauses} pauses with {blocks} blocks");
             assert!(pauses < 200, "{pauses} pauses with {blocks} blocks");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn guesses_never_change_an_answer() -> Result<()> {
+    let requests: Vec<_> = (0..6u32).map(|i| request(i.into(), (0..3 + 4 * i).collect(), 60 + 7 * i as usize)).collect();
+    for reuse in [false, true] {
+        for blocks in [31, 60, 500] {
+            let with = |guesses| -> Result<_> {
+                let mut s = Scheduler::new(Box::new(Remembers { reuse, repeats: true, state: Default::default() }), blocks)?;
+                s.set_guesses(guesses);
+                let got = run(&mut s, &requests)?;
+                Ok((got, s.guess_stats(), s.paused_tasks().1))
+            };
+            let (plain, none, _) = with(0)?;
+            assert_eq!(none, (0, 0));
+            for guesses in [1, 3, 16] {
+                let (got, (guessed, right), pauses) = with(guesses)?;
+                assert_eq!(got, plain, "{guesses} guesses, {blocks} blocks, prefix cache {reuse}");
+                assert!(right > 100 && right < guessed, "{right} of {guessed} guesses right");
+                assert!(blocks > 31 || pauses > 0, "no pauses");
+            }
         }
     }
     Ok(())
@@ -187,7 +231,7 @@ fn only_an_answer_that_fills_everything_ends_early() -> Result<()> {
 
 #[test]
 fn a_paused_request_can_be_cancelled() -> Result<()> {
-    let mut s = Scheduler::new(Box::new(Remembers { reuse: false, state: Default::default() }), 6)?;
+    let mut s = Scheduler::new(Box::new(Remembers { reuse: false, repeats: false, state: Default::default() }), 6)?;
     s.add_request(request(1, vec![1; 6], 14));
     s.add_request(request(2, vec![2; 6], 14));
     for _ in 0..200 {

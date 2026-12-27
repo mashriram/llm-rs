@@ -103,6 +103,23 @@ paused and goes on by itself when there is room: its answer takes longer but is
 complete. `/metrics` counts this as `llm_request_pauses_total`; if it grows steadily,
 raise `--context`. An answer ends early only when it alone fills the whole context.
 
+## Faster answers that repeat text
+
+Answers often repeat their prompt or themselves: edited code, quotes, tables,
+tool calls. The engine guesses the next tokens from such repeats and lets the
+model check several in one step (speculative decoding by prompt lookup). A
+guess counts only if the model says the same token, so no second model is needed.
+
+- Printing a changed file again was 1.7 to 2.3 times as fast in our tests;
+  text without repeats stays about as fast as before. The engine measures both
+  kinds of step on your device and guesses only while that is faster.
+- Several tokens at once are rounded a little differently from one, as they are
+  in any batch. Where two words are about equally likely, the other one can win.
+- Off for models with recurrent state (Mamba, RWKV, Qwen3.5), which cannot take
+  a wrong guess back, and for answers in a fixed form.
+- `--guess-tokens 0` turns it off. `/metrics` has `llm_guessed_tokens_total` and
+  `llm_guessed_tokens_right_total`.
+
 ## Watch it
 
 Open `/dashboard` in a browser, or run `llm dashboard --url http://HOST:PORT`.
