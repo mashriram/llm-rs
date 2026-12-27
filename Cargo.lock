@@ -2288,6 +2288,7 @@ dependencies = [
  "llm-core",
  "llm-scheduler",
  "rand 0.10.2",
+ "serde_json",
  "tokio",
 ]
 
