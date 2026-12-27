@@ -119,7 +119,7 @@ fn close(a: &[Vec<f32>], b: &[Vec<f32>], what: &str) -> Result<()> {
         let scale = y.iter().map(|v| v.abs()).fold(1f32, f32::max);
         // GPU builds compute in BF16/F16 (a few ulps at the logit scale);
         // the CPU build is the exact check.
-        let tol = if cfg!(any(feature = "cuda", feature = "metal")) { 1e-1 } else { 2e-4 };
+        let tol = if cfg!(any(feature = "cuda", feature = "metal")) { 1e-1 } else if cfg!(feature = "vulkan") { 4e-3 } else { 2e-4 };
         if std::env::var_os("LLM_ADAPTER_TEST_REPORT").is_some() {
             eprintln!("{what}: step {step}: max |diff| {max:.4} (scale {scale:.2})");
             continue;
