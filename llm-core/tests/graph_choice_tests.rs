@@ -2,6 +2,8 @@
 //! its own program, as it sets the variable.
 
 mod common;
+#[path = "common/tolerance.rs"]
+mod tolerance;
 
 use anyhow::{Context, Result};
 use common::reference;
@@ -33,7 +35,7 @@ fn zero_means_the_native_graph() -> Result<()> {
     std::fs::remove_dir_all(&dir)?;
 
     assert!(used.is_err(), "the traced graph in the folder was not used");
-    assert!(native? <= reference::tolerance());
+    assert!(native? <= tolerance::tolerance());
     let said = |r: Result<()>| format!("{:#}", r.expect_err("must not load"));
     let e = said(unknown);
     assert!(e.contains("LLM_USE_ATEN_IR=0"), "{e}");

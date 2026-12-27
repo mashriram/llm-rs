@@ -198,7 +198,12 @@ pub fn device_memory(device: &Device) -> Result<Option<DeviceMemory>> {
         // SAFETY: the context is current and its device valid; `pool` is
         // written before it is read, and each of these attributes is a u64.
         unsafe {
-            sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device()).result()?;
+            let found = sys::cuDeviceGetDefaultMemPool(&mut pool, context.cu_device());
+            // Some Tegra and virtual GPUs have no pools.
+            if found == sys::cudaError_enum::CUDA_ERROR_NOT_SUPPORTED {
+                return Ok(None);
+            }
+            found.result()?;
             let read = |attr| -> Result<u64> {
                 let mut v = 0u64;
                 sys::cuMemPoolGetAttribute(pool, attr, (&mut v as *mut u64).cast()).result()?;

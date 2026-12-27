@@ -52,9 +52,16 @@ More under [Hardware and memory](hardware.md).
 
 ## Security warnings
 
-The files are not signed yet. On Windows choose **More info**, then **Run anyway**.
+The files carry no paid Apple or Microsoft certificate yet, so both systems ask. On Windows choose **More info**, then **Run anyway**.
 On macOS open **System Settings**, **Privacy & Security**, then **Open Anyway**.
 `SHA256SUMS` in each release lists the checksums.
+
+Releases after v2026.12.27 also have a signed record that GitHub built them from this
+repository. Check a file with GitHub's `gh` program:
+
+```bash
+gh attestation verify FILE --repo mashriram/llm-rs
+```
 
 ## Check it
 

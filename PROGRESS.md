@@ -1,5 +1,22 @@
 # Progress
 
+## Fixes from the audit of 3d382f9, 2026-12-27
+
+- GGUF: every tensor is checked against its own file when it is opened. One that began exactly at the end
+  of a split file read the next file's header; shapes too large for a number wrapped around.
+- Media: decoding stops once the images and clips of a request take more than the context.
+- Page: the key is in the address after `#`, so it is sent to no server; `mcp.json` is sent only while the
+  Tools page shows it. A tokenizer must be a `.json` or `.gguf` file. It is not limited to the models
+  folder: who is signed in can add tools, which are programs, so that would protect nothing.
+- A tool program that sends 32 MB without a line end is stopped.
+- GPUs without memory pools (some Tegra and virtual ones) report no memory use instead of failing. Not tested on one.
+- `Dockerfile`: builds without a GPU, `--build-arg GPU=cpu` for a small CPU image, not run as root.
+- C API: `tokenizer_path` may be NULL. C and Python refuse `top_p` 0, like the server.
+- `add_eos_token` in a GGUF file is reported and left out: an end token after the prompt would end the text to continue.
+- Releases get a signed GitHub record of where they were built. Apple and Microsoft signatures need paid or
+  approved accounts: open.
+- Open from the audit: images are decoded twice; no GPU in CI; `llm-py` not in CI (PyO3 0.22 knows Python up to 3.13).
+
 ## AMD and Intel GPUs in the downloads (v2026.12.27), 2026-12-26
 
 - The Linux and Windows builds contain Vulkan. NVIDIA's CUDA and Apple's Metal builds are as before.

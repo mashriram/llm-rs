@@ -67,6 +67,13 @@ pub fn whole_of(name: &str) -> (String, Option<(usize, usize)>) {
 /// the same name.
 pub const ORIGIN: &str = ".llm-rs-repo";
 
+/// `owner/name` as the hub allows it; also keeps options out of commands and
+/// other paths out of URLs.
+pub fn valid_repo(repo: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && !p.starts_with(['-', '.']) && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    repo.split_once('/').is_some_and(|(a, b)| part(a) && part(b))
+}
+
 /// Whether a download is writing this unfinished file now. It holds a lock.
 fn being_written(part: &Path) -> bool {
     std::fs::File::open(part).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))

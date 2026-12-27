@@ -240,16 +240,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { path: files, merge-multiple: true }
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Checksums
         run: |
           mkdir t && tar -xzf files/llm-rs-linux-x86_64.tar.gz -C t
           version=$(t/llm-rs-linux-x86_64/llm --version | cut -d' ' -f2)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, program $version"; exit 1; }
           cp packaging/install.sh files/ && (cd files && sha256sum * > SHA256SUMS && ls -l)
+      # A signed statement that this workflow made these files from this commit.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with: { subject-path: files/* }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
           gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "llm-rs $version" --notes-file packaging/RELEASE_NOTES.md

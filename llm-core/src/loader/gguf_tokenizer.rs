@@ -245,6 +245,9 @@ pub fn tokenizer_json(metadata: &HashMap<String, Value>) -> Result<Vec<u8>> {
         }))
         .collect();
     let bos = id("bos_token_id").filter(|_| f.flag("add_bos_token").unwrap_or(bos)).map(|i| (i, tokens[i]));
+    if f.flag("add_eos_token") == Some(true) {
+        tracing::info!("the GGUF file asks for an end token after every text; it is left out, because the model is to continue the text");
+    }
     let text = json!({ "Sequence": { "id": "A", "type_id": 0 } });
     let second = json!({ "Sequence": { "id": "B", "type_id": 1 } });
     let post = bos.map(|(i, t)| {

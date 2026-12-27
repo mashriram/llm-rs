@@ -209,12 +209,13 @@ fn find_vision_ir(path: &Path) -> Option<std::path::PathBuf> {
     dir.map(|d| d.join("vision.ir.json")).filter(|p| p.is_file())
 }
 
+/// No image is limited to so few pixels (90 x 90), nor has such an edge.
+const LONGEST_EDGE: usize = 8192;
+
 /// Fewest and most pixels of an image in an image processor's configuration.
 /// Towers with native sizes store pixel counts under `shortest_edge` and
 /// `longest_edge`; others mean the edge, told apart by its size.
 fn pixel_limits(cfg: &serde_json::Value) -> (Option<usize>, Option<usize>) {
-    /// No image is limited to so few pixels (90 x 90), nor has such an edge.
-    const LONGEST_EDGE: usize = 8192;
     let number = |v: &serde_json::Value| v.as_u64().and_then(|v| usize::try_from(v).ok());
     let edge = |name: &str| cfg.get("size").and_then(|s| s.get(name)).and_then(number);
     let (short, long) = (edge("shortest_edge"), edge("longest_edge"));
@@ -498,7 +499,8 @@ impl VisionEncoder {
                             .or_else(|| sz.get("height").and_then(|v| v.as_u64()))
                             .or_else(|| sz.get("shortest_edge").and_then(|v| v.as_u64()))
                             .or_else(|| sz.get("longest_edge").and_then(|v| v.as_u64()));
-                        if let Some(v) = parsed { image_size = v as usize; }
+                        // Of some models these are areas in pixels, not edges.
+                        if let Some(v) = parsed.and_then(|v| usize::try_from(v).ok()).filter(|v| (1..=LONGEST_EDGE).contains(v)) { image_size = v; }
                     }
                     if let Some(v) = cfg.get("patch_size").and_then(|v| v.as_u64()) {
                         patch_size = v as usize;

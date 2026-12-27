@@ -1,7 +1,8 @@
 # Not part of the build, and large or private.
 .git
 .env
-.venv
+.venv*
+scratch
 target
 models
 hwcheck-results

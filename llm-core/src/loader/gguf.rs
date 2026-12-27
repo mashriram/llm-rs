@@ -376,7 +376,7 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
     // later on first access via `tensor()`.
     let mut tensor_meta = HashMap::new();
     for t in temp_tensors {
-        let tensor_start = data_section_start + t.offset as usize;
+        let tensor_start = usize::try_from(t.offset).ok().and_then(|o| o.checked_add(data_section_start)).unwrap_or(usize::MAX);
         if tensor_start > data_slice.len() {
             bail!(
                 "GGUF tensor {:?} offset {} exceeds file length {}: file is truncated or corrupt",
@@ -384,10 +384,15 @@ pub fn load_gguf(path: &Path) -> Result<GgufFile> {
             );
         }
 
-        let elem_count: usize = t.shape.iter().product();
+        let elem_count = t
+            .shape
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .filter(|n| n.checked_mul(4).is_some())
+            .ok_or_else(|| anyhow::anyhow!("GGUF tensor {:?} has the impossible shape {:?}: file is corrupt", t.name, t.shape))?;
         let byte_len = dtype_byte_len(t.dtype, elem_count)
             .with_context(|| format!("tensor {:?}", t.name))?;
-        if tensor_start + byte_len > data_slice.len() {
+        if byte_len > data_slice.len() - tensor_start {
             bail!(
                 "GGUF tensor {:?} declares {} bytes (shape {:?}, dtype {:?}) starting at offset \
                  {}, but the file only has {} bytes remaining: file is truncated or corrupt",
@@ -490,9 +495,17 @@ fn stored_types(r: &mut std::io::Cursor<&[u8]>) -> std::io::Result<Vec<StoredTyp
     let mut out = Vec::new();
     for _ in 0..tensors {
         let len = int(r, 8)?;
-        let mut name = vec![0; len.min(1 << 16) as usize];
+        // Reading less than it says would take the rest for something else.
+        if len > 1 << 16 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut name = vec![0; len as usize];
         std::io::Read::read_exact(r, &mut name)?;
-        let dims = (0..int(r, 4)?.min(8)).map(|_| int(r, 8)).collect::<std::io::Result<Vec<_>>>()?;
+        let dims = int(r, 4)?;
+        if dims > 8 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let dims = (0..dims).map(|_| int(r, 8)).collect::<std::io::Result<Vec<_>>>()?;
         let at = r.position() as usize;
         let id = int(r, 4)? as u32;
         skip(r, 8)?;

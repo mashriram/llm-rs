@@ -289,6 +289,13 @@ async fn load(State(ui): State<Shared>, Json(req): Json<Load>) -> Answer {
     let model = ui.model(&req.path)?;
     let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let (key, tokenizer) = (given(&req.key), given(&req.tokenizer));
+    // Such as a device, which has no end.
+    if let Some(t) = tokenizer.as_deref().map(Path::new) {
+        let known = t.extension().is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("gguf"));
+        if !known || !t.is_file() {
+            return Err(refuse(format!("{} is not a tokenizer.json or a GGUF file", t.display())));
+        }
+    }
     if req.shared && key.is_none() {
         return Err(refuse("set a key before you let other computers in"));
     }
@@ -395,13 +402,6 @@ async fn stop(State(ui): State<Shared>) -> Answer {
     Ok(Json(json!({})))
 }
 
-/// `owner/name` as the hub allows it; also keeps options out of commands and
-/// other paths out of URLs.
-fn valid_repo(repo: &str) -> bool {
-    let part = |p: &str| !p.is_empty() && !p.starts_with(['-', '.']) && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    repo.split_once('/').is_some_and(|(a, b)| part(a) && part(b))
-}
-
 async fn hub(http: &reqwest::Client, path: &str, query: &[(&str, &str)]) -> Result<Value, Failure> {
     let r = http.get(format!("{HUB}/api/{path}")).query(query).timeout(Duration::from_secs(20)).send().await.map_err(|e| anyhow!("Hugging Face does not answer: {e}"))?;
     if !r.status().is_success() {
@@ -427,7 +427,7 @@ async fn search(State(ui): State<Shared>, Query(s): Query<Search>) -> Answer {
 
 /// The files of a repository one can choose between.
 async fn files(State(ui): State<Shared>, Query(s): Query<Search>) -> Answer {
-    if !valid_repo(&s.q) {
+    if !models::valid_repo(&s.q) {
         return Err(refuse("a repository looks like owner/name"));
     }
     let tree = hub(&ui.http, &format!("models/{}/tree/main", s.q), &[]).await?;
@@ -457,7 +457,7 @@ struct Pull {
 }
 
 async fn pull(State(ui): State<Shared>, Json(p): Json<Pull>) -> Answer {
-    if !valid_repo(&p.repo) || p.file.as_deref().is_some_and(|f| f.starts_with('-') || f.contains("..")) {
+    if !models::valid_repo(&p.repo) || p.file.as_deref().is_some_and(|f| f.starts_with('-') || f.contains("..")) {
         return Err(refuse("a repository looks like owner/name"));
     }
     if ui.jobs.lock().iter().any(|j| j.repo == p.repo && j.done.is_none()) {
@@ -585,6 +585,12 @@ async fn tools(State(ui): State<Shared>) -> Answer {
     Ok(Json(ui.tools.view()?))
 }
 
+/// The file with the tools, for editing. It may hold keys, so it is sent only
+/// when the page shows it.
+async fn tool_file(State(ui): State<Shared>) -> Answer {
+    Ok(Json(json!({ "text": ui.tools.text()? })))
+}
+
 /// A mistake in what the user asked for, not a fault here.
 fn told(r: Result<()>) -> Answer {
     r.map(|()| Json(json!({}))).map_err(|e| refuse(format!("{e:#}")))
@@ -673,7 +679,7 @@ fn page_key(file: &Path) -> Result<String> {
 
 fn old_cookie(headers: &HeaderMap, key: &str) -> bool {
     let sent = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
-    sent.filter_map(|c| c.trim().split_once('=')).any(|(name, value)| name == COOKIE && value == key)
+    sent.filter_map(|c| c.trim().split_once('=')).any(|(name, value)| name == COOKIE && crate::server::same(value.as_bytes(), key.as_bytes()))
 }
 
 async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware::Next) -> Response {
@@ -682,9 +688,9 @@ async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware
         let page = req.uri().path() == "/";
         if page && old_cookie(req.headers(), &key) {
             let gone = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
-            return (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/?key={key}")), (header::SET_COOKIE, gone)]).into_response();
+            return (StatusCode::SEE_OTHER, [(header::LOCATION, format!("/#key={key}")), (header::SET_COOKIE, gone)]).into_response();
         }
-        if !page && req.headers().get(KEY).is_none_or(|k| k.as_bytes() != key.as_bytes()) {
+        if !page && req.headers().get(KEY).is_none_or(|k| !crate::server::same(k.as_bytes(), key.as_bytes())) {
             const HELP: &str = "open the address that llm ui printed in its terminal; it contains the key to this page";
             return Failure(StatusCode::UNAUTHORIZED, HELP.into()).into_response();
         }
@@ -699,7 +705,8 @@ async fn guard(State(key): State<Arc<str>>, req: Request, next: axum::middleware
 
 /// The page and its API, over models in `dirs` and chats in the file
 /// `chats_file`, next to `mcp.json` with the tools. Answers only requests with
-/// `key`, which the page takes from its address, `/?key=`.
+/// `key`, which the page takes from its address, `/#key=`: browsers send that part to no
+/// server, so it is in no log.
 pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router> {
     let ui = Arc::new(Ui {
         dirs,
@@ -732,7 +739,7 @@ pub fn router(dirs: Vec<PathBuf>, chats_file: &Path, key: &str) -> Result<Router
         .route("/api/tools", get(tools))
         .route("/api/tools/add", post(add_tool))
         .route("/api/tools/set", post(set_tool))
-        .route("/api/tools/config", post(tool_config))
+        .route("/api/tools/config", get(tool_file).post(tool_config))
         .route("/api/tools/call", post(call_tool))
         .route("/v1/{*path}", get(forward).post(forward))
         .route("/metrics", get(forward))
@@ -816,7 +823,7 @@ pub async fn execute(args: UiArgs) -> Result<()> {
     let chats = args.chats.map_or_else(|| data_dir().map(|d| d.join("chats.sqlite")), Ok)?;
     let dirs = models::folders(args.models_dirs)?;
     let key = page_key(&chats.with_file_name("ui-key"))?;
-    let address = format!("http://127.0.0.1:{}/?key={key}", args.port);
+    let address = format!("http://127.0.0.1:{}/#key={key}", args.port);
     // Locked by the page on this port as long as it runs: whatever else has
     // the port must not be sent the key.
     let lock = std::fs::File::create(chats.with_file_name(format!("ui-{}.lock", args.port)))?;
@@ -905,7 +912,7 @@ mod tests {
         }
         // A browser that signed in before keeps working, without the cookie.
         let old = ask("GET", "/", "cookie", "llm_ui=k3y").await?;
-        assert_eq!((old.status().as_u16(), &old.headers()[header::LOCATION]), (303, &header::HeaderValue::from_static("/?key=k3y")));
+        assert_eq!((old.status().as_u16(), &old.headers()[header::LOCATION]), (303, &header::HeaderValue::from_static("/#key=k3y")));
         assert!(old.headers()[header::SET_COOKIE].to_str()?.contains("Max-Age=0"));
         assert_eq!(ask("GET", "/", "cookie", "llm_ui=other").await?.status(), 200);
         // Two tabs: the second one writes from an old state.
@@ -926,9 +933,9 @@ mod tests {
     fn the_browser_gets_the_key_from_a_private_file() -> Result<()> {
         let d = std::env::temp_dir().join(format!("llm_ui_sign_in_{}", std::process::id()));
         std::fs::create_dir_all(&d)?;
-        let page = SignIn::new(&d, "http://127.0.0.1:1/?key=k3y")?;
+        let page = SignIn::new(&d, "http://127.0.0.1:1/#key=k3y")?;
         let file = page.0.clone();
-        assert!(std::fs::read_to_string(&file)?.contains("location.replace(\"http://127.0.0.1:1/?key=k3y\")"));
+        assert!(std::fs::read_to_string(&file)?.contains("location.replace(\"http://127.0.0.1:1/#key=k3y\")"));
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file)?.permissions()) & 0o777, 0o600);
         drop(page);
@@ -965,9 +972,9 @@ mod tests {
 
     #[test]
     fn repositories_are_owner_and_name() {
-        assert!(valid_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
+        assert!(models::valid_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
         for bad in ["", "qwen", "--list/x", "a/--force", "a/b/c", "../x", "a/..", "a/b?x=1", "a b/c"] {
-            assert!(!valid_repo(bad), "{bad}");
+            assert!(!models::valid_repo(bad), "{bad}");
         }
     }
 }

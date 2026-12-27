@@ -15,7 +15,8 @@ extern "C" {
 /** Configuration passed to create_engine(). */
 typedef struct {
     const char *model_path;     /* GGUF file or Hugging Face folder. */
-    const char *tokenizer_path; /* tokenizer.json, or a GGUF file with one inside. NULL only with use_dummy. */
+    const char *tokenizer_path; /* tokenizer.json, or a GGUF file with one inside.
+                                   NULL: the one next to the model or inside it. */
     size_t block_pool_size;     /* KV cache size in blocks, e.g. 1024. */
     bool use_dummy;             /* No model: made-up tokens, to test your code.
                                    Without a tokenizer_path it takes no
@@ -28,7 +29,7 @@ typedef struct {
                            is applied: for a chat model, write its turn markers
                            yourself. */
     float temperature;  /* 0 or more; 0 always takes the likeliest token. */
-    float top_p;        /* From 0 to 1. */
+    float top_p;        /* Above 0, at most 1. */
     size_t max_tokens;  /* 1 or more. */
 } ChatRequest;          /* Top-k and repetition penalty are those of the model's
                            generation_config.json, else 40 and 1.0. */

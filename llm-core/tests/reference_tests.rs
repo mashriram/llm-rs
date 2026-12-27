@@ -6,6 +6,8 @@
 //! logits. `LLM_REFERENCE_DIR` checks another directory of such models.
 
 mod common;
+#[path = "common/tolerance.rs"]
+mod tolerance;
 
 use anyhow::{anyhow, bail, Context, Result};
 use common::reference;
@@ -37,7 +39,7 @@ fn logits_match_the_reference_models() -> Result<()> {
     for dir in &models {
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match reference::worst_difference(dir) {
-            Ok(d) if d <= reference::tolerance() => println!("ok   {name}: {d:.2e}"),
+            Ok(d) if d <= tolerance::tolerance() => println!("ok   {name}: {d:.2e}"),
             Ok(d) => {
                 println!("DIFF {name}: {d:.2e}");
                 failed.push(name);
@@ -96,7 +98,7 @@ fn sequences_of_a_batch_do_not_mix() -> Result<()> {
             println!("{name}: {d:.2e}");
             worst = worst.max(d);
         }
-        if !(worst <= reference::tolerance()) {
+        if !(worst <= tolerance::tolerance()) {
             bail!("{name}: {worst:.2e}");
         }
         // Different texts, or this shows nothing.
@@ -122,7 +124,7 @@ fn adapters_fit_both_row_orders() -> Result<()> {
             let want = serde_json::from_str(&std::fs::read_to_string(root.join(format!("{kind}.json")))?)?;
             let d = reference::difference(&b, &want, &AdapterMix::one(id))?;
             println!("{adapter} on {base}: {d:.2e}");
-            if d > reference::tolerance() {
+            if d > tolerance::tolerance() {
                 wrong.push(format!("{adapter} on {base}: {d:.2e}"));
             }
         }

@@ -42,6 +42,7 @@ else base=$repo/latest/download; fi
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 echo "Downloading $name"
+[ "$variant" != cuda ] || echo "It contains NVIDIA libraries under NVIDIA's terms: https://docs.nvidia.com/cuda/eula/"
 curl -fL --progress-bar -o "$tmp/$name.tar.gz" "$base/$name.tar.gz" || fail "cannot download $base/$name.tar.gz"
 curl -fsSL -o "$tmp/sums" "$base/SHA256SUMS" || fail "cannot download the checksums"
 want=$(awk -v f="$name.tar.gz" '$2 == f { print $1 }' "$tmp/sums")
