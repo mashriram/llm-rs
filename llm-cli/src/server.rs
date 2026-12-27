@@ -230,6 +230,12 @@ fn metrics_text(state: &AppState) -> String {
          # HELP llm_prompt_tokens_cached_total Prompt tokens served from the prefix cache\n\
          # TYPE llm_prompt_tokens_cached_total counter\n\
          llm_prompt_tokens_cached_total {}\n\
+         # HELP llm_requests_paused Started requests that wait for KV blocks others use\n\
+         # TYPE llm_requests_paused gauge\n\
+         llm_requests_paused {}\n\
+         # HELP llm_request_pauses_total Times a request was paused for want of KV blocks\n\
+         # TYPE llm_request_pauses_total counter\n\
+         llm_request_pauses_total {}\n\
          # HELP llm_prefix_cache_blocks KV blocks held by the prefix cache (reclaimable)\n\
          # TYPE llm_prefix_cache_blocks gauge\n\
          llm_prefix_cache_blocks {}\n",
@@ -243,6 +249,8 @@ fn metrics_text(state: &AppState) -> String {
         m.total_errors,
         m.prompt_tokens_total,
         m.prompt_tokens_cached,
+        m.paused_requests,
+        m.total_pauses,
         m.prefix_cache_blocks,
     );
     let mut one = |name: &str, kind: &str, help: &str, value: String| {

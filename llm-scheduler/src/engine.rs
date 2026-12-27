@@ -51,6 +51,9 @@ pub struct EngineMetricsSnapshot {
     pub alive: bool,
     pub running_requests: usize,
     pub waiting_requests: usize,
+    /// Started requests whose KV others needed; they go on later.
+    pub paused_requests: usize,
+    pub total_pauses: u64,
     pub kv_blocks_used: usize,
     pub kv_blocks_capacity: usize,
     pub total_requests: u64,
@@ -81,6 +84,8 @@ struct EngineMetrics {
     running_requests: AtomicUsize,
     /// Accepted requests that do not run yet.
     waiting_requests: AtomicUsize,
+    paused_requests: AtomicUsize,
+    total_pauses: AtomicU64,
     kv_blocks_used: AtomicUsize,
     kv_blocks_capacity: AtomicUsize,
     total_requests: AtomicU64,
@@ -502,6 +507,8 @@ impl ServingEngine {
             alive: self.metrics.alive.load(Ordering::SeqCst),
             running_requests: self.metrics.running_requests.load(Ordering::Relaxed),
             waiting_requests: self.metrics.waiting_requests.load(Ordering::Relaxed),
+            paused_requests: self.metrics.paused_requests.load(Ordering::Relaxed),
+            total_pauses: self.metrics.total_pauses.load(Ordering::Relaxed),
             kv_blocks_used: self.metrics.kv_blocks_used.load(Ordering::Relaxed),
             kv_blocks_capacity: self.metrics.kv_blocks_capacity.load(Ordering::Relaxed),
             total_requests: self.metrics.total_requests.load(Ordering::Relaxed),
@@ -561,7 +568,7 @@ impl ServingEngine {
             // all there are. The cancellations are read before the commands and
             // applied after them, so none can miss its own request.
             let mut next = None;
-            if scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0 {
+            if !scheduler.has_work() {
                 // Looks at the backend now and then: a machine of its group
                 // may go away between requests.
                 match request_rx.recv_timeout(IDLE_CHECK) {
@@ -603,7 +610,7 @@ impl ServingEngine {
             }
 
             // 2. Step the scheduler
-            if scheduler.running_tasks() > 0 || scheduler.waiting_tasks() > 0 {
+            if scheduler.has_work() {
                 match scheduler.step_events() {
                     Ok(outcomes) => {
                         for outcome in outcomes {
@@ -665,6 +672,9 @@ impl ServingEngine {
 
             // Update live gauges
             metrics.running_requests.store(scheduler.running_tasks(), Ordering::Relaxed);
+            let (paused, pauses) = scheduler.paused_tasks();
+            metrics.paused_requests.store(paused, Ordering::Relaxed);
+            metrics.total_pauses.store(pauses, Ordering::Relaxed);
             // Others add to this one at the same time: take off those that left.
             let left = already_waiting + accepted - scheduler.waiting_tasks();
             metrics.waiting_requests.fetch_sub(left, Ordering::Relaxed);
@@ -673,7 +683,7 @@ impl ServingEngine {
             metrics.prompt_tokens_total.store(seen, Ordering::Relaxed);
             metrics.prompt_tokens_cached.store(cached, Ordering::Relaxed);
             metrics.prefix_cache_blocks.store(blocks, Ordering::Relaxed);
-            let idle = scheduler.running_tasks() == 0 && scheduler.waiting_tasks() == 0;
+            let idle = !scheduler.has_work();
             if idle || memory_read.elapsed() >= std::time::Duration::from_secs(1) {
                 read_memory(&scheduler);
                 memory_read = std::time::Instant::now();
