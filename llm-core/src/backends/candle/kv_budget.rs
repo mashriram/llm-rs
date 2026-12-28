@@ -68,6 +68,17 @@ pub(super) fn auto_kv_dtype(device: &Device, meta: &ModelMeta, kv_layers: &[usiz
 }
 
 impl CandleBackend {
+    /// Gives back what an ended request held. Candle frees Metal buffers only
+    /// when it waits for the device, so an idle server would keep them.
+    pub(super) fn free_unused_buffers(&self) {
+        if !self.device.is_metal() {
+            return;
+        }
+        if let Err(e) = self.device.synchronize() {
+            tracing::warn!("unused GPU buffers were not freed: {e}");
+        }
+    }
+
     /// Allocates the whole cache now when a context size was asked for: one
     /// that does not fit fails here, not in the middle of a request, and the
     /// pools never have to grow (which briefly holds a layer twice).

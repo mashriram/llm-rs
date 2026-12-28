@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Result};
 use candle_core::quantized::{GgmlDType, QStorage, QTensor, QuantizedType};
-use candle_core::{CpuStorage, Device};
+use candle_core::{CpuStorage, DType, Device, Tensor};
 use half::f16;
 
 /// Owner of bytes that stay at one address, unchanged, while it lives.
@@ -145,6 +145,25 @@ pub fn release_freed_memory() {
     }
 }
 
+/// Zeros for something that outlives the step, such as cached keys. On Metal
+/// candle hands out any free buffer that is large enough: a few KB would hold
+/// tens of MB that a prompt has just worked in, and the next layer would need as
+/// much again. Uploaded data always gets a buffer of its own size.
+pub fn kept_zeros(shape: impl Into<candle_core::Shape>, dtype: DType, device: &Device) -> Result<Tensor> {
+    let shape = shape.into();
+    if !device.is_metal() {
+        return Ok(Tensor::zeros(shape, dtype, device)?);
+    }
+    let n = shape.elem_count();
+    Ok(match dtype {
+        DType::U8 => Tensor::from_vec(vec![0u8; n], shape, device)?,
+        DType::BF16 => Tensor::from_vec(vec![half::bf16::ZERO; n], shape, device)?,
+        DType::F16 => Tensor::from_vec(vec![half::f16::ZERO; n], shape, device)?,
+        DType::F32 => Tensor::from_vec(vec![0f32; n], shape, device)?,
+        other => anyhow::bail!("nothing is kept in {other:?} on Metal"),
+    })
+}
+
 /// Returns the memory of dropped tensors to the device. CUDA frees into a
 /// pool that lets go of a block only when nothing in it is in use: call this
 /// right after dropping something large, before the next allocation moves in.
@@ -228,6 +247,22 @@ mod tests {
     use super::*;
     use candle_core::quantized::QMatMul;
     use candle_core::{Module, Tensor};
+
+    /// Not in the large buffer that has just become free, which it would keep.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn what_is_kept_has_a_buffer_of_its_own_size() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        drop(Tensor::zeros(32 << 20, DType::U8, &device)?);
+        for dtype in [DType::U8, DType::F16, DType::BF16, DType::F32] {
+            let kept = kept_zeros((4, 256), dtype, &device)?;
+            let (storage, _) = kept.storage_and_layout();
+            let candle_core::Storage::Metal(m) = &*storage else { panic!("not on Metal") };
+            assert_eq!(m.buffer().length(), 1024 * dtype.size_in_bytes(), "{dtype:?}");
+            assert_eq!(kept.to_dtype(DType::F32)?.sqr()?.sum_all()?.to_scalar::<f32>()?, 0.0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_view_behaves_like_its_owner() -> Result<()> {

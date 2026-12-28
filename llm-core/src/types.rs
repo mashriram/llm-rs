@@ -200,6 +200,11 @@ pub struct ModelMeta {
     /// `media::inspect`) instead of being `audio_token_count` for every clip.
     #[serde(default)]
     pub audio_tokens_follow_length: bool,
+    /// Why the model's image or audio encoder cannot be used, where it has one.
+    #[serde(default)]
+    pub image_off: Option<String>,
+    #[serde(default)]
+    pub audio_off: Option<String>,
     pub shared_kv_layers: Option<usize>,
     pub sliding_window_pattern: Option<Vec<bool>>,
     pub sliding_window: Option<usize>,

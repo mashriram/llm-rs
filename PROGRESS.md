@@ -1,5 +1,60 @@
 # Progress
 
+## Pictures and sound checked everywhere (v2026.12.29), 2026-12-28
+
+- Gemma 4 misheard speech from GGUF files: two layer norms around the convolution were swapped (GGUF's `conv_norm`
+  comes before it, `norm_conv` after), and each step looked back 12 steps instead of 11. Against transformers' encoder
+  in F32 the output was off by 4.4 of 5.5, now by 0.002. llama.cpp and transformers heard both sentences, we heard one.
+- Gemma 4's original files refused pictures and sound: both encoders knew only the GGUF names. They now read either.
+- A refusal gives the encoder's own reason. A vision config that cannot be read is an error, no longer default sizes.
+- `llm-core/tests/media_tests.rs` holds both towers to transformers' embeddings (tiny random models, both namings).
+- JSON answers: white space is one space, or one line break and an indentation. A model could pad with blank lines.
+- Right on the CPU and CUDA, alone and side by side: text, PNG, wide JPEG, two images, WAV, MP3, image with speech, on
+  Gemma-4-2B Q4_K_M and in its original files; on CUDA also the official Q4_0. `llm run --image/--audio` and the page too.
+- Qwen3.5-4B (AWQ, FP8, GPTQ, w4a16) on CUDA: shapes and colours right, but it reads "4821" as "484". So does
+  transformers with the FP8 weights; our tower matches its output to 3e-5.
+- Text on CUDA: Qwen2 plain, GPTQ, AWQ, Qwen1.5-MoE, Nemotron, Qwen3-4B, Granite Vision.
+- Radeon 780M: 1 of 99 fresh servers gave a wrong answer to a long prompt, at a near-tie; no driver message. Cause not
+  found. Long prompts there also froze the desktop, which the same GPU draws; probably because all jobs of a prompt are
+  submitted at once (not measured).
+- Open: sound past 30 s is dropped with a warning in the server log only.
+
+## M4A clips, media and many requests on Metal (v2026.12.29), 2026-12-28
+
+- M4A was refused ("Unsupported audio codec"): the container was read, but the AAC decoder was not built in.
+- Checked on an M4 Pro with Gemma 4 E2B (GGUF): PNG, JPEG, WAV, MP3 and M4A in the page; the sound files with
+  `llm run`; an image and an M4A in `llm chat`; 12 requests at once mixing text, image and sound.
+- Qwen3-0.6B with 1 to 32 requests at once: no answer mixed up. Qwen3.5-4B: 1 to 16, none mixed up, and three
+  prompts gave the same text alone and together.
+- Open: Gemma 4 from MLX answers text only; its image and sound parts are not read yet and are switched off.
+
+## Memory on a Mac, the page's chats, MLX with a tied head (v2026.12.29), 2026-12-28
+
+- A server with a 2.7 GB model reached 25 GB on a 24 GB Mac. Candle hands out any free Metal buffer that is large
+  enough, so each KV block of 32 KB could keep a prompt's scratch buffer of 32 MB, in every layer. What outlives a step
+  (KV blocks, histories, recurrent state) now gets a buffer of its own size (`weight_view::kept_zeros`), blocks are
+  written in place, and an ended request gives its memory back. Metal only.
+- Peak at a prompt of 2,400 tokens: Qwen3.5-4B Q4 over 9 GB (stopped) and now 4.4, 3.4 after each request; Qwen3-0.6B
+  over 8.7 and now 3.8. Same speed.
+- The page refused every question after a chat's first ("Not saved: changed in another tab"): it forgot the revision.
+- MLX models whose word table is also the output layer (Gemma 4) had no `lm_head.weight`.
+- Answered on Metal: GGUF, safetensors, AWQ, GPTQ, compressed-tensors, MLX.
+- Open: Gemma 4 from MLX needs 11.7 GB for a moment while it loads (3.6 GB after). The page has no test in CI.
+
+## Chats on a Mac were empty (v2026.12.29), 2026-12-28
+
+- `llm chat`, the page and the server gave 512 tokens and no text on Metal with top-k, which most models' makers
+  recommend. The sampler sorted 8192 values at a time; candle's Metal sort starts a thread per value in one group,
+  Metal allows 1024, and what comes back is zeros and no error. It now sorts 1024 at a time there, until one chunk is
+  left. The other devices sort 8192 as before. `llm run` has no top-k, so the release check never saw it.
+- The sampler's tests ran on the CPU and CUDA only. They now run on Metal too, and CI runs every kernel test there.
+- `ci.yml` was not valid YAML since the last commit of #20 (`aten:: ` in a plain scalar), so its CI had not run.
+- OLMo 3 in BF16 on an M4 Pro is 4.7e-2 from the reference (2e-6 in F32): the limit on Metal is now 5e-2.
+- Checked on an M4 Pro: all tests on the CPU and on Metal; chat, page, streaming, eight mixed requests, an image,
+  guessing, `--draft` and fixed-form answers with Qwen3-0.6B and Qwen3.5-4B.
+- tok/s, greedy and with top-k 20, Qwen3-0.6B unquantized: one stream 53 and 50, eight 108 and 69.
+- Open: sampling for many streams on Metal takes a third of the time. Not run on an NVIDIA GPU yet.
+
 ## Release v2026.12.28, 2026-12-27
 
 - Pausing on a full cache, answers in a fixed form, guessing ahead, `--draft`, the wider C API, the audit fixes and

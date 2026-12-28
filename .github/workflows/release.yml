@@ -192,6 +192,12 @@ jobs:
           (cd out && shasum -a 256 *.tar.gz > SHA256SUMS)
           LLM_BASE_URL="file://$PWD/out" LLM_PREFIX=/tmp/llm sh packaging/install.sh
           rm out/SHA256SUMS
+      # On the GPU where the build has one: guessing, a small model that writes
+      # ahead, answers in a fixed form.
+      - name: Answers of a real model
+        run: |
+          /usr/local/bin/llm devices | grep -i "backend"
+          python3 scripts/check_answers.py /usr/local/bin/llm "model/$SMOKE_FILE" || { cat check_answers.log; exit 1; }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: "macos-${{ matrix.arch }}", path: out/*, if-no-files-found: error }
 

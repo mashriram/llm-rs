@@ -1,6 +1,6 @@
 [package]
 name = "llm-cli"
-version = "2026.12.28"
+version = "2026.12.29"
 edition = "2021"
 autobins = false
 

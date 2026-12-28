@@ -92,13 +92,14 @@ impl CandleBackend {
 
     /// A zeroed block: U8 codes plus per-row scales when quantized, else compute dtype.
     fn empty_kv_block(&self, la: &LayerAttn<'_>, dev: &Device) -> Result<BlockData> {
+        use llm_kernel::weight_view::kept_zeros;
         let shape = (1, self.kv_config.block_size, la.n_kv_heads, la.head_dim);
         let scale_shape = (1, self.kv_config.block_size, la.n_kv_heads, 1);
         let half = || -> Result<(Tensor, Option<Tensor>)> {
             if la.quantized {
-                Ok((Tensor::zeros(shape, DType::U8, dev)?, Some(Tensor::zeros(scale_shape, self.compute_dtype, dev)?)))
+                Ok((kept_zeros(shape, DType::U8, dev)?, Some(kept_zeros(scale_shape, self.compute_dtype, dev)?)))
             } else {
-                Ok((Tensor::zeros(shape, self.compute_dtype, dev)?, None))
+                Ok((kept_zeros(shape, self.compute_dtype, dev)?, None))
             }
         };
         let (k, k_scale) = half()?;

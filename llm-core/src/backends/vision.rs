@@ -398,10 +398,8 @@ impl VisionEncoder {
                     continue;
                 }
                 // Limits of a clipped linear layer: part of the forward pass.
-                if let Some((base, slot)) = clamp_slot(name) {
-                    let v = map.tensor(name, &cpu)?.dequantize(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
-                    let limit = *v.first().ok_or_else(|| anyhow!("{name} is empty"))?;
-                    clamps.entry(base).or_insert([f32::MIN, f32::MAX, f32::MIN, f32::MAX])[slot] = limit;
+                if let Some(slot) = clamp_slot(name) {
+                    set_clamp(&mut clamps, slot, &map.tensor(name, &cpu)?.dequantize(&cpu)?, name)?;
                     continue;
                 }
                 names.push(name);
@@ -424,16 +422,23 @@ impl VisionEncoder {
             };
             let files = crate::loader::safetensors::files(path)?;
             let map = crate::loader::st_map::SafetensorsMap::open(&files, is_vision_key)?;
-            let mut names: Vec<&String> = map.names().collect();
+            let mut names: Vec<(&String, String)> = Vec::new();
+            for name in map.names() {
+                let ours = gemma4_to_gguf_name(name).unwrap_or_else(|| name.clone());
+                match clamp_slot(&ours) {
+                    Some(slot) => set_clamp(&mut clamps, slot, &map.tensor(name)?, name)?,
+                    None => names.push((name, ours)),
+                }
+            }
             names.sort_unstable();
 
             let vision_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             crate::loader::gguf_map::map_in_order(
                 names.len(),
                 2 * crate::loader::gguf_map::load_threads(),
-                |i| Ok(map.tensor(names[i])?.to_dtype(vision_dtype)?),
+                |i| Ok(map.tensor(names[i].0)?.to_dtype(vision_dtype)?),
                 |i, t| {
-                    raw_weights.insert(names[i].clone(), t.to_device(device)?);
+                    raw_weights.insert(names[i].1.clone(), t.to_device(device)?);
                     Ok(())
                 },
             )?;
@@ -449,16 +454,17 @@ impl VisionEncoder {
 
             if let Some(ref conf_path) = config_json {
                 if conf_path.exists() {
-                    if let Ok(meta) = crate::model::config::parse_config(conf_path) {
-                        image_size = meta.vision_image_size.unwrap_or(image_size);
-                        patch_size = meta.vision_patch_size.unwrap_or(patch_size);
-                        hidden_dim = meta.vision_hidden_dim.unwrap_or(hidden_dim);
-                        num_layers = meta.vision_num_layers.unwrap_or(num_layers);
-                        num_heads = meta.vision_num_heads.unwrap_or(num_heads);
-                        projection_dim = meta.vision_projection_dim.unwrap_or(projection_dim);
-                        spatial_merge_size = meta.spatial_merge_size.unwrap_or(spatial_merge_size);
-                        is_deepstack_layers = meta.is_deepstack_layers.unwrap_or_else(|| vec![false; num_layers]);
-                    }
+                    let meta = crate::model::config::parse_config(conf_path)
+                        .with_context(|| format!("reading the vision tower's sizes from {}", conf_path.display()))?;
+                    image_size = meta.vision_image_size.unwrap_or(image_size);
+                    patch_size = meta.vision_patch_size.unwrap_or(patch_size);
+                    hidden_dim = meta.vision_hidden_dim.unwrap_or(hidden_dim);
+                    num_layers = meta.vision_num_layers.unwrap_or(num_layers);
+                    num_heads = meta.vision_num_heads.unwrap_or(num_heads);
+                    projection_dim = meta.vision_projection_dim.unwrap_or(projection_dim);
+                    spatial_merge_size = meta.spatial_merge_size.unwrap_or(spatial_merge_size);
+                    is_deepstack_layers = meta.is_deepstack_layers.unwrap_or_else(|| vec![false; num_layers]);
+                    pool_factor = pooling_kernel(conf_path).unwrap_or(pool_factor);
                     ffn_act = match vision_hidden_act(conf_path).as_deref() {
                         Some("silu") => VisionAct::Silu,
                         Some("quick_gelu") => VisionAct::GeluQuick,
@@ -514,6 +520,12 @@ impl VisionEncoder {
         }
 
         let mut raw_weights = qwen_tower_to_gguf_names(raw_weights, &is_deepstack_layers)?;
+        // A patch embedding stored as a linear layer takes a patch's pixels row
+        // by row, colours last; as a convolution, colours come first.
+        if let Some(w) = raw_weights.get("v.patch_embd.weight").filter(|w| w.rank() == 2) {
+            let kernel = w.reshape((w.dim(0)?, patch_size, patch_size, 3))?.permute((0, 3, 1, 2))?.contiguous()?;
+            raw_weights.insert("v.patch_embd.weight".to_string(), kernel);
+        }
 
         // A second patch kernel is the other half of a temporal convolution
         // over two frames (Qwen-VL). A still image is the same frame twice,
@@ -1139,6 +1151,46 @@ fn clamp_slot(name: &str) -> Option<(String, usize)> {
     Some((base, slot))
 }
 
+fn set_clamp(clamps: &mut HashMap<String, [f32; 4]>, (base, slot): (String, usize), t: &Tensor, name: &str) -> Result<()> {
+    let v = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let limit = *v.first().ok_or_else(|| anyhow!("{name} is empty"))?;
+    clamps.entry(base).or_insert([f32::MIN, f32::MAX, f32::MIN, f32::MAX])[slot] = limit;
+    Ok(())
+}
+
+/// GGUF name of a tensor of Gemma 4's vision tower, from its name in the
+/// original files. `None` for any other tensor.
+fn gemma4_to_gguf_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("model.").unwrap_or(name);
+    match rest {
+        "embed_vision.embedding_projection.weight" => return Some("mm.input_projection.weight".into()),
+        "vision_tower.patch_embedder.input_proj.weight" => return Some("v.patch_embd.weight".into()),
+        "vision_tower.patch_embedder.position_embedding_table" => return Some("v.position_embd.weight".into()),
+        "vision_tower.std_bias" => return Some("v.std_bias".into()),
+        "vision_tower.std_scale" => return Some("v.std_scale".into()),
+        _ => {}
+    }
+    let (layer, rest) = rest.strip_prefix("vision_tower.encoder.layers.")?.split_once('.')?;
+    let (part, param) = rest.rsplit_once('.')?;
+    let part = match part.strip_suffix(".linear").unwrap_or(part) {
+        "input_layernorm" => "ln1",
+        "self_attn.q_proj" => "attn_q",
+        "self_attn.k_proj" => "attn_k",
+        "self_attn.v_proj" => "attn_v",
+        "self_attn.o_proj" => "attn_out",
+        "self_attn.q_norm" => "attn_q_norm",
+        "self_attn.k_norm" => "attn_k_norm",
+        "post_attention_layernorm" => "attn_post_norm",
+        "pre_feedforward_layernorm" => "ln2",
+        "mlp.gate_proj" => "ffn_gate",
+        "mlp.up_proj" => "ffn_up",
+        "mlp.down_proj" => "ffn_down",
+        "post_feedforward_layernorm" => "ffn_post_norm",
+        _ => return None,
+    };
+    Some(format!("v.blk.{layer}.{part}.{param}"))
+}
+
 /// Joins every `merge_size x merge_size` square of the `h x w` patch grid.
 fn spatial_merge(x: &Tensor, (h, w): (usize, usize), merge_size: usize) -> Result<Tensor> {
     if merge_size <= 1 {
@@ -1156,6 +1208,13 @@ fn spatial_merge(x: &Tensor, (h, w): (usize, usize), merge_size: usize) -> Resul
 fn vision_hidden_act(config: &Path) -> Option<String> {
     let root: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
     Some(root.get("vision_config")?.get("hidden_act")?.as_str()?.to_string())
+}
+
+/// `vision_config.pooling_kernel_size` of an HF `config.json`.
+fn pooling_kernel(config: &Path) -> Option<usize> {
+    let root: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+    let v = root.get("vision_config")?.get("pooling_kernel_size")?.as_u64()?;
+    usize::try_from(v).ok().filter(|&v| v > 0)
 }
 
 /// HF Qwen-VL towers (`[model.]visual.blocks.N...`) under the names, and with

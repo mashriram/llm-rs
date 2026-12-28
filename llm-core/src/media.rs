@@ -23,7 +23,10 @@ pub struct MediaTokens {
 /// per-request error, and size their placeholder runs. Stops when they take
 /// more than `room` tokens: the rest is then not decoded for nothing.
 pub fn inspect(media: &MediaInputs, meta: &ModelMeta, room: usize) -> Result<MediaTokens> {
-    let refused = |kind: &str| anyhow!("this model does not accept {kind} input (no {kind} encoder loaded)");
+    let refused = |kind: &str, off: &Option<String>| match off {
+        Some(why) => anyhow!("this model's {kind} encoder cannot be used: {why}"),
+        None => anyhow!("this model does not accept {kind} input (no {kind} encoder loaded)"),
+    };
     let mut tokens = MediaTokens::default();
     let mut used = 0usize;
     let mut fit = |n: usize| {
@@ -33,12 +36,12 @@ pub fn inspect(media: &MediaInputs, meta: &ModelMeta, room: usize) -> Result<Med
     };
     for (k, src) in media.images.iter().enumerate() {
         // Asked first: nothing is decoded for a model that cannot use it.
-        let sizing = meta.image_sizing.ok_or_else(|| refused("image"))?;
+        let sizing = meta.image_sizing.ok_or_else(|| refused("image", &meta.image_off))?;
         let img = crate::backends::vision::decode_image(src).with_context(|| format!("image #{k}"))?;
         tokens.images.push(fit(sizing.tokens(img.width() as usize, img.height() as usize))?);
     }
     for (k, src) in media.audio.iter().enumerate() {
-        let fixed = meta.audio_token_count.ok_or_else(|| refused("audio"))?;
+        let fixed = meta.audio_token_count.ok_or_else(|| refused("audio", &meta.audio_off))?;
         let pcm = crate::backends::audio::decode_pcm(src)
             .map_err(|e| anyhow!("audio #{k} ({}) could not be decoded: {e:#}", src.describe()))?;
         let n = if meta.audio_tokens_follow_length {
@@ -87,6 +90,17 @@ mod tests {
         media.audio.push(MediaSource::Bytes(vec![0u8].into()));
         let e = inspect(&media, &meta, 150).err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(e.contains("more than the 150 tokens"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_names_the_encoders_own_problem() -> Result<()> {
+        let mut meta = crate::backend::DummyBackend::new().meta.clone();
+        let media = MediaInputs { images: vec![MediaSource::Bytes(vec![0u8].into())], ..Default::default() };
+        let refusal = |meta: &ModelMeta| inspect(&media, meta, 200).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refusal(&meta).contains("does not accept image input"));
+        meta.image_off = Some("v.patch_embd.weight not found".into());
+        assert!(refusal(&meta).contains("v.patch_embd.weight not found"));
         Ok(())
     }
 }

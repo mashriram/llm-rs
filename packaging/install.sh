@@ -43,7 +43,11 @@ else base=$repo/latest/download; fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 echo "Downloading $name"
 [ "$variant" != cuda ] || echo "It contains NVIDIA libraries under NVIDIA's terms: https://docs.nvidia.com/cuda/eula/"
-curl -fL --progress-bar -o "$tmp/$name.tar.gz" "$base/$name.tar.gz" || fail "cannot download $base/$name.tar.gz"
+curl -fL --progress-bar -o "$tmp/$name.tar.gz" "$base/$name.tar.gz" || {
+  # 23: curl could not write the file.
+  [ $? -ne 23 ] || fail "no room for the download in $tmp: free some, or name a folder on another disk with TMPDIR=FOLDER (CUDA needs about 2 GB, others 0.1 GB)"
+  fail "cannot download $base/$name.tar.gz"
+}
 curl -fsSL -o "$tmp/sums" "$base/SHA256SUMS" || fail "cannot download the checksums"
 want=$(awk -v f="$name.tar.gz" '$2 == f { print $1 }' "$tmp/sums")
 [ -n "$want" ] || fail "no checksum for $name.tar.gz"

@@ -44,6 +44,8 @@ impl LlmBackend for MockBackend {
             image_sizing: None,
             audio_token_count: None,
             audio_tokens_follow_length: false,
+            image_off: None,
+            audio_off: None,
             shared_kv_layers: None,
             sliding_window_pattern: None,
             sliding_window: None,

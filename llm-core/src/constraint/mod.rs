@@ -24,8 +24,10 @@ const LONGEST_EXPRESSION: usize = 64 << 10;
 /// Nested rules are read recursively, and [`LONGEST_RULE`] bytes can hold more
 /// than 10000 levels. Only what is used of this takes memory.
 const STACK: usize = if cfg!(target_pointer_width = "64") { 1 << 30 } else { 64 << 20 };
-/// JSON allows any amount of white space; some models would write it forever.
-const WHITE_SPACE: &str = r"[\x20\x0A\x0D\x09]{1,64}";
+/// JSON allows any amount of white space; some models would write it until
+/// their tokens run out. A space, or one line break and an indentation, is
+/// what printed JSON uses.
+const WHITE_SPACE: &str = r"\x20|\x0D?\x0A[\x20\x09]{0,60}";
 
 /// What an answer has to be.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,6 +331,18 @@ mod tests {
         assert!(["a", "ab", "C++ (new)/\n\"é\""].iter().all(|t| allows(&g, &pick, t)) && !allows(&g, &pick, "b") && !allows(&g, &pick, "aab"));
         for _ in 0..50 {
             assert!(matches!(babble(g.constraint(&pick, &Thoughts::default()).unwrap(), 50).unwrap().as_str(), "a" | "ab" | "C++ (new)/\n\"é\""));
+        }
+    }
+
+    #[test]
+    fn json_may_be_printed_but_not_padded() {
+        let g = grammars();
+        let rule = Rule::Schema(json!({ "type": "object", "properties": { "a": { "type": "array", "items": { "type": "integer" } } }, "required": ["a"] }));
+        for good in ["{\"a\":[1,2]}", "{ \"a\": [1, 2] }", "{\n  \"a\": [\n    1,\n    2\n  ]\n}", "{\r\n\t\"a\": []\r\n}"] {
+            assert!(allows(&g, &rule, good), "{good}");
+        }
+        for bad in ["{\n\n\"a\": [1]}", "{\"a\":   [1]}"] {
+            assert!(!allows(&g, &rule, bad), "{bad}");
         }
     }
 

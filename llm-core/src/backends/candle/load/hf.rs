@@ -399,6 +399,14 @@ impl CandleBackend {
                         _ => HashSet::new(),
                     };
                     packed_bytes = self.load_quantized_layers(f, &map, &layers, &blocks_only, packed_qmatmuls, group_q4, &mut cpu_tensors)?;
+                    // A format that packs the word table too (MLX) leaves a tied
+                    // output layer without a weight of its own: it is the table.
+                    let has_head = plain.iter().any(|n| n == TIED_HEAD) || packed_qmatmuls.contains_key(TIED_HEAD) || group_q4.contains_key(TIED_HEAD);
+                    if meta.tie_word_embeddings && !will_use_aten_ir && !has_head {
+                        if let Some(table) = packed_qmatmuls.get(WORD_TABLE).cloned() {
+                            packed_qmatmuls.insert(TIED_HEAD.to_string(), table);
+                        }
+                    }
                 }
                 if !will_use_aten_ir && !self.explicit_dequantize {
                     packed_bytes += self.keep_tables_in_file(&map, &meta, &mut plain, packed_qmatmuls)?;

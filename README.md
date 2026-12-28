@@ -12,8 +12,9 @@ follows the code and `PROGRESS.md`/`CHANGELOG.md` (which record what was
 actually built and tested, including honest gaps). See `CLAUDE.md` for the
 contributor-facing rules this project holds itself to.
 
-**Current release: `v2026.12.28`** ([download](https://mashriram.github.io/llm-rs/),
-[what changed](https://github.com/mashriram/llm-rs/releases/latest)): faster answers
+**Current release: `v2026.12.29`** ([download](https://mashriram.github.io/llm-rs/),
+[what changed](https://github.com/mashriram/llm-rs/releases/latest)): chats on Apple
+Silicon answer again. Since v2026.12.28: faster answers
 through guessing ahead, answers in a fixed form (JSON Schema, grammars), and requests
 that wait instead of being cut short when the context is full.
 

@@ -529,6 +529,7 @@ impl LlmBackend for CandleBackend {
             bail!("sequence {seq_id}: this model keeps recurrent state outside the KV blocks; it cannot start on cached blocks");
         }
         self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
+        self.free_unused_buffers();
         let kv_cache = self.kv_cache.as_ref().ok_or_else(|| anyhow!("KV cache not initialized"))?;
         kv_cache.lock().set_seq_len(seq_id, cached_tokens);
         Ok(())
@@ -580,6 +581,8 @@ impl LlmBackend for CandleBackend {
                 cache.remove(&(layer_idx, block_id));
             }
         }
+        drop(cache);
+        self.free_unused_buffers();
     }
 
     fn clear_sequence(&self, seq_id: SeqId) {
@@ -588,6 +591,7 @@ impl LlmBackend for CandleBackend {
         // forward_pass call wrongly believe it can append onto someone else's
         // history instead of rebuilding from scratch.
         self.kv_history_cache.lock().retain(|(sid, _), _| *sid != seq_id);
+        self.free_unused_buffers();
         self.ssm_pool.lock().clear_sequence(seq_id);
         self.image_grids.lock().remove(&seq_id);
         // Same reuse hazard for the tracked sequence length itself - a real,

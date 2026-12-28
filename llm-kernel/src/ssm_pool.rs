@@ -174,7 +174,7 @@ impl SsmStatePool {
                 return Ok(pool.clone());
             }
         }
-        let pool = Tensor::zeros((self.capacity, pad_len * d_conv), self.dtype, dev)?;
+        let pool = crate::weight_view::kept_zeros((self.capacity, pad_len * d_conv), self.dtype, dev)?;
         self.conv_pools.insert(layer_idx, (pool.clone(), pad_len, d_conv));
         self.pool_gen = self.pool_gen.wrapping_add(1);
         Ok(pool)
@@ -195,7 +195,7 @@ impl SsmStatePool {
                 return Ok(pool.clone());
             }
         }
-        let pool = Tensor::zeros((self.capacity, n_heads * d_head * d_state), self.dtype, dev)?;
+        let pool = crate::weight_view::kept_zeros((self.capacity, n_heads * d_head * d_state), self.dtype, dev)?;
         self.rec_pools.insert(layer_idx, (pool.clone(), n_heads, d_head, d_state));
         self.pool_gen = self.pool_gen.wrapping_add(1);
         Ok(pool)
@@ -216,7 +216,7 @@ impl SsmStatePool {
         // Every larger pool exists before the first is swapped in: running out
         // of memory half way must not leave pools of two sizes behind.
         let enlarge = |pool: &Tensor| -> Result<Tensor> {
-            let new_pool = Tensor::zeros((new_cap, pool.dim(1)?), self_dtype, pool.device())?;
+            let new_pool = crate::weight_view::kept_zeros((new_cap, pool.dim(1)?), self_dtype, pool.device())?;
             new_pool.slice_set(pool, 0, 0)?;
             Ok(new_pool)
         };
