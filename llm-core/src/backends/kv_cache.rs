@@ -94,6 +94,12 @@ pub(crate) fn update_block_tensor(
     start_offset: usize,
     chunk_len: usize,
 ) -> Result<Tensor> {
+    // In place on Metal: a new tensor could take a buffer of any larger size,
+    // see `kept_zeros`.
+    if block_tensor.device().is_metal() {
+        block_tensor.slice_set(&slice_tensor.contiguous()?, 1, start_offset)?;
+        return Ok(block_tensor.clone());
+    }
     let block_size = block_tensor.dim(1)?;
     let end_offset = start_offset + chunk_len;
     let mut parts: Vec<Tensor> = Vec::with_capacity(3);
@@ -139,7 +145,7 @@ impl KvHistory {
 
     fn with_capacity(like: &Tensor, cap: usize) -> Result<Self> {
         let (_, n_kv, d) = like.dims3()?;
-        let z = || Tensor::zeros((cap, n_kv, d), like.dtype(), like.device());
+        let z = || llm_kernel::weight_view::kept_zeros((cap, n_kv, d), like.dtype(), like.device());
         Ok(Self { k: z()?, v: z()?, len: 0 })
     }
 

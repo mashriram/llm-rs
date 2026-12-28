@@ -1,5 +1,18 @@
 # Progress
 
+## Memory on a Mac, the page's chats, MLX with a tied head (v2026.12.29), 2026-12-28
+
+- A server with a 2.7 GB model reached 25 GB on a 24 GB Mac. Candle hands out any free Metal buffer that is large
+  enough, so each KV block of 32 KB could keep a prompt's scratch buffer of 32 MB, in every layer. What outlives a step
+  (KV blocks, histories, recurrent state) now gets a buffer of its own size (`weight_view::kept_zeros`), blocks are
+  written in place, and an ended request gives its memory back. Metal only.
+- Peak at a prompt of 2,400 tokens: Qwen3.5-4B Q4 over 9 GB (stopped) and now 4.4, 3.4 after each request; Qwen3-0.6B
+  over 8.7 and now 3.8. Same speed.
+- The page refused every question after a chat's first ("Not saved: changed in another tab"): it forgot the revision.
+- MLX models whose word table is also the output layer (Gemma 4) had no `lm_head.weight`.
+- Answered on Metal: GGUF, safetensors, AWQ, GPTQ, compressed-tensors, MLX.
+- Open: Gemma 4 from MLX needs 11.7 GB for a moment while it loads (3.6 GB after). The page has no test in CI.
+
 ## Chats on a Mac were empty (v2026.12.29), 2026-12-28
 
 - `llm chat`, the page and the server gave 512 tokens and no text on Metal with top-k, which most models' makers
