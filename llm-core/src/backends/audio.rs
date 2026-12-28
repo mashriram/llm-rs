@@ -1579,6 +1579,22 @@ mod arch_detection_tests {
         Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap()
     }
 
+    /// Half a second of a 440 Hz tone, stereo at 44.1 kHz, as phones and Macs
+    /// record it: AAC in an M4A container.
+    #[test]
+    fn m4a_is_decoded() -> Result<()> {
+        let file = include_bytes!("../../tests/fixtures/tone.m4a");
+        let pcm = decode_pcm(&crate::types::MediaSource::Bytes(file.to_vec().into()))?;
+        // The encoder pads the clip with up to a few packets of silence.
+        assert!((8_000..=10_000).contains(&pcm.len()), "{} samples", pcm.len());
+        let middle = &pcm[3_000..7_000];
+        let rises = middle.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((108..=112).contains(&rises), "{rises} periods in a quarter of a second");
+        let peak = middle.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!((0.3..0.45).contains(&peak), "peak {peak}");
+        Ok(())
+    }
+
     #[test]
     fn detects_whisper_from_audio_encoder_prefix() {
         let mut weights = HashMap::new();

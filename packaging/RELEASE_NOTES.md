@@ -5,12 +5,15 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 **Fixed on Apple Silicon**
 - Chats in the terminal, in the page and through the server came back empty with most models. If you use a Mac, please update.
 - Memory grew with every long prompt until the Mac ran out. It now stays close to the size of the model and its context.
-- MLX models that use their word table as the output layer, such as Gemma 4, failed at the first answer.
+- MLX models that use their word table as the output layer, such as Gemma 4, failed at the first answer. They now answer text; pictures and sound need the GGUF version.
 - A second mixture-of-experts model loaded in the same program failed with "device mismatch". This could also happen on NVIDIA GPUs.
 - Models that run from a traced graph could pick wrong entries when they sort long rows.
 
 **The page, on every system**
 - The second question in a chat was refused with "Not saved: this chat was changed or deleted in another tab".
+
+**Sound, on every system**
+- M4A clips, as phones and Macs record them, were refused with "Unsupported audio codec" on the command line and through the server.
 
 **Installer**
 - A full disk is now reported as such, and no longer as a failed download.

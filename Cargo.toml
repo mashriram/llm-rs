@@ -49,7 +49,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # Tool lists keep the key order clients send, as Hugging Face renders them.
 minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "isomp4", "pcm"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "isomp4", "aac", "pcm"] }
 parking_lot = "0.13"
 tower-http = { version = "0.7", features = ["limit"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "rustls"] }
