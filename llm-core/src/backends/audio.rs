@@ -152,12 +152,15 @@ impl AudioEncoder {
             // so we never duplicate the full LLM/vision weights in GPU VRAM.
             let cpu = Device::Cpu;
             let is_audio_key = |k: &str| {
-                k.starts_with("a.") || k.contains("audio") || k.contains("conformer") || k.contains("whisper")
+                k.starts_with("a.") || k.starts_with("mm.a.") || k.contains("audio") || k.contains("conformer") || k.contains("whisper")
             };
             let loaded = crate::loader::safetensors::load_filtered(path, &cpu, is_audio_key)?;
 
             let audio_dtype = if device.is_cpu() { DType::F32 } else { DType::F16 };
             for (k, v) in loaded {
+                // GGUF files hold these scales with the softplus applied.
+                let v = if k.ends_with(".per_dim_scale") { softplus(&v)? } else { v };
+                let k = gemma4_to_gguf_name(&k).unwrap_or(k);
                 raw_weights.insert(k, v.to_dtype(audio_dtype)?.to_device(device)?);
             }
 
@@ -492,7 +495,7 @@ impl AudioEncoder {
         // `B,T,F,C = x.shape; x = x.reshape(B,T,F*C)`.
         let x = x.permute((0, 2, 3, 1))?.contiguous()?;
         let seq_len = x.dim(1)?;
-        let x = x.reshape((batch_size, seq_len, self.hidden_dim))?;
+        let x = x.reshape((batch_size, seq_len, ()))?;
 
         // input_proj_linear
         let ip_w = self.weights.get("a.input_projection.weight")
@@ -755,8 +758,9 @@ impl AudioEncoder {
         // 3. lconv1d
         let residual = x.clone();
         let conv_in = x.clamp(-grad_clip, grad_clip)?;
-        let conv_norm1 = self.weights.get(&format!("a.blk.{}.norm_conv.weight", i))
-            .ok_or_else(|| anyhow!("norm_conv weight for layer {} not found", i))?;
+        // GGUF's `conv_norm` comes before the convolution, `norm_conv` after it.
+        let conv_norm1 = self.weights.get(&format!("a.blk.{}.conv_norm.weight", i))
+            .ok_or_else(|| anyhow!("conv_norm weight for layer {} not found", i))?;
         let conv_norm1_out = rms_norm(&conv_in, Some(conv_norm1), 1e-6)?;
 
         let lconv_pw1_w = self.weights.get(&format!("a.blk.{}.conv_pw1.weight", i))
@@ -783,8 +787,8 @@ impl AudioEncoder {
         let conv_dw_out = conv_dw_out.transpose(1, 2)?;
 
         let conv_dw_clamped = conv_dw_out.clamp(-grad_clip, grad_clip)?;
-        let conv_norm2 = self.weights.get(&format!("a.blk.{}.conv_norm.weight", i))
-            .ok_or_else(|| anyhow!("conv_norm weight for layer {} not found", i))?;
+        let conv_norm2 = self.weights.get(&format!("a.blk.{}.norm_conv.weight", i))
+            .ok_or_else(|| anyhow!("norm_conv weight for layer {} not found", i))?;
         let conv_norm2_out = rms_norm(&conv_dw_clamped, Some(conv_norm2), 1e-6)?;
         let conv_norm2_act = conv_norm2_out.silu()?;
 
@@ -839,26 +843,78 @@ impl AudioEncoder {
     }
 }
 
-/// Additive attention-logit bias (`0.0` where a query/key pair is allowed to
-/// attend, large-negative where it isn't), combining two conditions exactly
-/// as the reference's `Gemma3nAudioAttention.create_local_causal_valid_mask`
-/// + its per-block validity check against `audio_mel_mask` do:
+/// GGUF name of a tensor of Gemma 4's audio tower, from its name in the
+/// original files. `None` for any other tensor.
+fn gemma4_to_gguf_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("model.").unwrap_or(name);
+    if rest == "embed_audio.embedding_projection.weight" {
+        return Some("mm.a.input_projection.weight".into());
+    }
+    let rest = rest.strip_prefix("audio_tower.")?;
+    let Some(rest) = rest.strip_prefix("layers.") else {
+        let (part, param) = rest.rsplit_once('.')?;
+        let part = match part {
+            "subsample_conv_projection.layer0.conv" => "a.conv1d.0",
+            "subsample_conv_projection.layer1.conv" => "a.conv1d.1",
+            "subsample_conv_projection.layer0.norm" => "a.conv1d.0.norm",
+            "subsample_conv_projection.layer1.norm" => "a.conv1d.1.norm",
+            "subsample_conv_projection.input_proj_linear" => "a.input_projection",
+            "output_proj" => "a.pre_encode.out",
+            _ => return None,
+        };
+        return Some(format!("{part}.{param}"));
+    };
+    let (layer, rest) = rest.split_once('.')?;
+    if rest == "self_attn.per_dim_scale" {
+        return Some(format!("a.blk.{layer}.per_dim_scale.weight"));
+    }
+    let (part, param) = rest.rsplit_once('.')?;
+    let part = match part.strip_suffix(".linear").unwrap_or(part) {
+        "feed_forward1.pre_layer_norm" => "ffn_norm",
+        "feed_forward1.ffw_layer_1" => "ffn_up",
+        "feed_forward1.ffw_layer_2" => "ffn_down",
+        "feed_forward1.post_layer_norm" => "ffn_post_norm",
+        "feed_forward2.pre_layer_norm" => "ffn_norm_1",
+        "feed_forward2.ffw_layer_1" => "ffn_up_1",
+        "feed_forward2.ffw_layer_2" => "ffn_down_1",
+        "feed_forward2.post_layer_norm" => "ffn_post_norm_1",
+        "norm_pre_attn" => "attn_pre_norm",
+        "self_attn.q_proj" => "attn_q",
+        "self_attn.k_proj" => "attn_k",
+        "self_attn.v_proj" => "attn_v",
+        "self_attn.relative_k_proj" => "attn_k_rel",
+        "self_attn.post" => "attn_out",
+        "norm_post_attn" => "attn_post_norm",
+        "lconv1d.pre_layer_norm" => "conv_norm",
+        "lconv1d.linear_start" => "conv_pw1",
+        "lconv1d.depthwise_conv1d" => "conv_dw",
+        "lconv1d.conv_norm" => "norm_conv",
+        "lconv1d.linear_end" => "conv_pw2",
+        "norm_out" => "ln2",
+        _ => return None,
+    };
+    Some(format!("a.blk.{layer}.{part}.{param}"))
+}
+
+/// `ln(1 + e^x)`, computed in F32.
+fn softplus(x: &Tensor) -> Result<Tensor> {
+    let x = x.to_dtype(DType::F32)?;
+    // max(x, 0) + ln(1 + e^-|x|): no overflow for large x.
+    Ok((x.relu()? + (x.abs()?.neg()?.exp()? + 1.0)?.log()?)?)
+}
+
+/// Additive attention-logit bias: `0.0` where a step may attend, large
+/// negative where it may not.
 ///
-///   - **Local causal window**: query row `w` (0..chunk_size) may attend to
-///     context column `c` (0..context_size) iff `c >= w` (causal: never
-///     attend to a strictly-future position within the block) AND
-///     `c <= w + max_past_horizon + max_future_horizon` (bounded window).
-///     Derived algebraically from the reference's `tril`/`diagonal`
-///     construction and cross-checked term-by-term against `tril`'s actual
-///     semantics (not assumed) - see the module's audit notes.
-///   - **Validity**: context column `c` in block `b` corresponds to
-///     absolute key position `b*chunk_size - max_past_horizon + c` (the
-///     same left-padding convention `extract_block_context` itself uses);
-///     that position is valid iff it falls within `[0, valid_seq_len)`.
+///   - **Window**: step `w` of a block (0..chunk_size) is context column
+///     `w + max_past_horizon`. It sees itself, the `max_past_horizon - 1`
+///     steps before it and the `max_future_horizon` after it.
+///   - **Validity**: context column `c` of block `b` is step
+///     `b * chunk_size - max_past_horizon + c` of the clip (the left padding
+///     of `extract_block_context`), which must lie in `0..valid_seq_len`.
 ///
-/// Returns a `[1, 1, num_blocks, chunk_size, context_size]` tensor,
-/// broadcastable against attention logits shaped
-/// `[batch, num_heads, num_blocks, chunk_size, context_size]`.
+/// Returns `[1, 1, num_blocks, chunk_size, context_size]`, to be added to
+/// logits of `[batch, num_heads, num_blocks, chunk_size, context_size]`.
 #[allow(clippy::too_many_arguments)]
 fn conformer_attention_mask_bias(
     num_blocks: usize,
@@ -877,7 +933,7 @@ fn conformer_attention_mask_bias(
     for b in 0..num_blocks {
         for w in 0..chunk_size {
             for c in 0..context_size {
-                let causal_ok = c >= w && c <= w + max_past_horizon + max_future_horizon;
+                let causal_ok = c > w && c <= w + max_past_horizon + max_future_horizon;
                 let abs_key_pos = b as i64 * chunk_size as i64 - max_past_horizon as i64 + c as i64;
                 let valid_ok = abs_key_pos >= 0 && (abs_key_pos as usize) < valid_seq_len;
                 if !(causal_ok && valid_ok) {

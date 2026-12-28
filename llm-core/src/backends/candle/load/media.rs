@@ -72,7 +72,7 @@ impl CandleBackend {
         //
         // An encoder that cannot run its probe is DISABLED, not fatal: the
         // text model still serves and a request attaching that media type
-        // gets an explicit "this model does not accept image/audio input".
+        // is refused with the reason.
         let eager_media = matches!(std::env::var("LLM_EAGER_MEDIA").as_deref(), Ok("1") | Ok("true"));
         let media_path = || {
             custom_mmproj.clone().unwrap_or_else(|| {
@@ -131,6 +131,8 @@ impl CandleBackend {
                 Err(e) => {
                     tracing::warn!("vision encoder failed its load-time probe; image input DISABLED: {e:#}");
                     println!("  [mmproj] vision encoder DISABLED (probe failed: {e:#})");
+                    // Clients see the cause without the paths around it.
+                    meta.image_off = Some(e.root_cause().to_string());
                 }
             }
         }
@@ -169,6 +171,8 @@ impl CandleBackend {
                 Err(e) => {
                     tracing::warn!("audio encoder failed its load-time probe; audio input DISABLED: {e:#}");
                     println!("  [mmproj] audio encoder DISABLED (probe failed: {e:#})");
+                    // Clients see the cause without the paths around it.
+                    meta.audio_off = Some(e.root_cause().to_string());
                 }
             }
         }

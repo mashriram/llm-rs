@@ -275,15 +275,116 @@ def traced(out):
             export_text(out / name, out / name)
 
 
+# transformers' names in a Gemma 4 audio layer, and those of its GGUF export.
+AUDIO = {
+    "feed_forward1.pre_layer_norm": "ffn_norm", "feed_forward1.ffw_layer_1": "ffn_up",
+    "feed_forward1.ffw_layer_2": "ffn_down", "feed_forward1.post_layer_norm": "ffn_post_norm",
+    "feed_forward2.pre_layer_norm": "ffn_norm_1", "feed_forward2.ffw_layer_1": "ffn_up_1",
+    "feed_forward2.ffw_layer_2": "ffn_down_1", "feed_forward2.post_layer_norm": "ffn_post_norm_1",
+    "norm_pre_attn": "attn_pre_norm", "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k",
+    "self_attn.v_proj": "attn_v", "self_attn.relative_k_proj": "attn_k_rel", "self_attn.post": "attn_out",
+    "norm_post_attn": "attn_post_norm", "lconv1d.pre_layer_norm": "conv_norm", "lconv1d.linear_start": "conv_pw1",
+    "lconv1d.depthwise_conv1d": "conv_dw", "lconv1d.conv_norm": "norm_conv", "lconv1d.linear_end": "conv_pw2",
+    "norm_out": "ln2",
+}
+
+
+def fill(module):
+    """Random weights, and limits of the clipped layers that some values reach."""
+    params = dict(module.named_parameters())
+    with torch.no_grad():
+        for n, t in [*params.items(), *module.named_buffers()]:
+            if n.endswith(("input_min", "output_min")):
+                t.fill_(-2.5)
+            elif n.endswith(("input_max", "output_max")):
+                t.fill_(2.5)
+            elif n in params:
+                t.copy_(torch.rand_like(t) + 0.5 if t.dim() == 1 else torch.randn_like(t) / t[0].numel() ** 0.5)
+
+
+def project(x, table):
+    """The step from a tower's features to the text model's embeddings."""
+    return (x / (x.pow(2).mean(-1, keepdim=True) + 1e-6).sqrt()) @ table.T
+
+
+def media(out):
+    """Tiny Gemma 4 image and audio towers under transformers' names, the audio
+    tower once more under its GGUF names, and transformers' embeddings for a
+    picture wider than high and for a spectrogram that ends in padding."""
+    from safetensors.torch import save_file
+    from transformers.models.gemma4 import modeling_gemma4 as g
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4AudioConfig, Gemma4VisionConfig
+
+    torch.manual_seed(0)
+    heard = Gemma4AudioConfig(hidden_size=16, num_attention_heads=2, num_hidden_layers=2, output_proj_dims=12, subsampling_conv_channels=[128, 4])
+    seen = Gemma4VisionConfig(
+        hidden_size=16, intermediate_size=24, num_attention_heads=2, num_key_value_heads=2, head_dim=8, global_head_dim=8,
+        num_hidden_layers=2, patch_size=4, position_embedding_size=16, use_clipped_linears=True)
+    heard._attn_implementation = seen._attn_implementation = "eager"
+    ears, eyes = g.Gemma4AudioModel(heard).float().eval(), g.Gemma4VisionModel(seen).float().eval()
+    fill(ears)
+    fill(eyes)
+    audio_table, image_table = torch.randn(8, 12), torch.randn(8, 16)
+
+    ours = {"mm.a.input_projection.weight": audio_table}
+    for n, t in ears.state_dict().items():
+        n = n.replace(".linear.", ".")
+        if n.startswith("layers."):
+            _, i, rest = n.split(".", 2)
+            part, _, kind = rest.rpartition(".")
+            if rest == "self_attn.per_dim_scale":
+                name, t = f"a.blk.{i}.per_dim_scale.weight", torch.nn.functional.softplus(t)
+            else:
+                name = f"a.blk.{i}.{AUDIO[part]}.{kind}"
+        else:
+            name = (n.replace("subsample_conv_projection.layer", "a.conv1d.").replace(".conv.weight", ".weight")
+                    .replace("subsample_conv_projection.input_proj_linear", "a.input_projection").replace("output_proj", "a.pre_encode.out"))
+        ours[name] = t.contiguous().clone()
+    theirs = {f"model.audio_tower.{n}": t.contiguous().clone() for n, t in ears.state_dict().items()}
+    theirs |= {f"model.vision_tower.{n}": t.contiguous().clone() for n, t in eyes.state_dict().items()}
+    theirs |= {"model.embed_audio.embedding_projection.weight": audio_table, "model.embed_vision.embedding_projection.weight": image_table}
+
+    mel, valid = torch.randn(1, 130, 128), 117
+    mel[:, valid:] = 0
+    rows, cols, side = 6, 9, seen.patch_size
+    image = torch.rand(1, 3, rows * side, cols * side)
+    patches = image[0].unfold(1, side, side).unfold(2, side, side).permute(1, 2, 3, 4, 0).reshape(1, rows * cols, -1)
+    at = torch.stack(torch.meshgrid(torch.arange(cols), torch.arange(rows), indexing="xy"), -1).reshape(1, -1, 2)
+    with torch.no_grad():
+        o = ears(mel, torch.arange(130)[None] < valid, return_dict=True)
+        sound = project(o.last_hidden_state[:, : int(o.attention_mask.sum())], audio_table)
+        picture = project(eyes(patches, at).last_hidden_state[None], image_table)
+
+    config = {
+        "model_type": "gemma4",
+        "text_config": {"model_type": "gemma4_text", "vocab_size": 32, "hidden_size": 8, "intermediate_size": 16,
+                        "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 8,
+                        "hidden_activation": "gelu_pytorch_tanh"},
+        "audio_config": {k: getattr(heard, k) for k in ("hidden_size", "num_hidden_layers", "num_attention_heads", "output_proj_dims")},
+        "vision_config": {k: getattr(seen, k) for k in (
+            "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads", "patch_size", "pooling_kernel_size", "hidden_activation")},
+    }
+    for name, tensors in (("gemma4_media", theirs), ("gemma4_media_gguf_names", ours)):
+        d = out / name
+        d.mkdir(parents=True, exist_ok=True)
+        save_file(tensors, d / "model.safetensors")
+        (d / "config.json").write_text(json.dumps(config, indent=1))
+    save_file({"mel": mel.transpose(1, 2).contiguous(), "valid": torch.tensor([valid]), "sound": sound.contiguous(),
+               "image": image, "picture": picture.contiguous()}, out / "gemma4_media" / "expected.safetensors")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out", type=Path)
     ap.add_argument("--llama-cpp", type=Path)
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--media", action="store_true", help="only the image and audio towers; needs no llama.cpp")
     ap.add_argument("--traced", action="store_true", help="only the models with a traced graph; needs no llama.cpp")
     args = ap.parse_args()
     if args.traced:
         return traced(args.out)
+    if args.media:
+        return media(args.out)
     if args.all:
         for kind in CAUSAL:
             try:
@@ -308,6 +409,7 @@ def main():
             shutil.rmtree(d)
     adapters(convert, args.llama_cpp, args.out / "adapters")
     traced(args.out)
+    media(args.out)
 
 
 if __name__ == "__main__":

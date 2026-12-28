@@ -1,5 +1,24 @@
 # Progress
 
+## Pictures and sound checked everywhere (v2026.12.29), 2026-12-28
+
+- Gemma 4 misheard speech from GGUF files: two layer norms around the convolution were swapped (GGUF's `conv_norm`
+  comes before it, `norm_conv` after), and each step looked back 12 steps instead of 11. Against transformers' encoder
+  in F32 the output was off by 4.4 of 5.5, now by 0.002. llama.cpp and transformers heard both sentences, we heard one.
+- Gemma 4's original files refused pictures and sound: both encoders knew only the GGUF names. They now read either.
+- A refusal gives the encoder's own reason. A vision config that cannot be read is an error, no longer default sizes.
+- `llm-core/tests/media_tests.rs` holds both towers to transformers' embeddings (tiny random models, both namings).
+- JSON answers: white space is one space, or one line break and an indentation. A model could pad with blank lines.
+- Right on the CPU and CUDA, alone and side by side: text, PNG, wide JPEG, two images, WAV, MP3, image with speech, on
+  Gemma-4-2B Q4_K_M and in its original files; on CUDA also the official Q4_0. `llm run --image/--audio` and the page too.
+- Qwen3.5-4B (AWQ, FP8, GPTQ, w4a16) on CUDA: shapes and colours right, but it reads "4821" as "484". So does
+  transformers with the FP8 weights; our tower matches its output to 3e-5.
+- Text on CUDA: Qwen2 plain, GPTQ, AWQ, Qwen1.5-MoE, Nemotron, Qwen3-4B, Granite Vision.
+- Radeon 780M: 1 of 99 fresh servers gave a wrong answer to a long prompt, at a near-tie; no driver message. Cause not
+  found. Long prompts there also froze the desktop, which the same GPU draws; probably because all jobs of a prompt are
+  submitted at once (not measured).
+- Open: sound past 30 s is dropped with a warning in the server log only.
+
 ## Memory on a Mac, the page's chats, MLX with a tied head (v2026.12.29), 2026-12-28
 
 - A server with a 2.7 GB model reached 25 GB on a 24 GB Mac. Candle hands out any free Metal buffer that is large

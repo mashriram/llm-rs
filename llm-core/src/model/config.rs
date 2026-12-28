@@ -483,6 +483,8 @@ fn parse_value(val: &serde_json::Value, path: &Path) -> Result<ModelMeta> {
         image_sizing: None,
         audio_token_count: None,
         audio_tokens_follow_length: false,
+        image_off: None,
+        audio_off: None,
         shared_kv_layers,
         sliding_window_pattern,
         sliding_window,

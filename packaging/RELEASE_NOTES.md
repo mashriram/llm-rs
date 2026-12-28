@@ -12,6 +12,14 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 **The page, on every system**
 - The second question in a chat was refused with "Not saved: this chat was changed or deleted in another tab".
 
+**Pictures and sound, on every system**
+- Speech was partly misheard by Gemma 4: words were wrong and whole sentences missing. It now hears what the original model hears.
+- Gemma 4 in its original Hugging Face format takes pictures and sound. Before, only its GGUF files did.
+- When a model's picture or sound part cannot be used, the answer says why.
+
+**Answers in a fixed form**
+- JSON answers could fill up with blank lines until the answer was cut off.
+
 **Installer**
 - A full disk is now reported as such, and no longer as a failed download.
 
@@ -20,7 +28,7 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 **Faster answers**
 - Where an answer repeats its prompt or itself (edited code, quotes, tables), the engine guesses the repeat and checks several tokens in one step. Printing a changed file again was 1.7 to 2.3 times as fast. On by default; `--guess-tokens 0` turns it off. Under steady load with many requests, other text can be up to 2% slower.
 - `--draft auto` also lets a much smaller model on your computer write ahead, and uses whichever way it measures to be fastest. Off by default, also in the page under More load settings. It helps when the large model is slow compared with the small one: an unquantized 1.5B model wrote ordinary text 1.2 to 1.4 times as fast, a 4-bit 4B model gained nothing on it.
-- Neither changes what a model may say, but tokens checked together are rounded a little differently, so between two about equally likely words the other one can win. Not yet tried on a Radeon.
+- Neither changes what a model may say, but tokens checked together are rounded a little differently, so between two about equally likely words the other one can win.
 
 **Answers in a fixed form**
 - Ask for JSON that fits a schema, a regular expression, one of several choices, or a GBNF grammar, with the same fields as OpenAI, vLLM or llama.cpp, or with `llm run --json-schema`. Not together with `tools` yet. Many such requests at once run at about a third of the usual speed.
@@ -35,7 +43,7 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 - Files now have a signed record that GitHub built them from this repository: `gh attestation verify FILE --repo mashriram/llm-rs`.
 
 **Still open from earlier**
-- Once in testing, a Radeon answered two long prompts with nonsense. We could not make it happen again and have not found the cause. If you see it, use `--cpu` and please [report it](https://github.com/mashriram/llm-rs/issues). An Intel GPU and a separate Radeon card are still untested.
+- On a Radeon 780M, the GPU inside a laptop processor, about one in 100 freshly started servers gave a wrong answer to a long prompt. We have not found the cause. Long prompts can also freeze the desktop when the same GPU draws the screen. If you see either, use `--cpu` and please [report it](https://github.com/mashriram/llm-rs/issues). An Intel GPU and a separate Radeon card are still untested.
 
 ## Install
 
