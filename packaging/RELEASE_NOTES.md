@@ -5,7 +5,7 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 **Fixed on Apple Silicon**
 - Chats in the terminal, in the page and through the server came back empty with most models. If you use a Mac, please update.
 - Memory grew with every long prompt until the Mac ran out. It now stays close to the size of the model and its context.
-- MLX models that use their word table as the output layer, such as Gemma 4, failed at the first answer.
+- MLX models that use their word table as the output layer, such as Gemma 4, failed at the first answer. They now answer text; pictures and sound need the GGUF version.
 - A second mixture-of-experts model loaded in the same program failed with "device mismatch". This could also happen on NVIDIA GPUs.
 - Models that run from a traced graph could pick wrong entries when they sort long rows.
 
@@ -16,6 +16,7 @@ Runs language models on this computer: command line, OpenAI-compatible server, a
 - Speech was partly misheard by Gemma 4: words were wrong and whole sentences missing. It now hears what the original model hears.
 - Gemma 4 in its original Hugging Face format takes pictures and sound. Before, only its GGUF files did.
 - When a model's picture or sound part cannot be used, the answer says why.
+- M4A clips, as phones and Macs record them, were refused with "Unsupported audio codec" on the command line and through the server.
 
 **Answers in a fixed form**
 - JSON answers could fill up with blank lines until the answer was cut off.

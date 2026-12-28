@@ -19,6 +19,15 @@
   submitted at once (not measured).
 - Open: sound past 30 s is dropped with a warning in the server log only.
 
+## M4A clips, media and many requests on Metal (v2026.12.29), 2026-12-28
+
+- M4A was refused ("Unsupported audio codec"): the container was read, but the AAC decoder was not built in.
+- Checked on an M4 Pro with Gemma 4 E2B (GGUF): PNG, JPEG, WAV, MP3 and M4A in the page; the sound files with
+  `llm run`; an image and an M4A in `llm chat`; 12 requests at once mixing text, image and sound.
+- Qwen3-0.6B with 1 to 32 requests at once: no answer mixed up. Qwen3.5-4B: 1 to 16, none mixed up, and three
+  prompts gave the same text alone and together.
+- Open: Gemma 4 from MLX answers text only; its image and sound parts are not read yet and are switched off.
+
 ## Memory on a Mac, the page's chats, MLX with a tied head (v2026.12.29), 2026-12-28
 
 - A server with a 2.7 GB model reached 25 GB on a 24 GB Mac. Candle hands out any free Metal buffer that is large
