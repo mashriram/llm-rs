@@ -1,5 +1,19 @@
 # Progress
 
+## Chats on a Mac were empty (v2026.12.29), 2026-12-28
+
+- `llm chat`, the page and the server gave 512 tokens and no text on Metal with top-k, which most models' makers
+  recommend. The sampler sorted 8192 values at a time; candle's Metal sort starts a thread per value in one group,
+  Metal allows 1024, and what comes back is zeros and no error. It now sorts 1024 at a time there, until one chunk is
+  left. The other devices sort 8192 as before. `llm run` has no top-k, so the release check never saw it.
+- The sampler's tests ran on the CPU and CUDA only. They now run on Metal too, and CI runs every kernel test there.
+- `ci.yml` was not valid YAML since the last commit of #20 (`aten:: ` in a plain scalar), so its CI had not run.
+- OLMo 3 in BF16 on an M4 Pro is 4.7e-2 from the reference (2e-6 in F32): the limit on Metal is now 5e-2.
+- Checked on an M4 Pro: all tests on the CPU and on Metal; chat, page, streaming, eight mixed requests, an image,
+  guessing, `--draft` and fixed-form answers with Qwen3-0.6B and Qwen3.5-4B.
+- tok/s, greedy and with top-k 20, Qwen3-0.6B unquantized: one stream 53 and 50, eight 108 and 69.
+- Open: sampling for many streams on Metal takes a third of the time. Not run on an NVIDIA GPU yet.
+
 ## Release v2026.12.28, 2026-12-27
 
 - Pausing on a full cache, answers in a fixed form, guessing ahead, `--draft`, the wider C API, the audit fixes and

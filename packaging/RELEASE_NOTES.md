@@ -1,14 +1,24 @@
 Runs language models on this computer: command line, OpenAI-compatible server, and a local web page (`llm ui`) to download a model, load it, chat and watch it. Chats stay in an SQLite file on your machine.
 
+## New in v2026.12.29
+
+**Fixed on Apple Silicon**
+- Chats in the terminal, in the page and through the server came back empty with most models. If you use a Mac, please update.
+- A second mixture-of-experts model loaded in the same program failed with "device mismatch". This could also happen on NVIDIA GPUs.
+- Models that run from a traced graph could pick wrong entries when they sort long rows.
+
+**Installer**
+- A full disk is now reported as such, and no longer as a failed download.
+
 ## New in v2026.12.28
 
 **Faster answers**
 - Where an answer repeats its prompt or itself (edited code, quotes, tables), the engine guesses the repeat and checks several tokens in one step. Printing a changed file again was 1.7 to 2.3 times as fast. On by default; `--guess-tokens 0` turns it off. Under steady load with many requests, other text can be up to 2% slower.
 - `--draft auto` also lets a much smaller model on your computer write ahead, and uses whichever way it measures to be fastest. Off by default, also in the page under More load settings. It helps when the large model is slow compared with the small one: an unquantized 1.5B model wrote ordinary text 1.2 to 1.4 times as fast, a 4-bit 4B model gained nothing on it.
-- Neither changes what a model may say, but tokens checked together are rounded a little differently, so between two about equally likely words the other one can win. Not yet tried on a Radeon or a Mac.
+- Neither changes what a model may say, but tokens checked together are rounded a little differently, so between two about equally likely words the other one can win. Not yet tried on a Radeon.
 
 **Answers in a fixed form**
-- Ask for JSON that fits a schema, a regular expression, one of several choices, or a GBNF grammar, with the same fields as OpenAI, vLLM or llama.cpp, or with `llm run --json-schema`. Not together with `tools` yet, and not tested on a Mac. Many such requests at once run at about a third of the usual speed.
+- Ask for JSON that fits a schema, a regular expression, one of several choices, or a GBNF grammar, with the same fields as OpenAI, vLLM or llama.cpp, or with `llm run --json-schema`. Not together with `tools` yet. Many such requests at once run at about a third of the usual speed.
 
 **Reliability**
 - When the context memory is full, the newest request waits and then goes on. Before, answers were cut short.

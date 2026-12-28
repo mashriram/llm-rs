@@ -201,33 +201,45 @@ pub fn sample_rows(logits: &Tensor, params: &[SampleParams], history: &[Vec<u32>
 const TOP_M: usize = 256;
 /// Sort width per chunk (kept within one block's shared memory).
 const CHUNK: usize = 8192;
+/// The same on Metal. Candle starts a thread per value in one group there, which
+/// has 1024 at most: a longer row is not refused but comes back as zeros.
+const METAL_CHUNK: usize = 1024;
 
-/// Exact global top-`m` per row via chunked sorts: every chunk's top-`m`
-/// survives stage 1, so the union contains the row's true top-`m`.
-/// Returns (values desc `[rows, m]`, global indices `[rows, m]` u32).
+/// Exact global top-`m` per row via chunked sorts: every chunk keeps its
+/// top-`m`, so what is left always contains the row's true top-`m`, until it
+/// fits one chunk. Returns (values desc `[rows, m]`, indices `[rows, m]` u32).
 fn top_m(p: &Tensor, m: usize) -> Result<(Tensor, Tensor)> {
-    let (rows, vocab) = p.dims2()?;
-    let dev = p.device().clone();
-    let chunk = CHUNK.min(vocab.next_power_of_two());
-    let nchunks = vocab.div_ceil(chunk);
-    let padded = nchunks * chunk;
-    let p = if padded > vocab {
-        // Probabilities are >= 0, so -1 padding always sorts last.
-        Tensor::cat(&[p, &Tensor::full(-1f32, (rows, padded - vocab), &dev)?], 1)?
-    } else {
-        p.clone()
-    };
-    let per = m.min(chunk);
-    let chunks = p.reshape((rows * nchunks, chunk))?.contiguous()?;
-    let order = chunks.arg_sort_last_dim(false)?.narrow(1, 0, per)?.contiguous()?;
-    let vals = chunks.gather(&order, 1)?.reshape((rows, nchunks * per))?;
-    let base: Vec<u32> = (0..rows * nchunks).map(|i| ((i % nchunks) * chunk) as u32).collect();
-    let base = Tensor::from_vec(base, (rows * nchunks, 1), &dev)?;
-    let gidx = order.broadcast_add(&base)?.reshape((rows, nchunks * per))?;
-    let order2 = vals.contiguous()?.arg_sort_last_dim(false)?.narrow(1, 0, m)?.contiguous()?;
-    let top_v = vals.contiguous()?.gather(&order2, 1)?;
-    let top_i = gidx.contiguous()?.gather(&order2, 1)?;
-    Ok((top_v, top_i))
+    let rows = p.dim(0)?;
+    let dev = p.device();
+    let chunk = if dev.is_metal() { METAL_CHUNK } else { CHUNK };
+    anyhow::ensure!(2 * m <= chunk, "the {m} likeliest tokens cannot be found with sorts of {chunk}");
+    let mut vals = p.contiguous()?;
+    // Where `vals` were in `p`; `None` while they are `p` itself.
+    let mut at: Option<Tensor> = None;
+    while vals.dim(1)? > chunk {
+        let width = vals.dim(1)?;
+        let n = width.div_ceil(chunk);
+        let pad = n * chunk - width;
+        if pad > 0 {
+            // Probabilities are >= 0, so -1 padding always sorts last.
+            vals = Tensor::cat(&[&vals, &Tensor::full(-1f32, (rows, pad), dev)?], 1)?;
+            at = at.map(|i| Tensor::cat(&[&i, &Tensor::zeros((rows, pad), DType::U32, dev)?], 1)).transpose()?;
+        }
+        let chunks = vals.reshape((rows * n, chunk))?.contiguous()?;
+        let order = chunks.arg_sort_last_dim(false)?.narrow(1, 0, m)?.contiguous()?;
+        vals = chunks.gather(&order, 1)?.reshape((rows, n * m))?.contiguous()?;
+        let from = match at {
+            Some(i) => i.reshape((rows * n, chunk))?.contiguous()?.gather(&order, 1)?,
+            None => {
+                let base: Vec<u32> = (0..rows * n).map(|i| ((i % n) * chunk) as u32).collect();
+                order.broadcast_add(&Tensor::from_vec(base, (rows * n, 1), dev)?)?
+            }
+        };
+        at = Some(from.reshape((rows, n * m))?.contiguous()?);
+    }
+    let order = vals.arg_sort_last_dim(false)?.narrow(1, 0, m)?.contiguous()?;
+    let top = vals.gather(&order, 1)?;
+    Ok((top, at.map(|i| i.gather(&order, 1)).transpose()?.unwrap_or(order)))
 }
 
 #[cfg(test)]
@@ -239,11 +251,13 @@ mod tests {
         SampleParams { temperature: t, top_p: p, top_k: k, repetition_penalty: rep, max_new_tokens: 1, ignore_eos: false }
     }
 
-    fn devices() -> Vec<Device> {
+    pub(super) fn devices() -> Vec<Device> {
         #[allow(unused_mut)]
         let mut d = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
         d.extend(Device::new_cuda(0).ok());
+        #[cfg(feature = "metal")]
+        d.extend(Device::new_metal(0).ok());
         d
     }
 
@@ -403,24 +417,44 @@ mod tests {
 #[cfg(test)]
 mod top_m_tests {
     use super::*;
-    use candle_core::Device;
 
+    /// Against a full sort on the host: rows of one chunk and of several, on
+    /// every device, as each has its own limit to the rows it can sort.
     #[test]
     fn chunked_top_m_is_exact() -> Result<()> {
-        // 20_000-wide rows force several chunks; compare to a full CPU sort.
-        let v = 20_000usize;
-        let data: Vec<f32> = (0..2 * v).map(|i| (((i * 7919) % 10007) as f32) / 10007.0).collect();
-        let p = Tensor::from_vec(data.clone(), (2, v), &Device::Cpu)?;
-        let (vals, idx) = top_m(&p, 64)?;
-        let vals: Vec<Vec<f32>> = vals.to_vec2()?;
-        let idx: Vec<Vec<u32>> = idx.to_vec2()?;
-        for r in 0..2 {
-            let mut row: Vec<f32> = data[r * v..(r + 1) * v].to_vec();
-            row.sort_by(|a, b| b.partial_cmp(a).unwrap());
-            assert_eq!(vals[r], row[..64].to_vec());
-            for (k, &i) in idx[r].iter().enumerate() {
-                assert_eq!(data[r * v + i as usize], vals[r][k]);
+        for dev in super::tests::devices() {
+            for v in [300usize, 1024, 1025, 8192, 20_000, 151_936, 300_000] {
+                let data: Vec<f32> = (0..2 * v).map(|i| (((i * 7919) % 1_000_003) as f32) / 1_000_003.0).collect();
+                let p = Tensor::from_vec(data.clone(), (2, v), &dev)?;
+                let (vals, idx) = top_m(&p, TOP_M)?;
+                let vals: Vec<Vec<f32>> = vals.to_vec2()?;
+                let idx: Vec<Vec<u32>> = idx.to_vec2()?;
+                for r in 0..2 {
+                    let mut row: Vec<f32> = data[r * v..(r + 1) * v].to_vec();
+                    row.sort_by(|a, b| b.total_cmp(a));
+                    assert!(vals[r] == row[..TOP_M], "{dev:?}, {v} wide: {:?}, not {:?}", &vals[r][..4], &row[..4]);
+                    assert!(idx[r].iter().zip(&vals[r]).all(|(&i, x)| data[r * v + i as usize] == *x), "{dev:?}, {v} wide");
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// The limits a chat uses, on the vocabulary of a real model.
+    #[test]
+    fn top_k_draws_likely_tokens_from_a_real_vocabulary() -> Result<()> {
+        const V: usize = 151_936;
+        let q = SampleParams { temperature: 0.6, top_p: 0.95, top_k: 20, repetition_penalty: 1.0, max_new_tokens: 1, ignore_eos: false };
+        let mut row = vec![0f32; V];
+        row[77] = 40.0;
+        row[150_000] = 40.0;
+        for dev in super::tests::devices() {
+            let l = Tensor::from_vec(row.repeat(2), (2, V), &dev)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..20 {
+                seen.extend(sample_rows(&l, &[q.clone(), q.clone()], &[vec![], vec![]])?);
+            }
+            assert_eq!(seen.into_iter().collect::<Vec<_>>(), [77, 150_000], "{dev:?}");
         }
         Ok(())
     }
